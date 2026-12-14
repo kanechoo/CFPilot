@@ -150,11 +150,21 @@ function html(body: string, nonce: string): Response {
   });
 }
 
-function requestTooLarge(request: Request): boolean {
+function contentLengthTooLarge(request: Request): boolean {
   const raw = request.headers.get("Content-Length");
   if (!raw) return false;
   const length = Number(raw);
   return Number.isFinite(length) && length > MAX_JSON_BYTES;
+}
+
+function queryInt(raw: string | null, fallback: number, min: number, max: number): number {
+  if (raw === null || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  const floored = Math.floor(value);
+  if (floored < min) return min;
+  if (floored > max) return max;
+  return floored;
 }
 
 function clientIp(request: Request): string {
@@ -165,30 +175,69 @@ function clientIp(request: Request): string {
   );
 }
 
-const rateBuckets = new Map<string, { windowStart: number; count: number }>();
+export const RATE_BUCKET_HARD_CAP = 4096;
+const RATE_SWEEP_INTERVAL_MS = 5_000;
+const rateBuckets = new Map<string, { windowStart: number; expiresAt: number; count: number }>();
+let lastRateSweepAt = 0;
 
 /** 进程内固定窗口限流；用于登录/心跳的暴力破解与放大防护（best-effort）。 */
-function allowRate(key: string, limit: number, windowMs: number): boolean {
-  const now = Date.now();
-  // 避免被大量随机 IP 撑爆 map：仅在增长到阈值时做一次过期清理。
-  if (rateBuckets.size > 2000) {
-    for (const [entryKey, bucket] of rateBuckets) {
-      if (now - bucket.windowStart >= windowMs) rateBuckets.delete(entryKey);
-    }
-  }
+export function allowRate(
+  key: string,
+  limit: number,
+  windowMs: number,
+  now: number = Date.now(),
+): boolean {
+  if (limit <= 0) return false;
   const existing = rateBuckets.get(key);
-  if (!existing || now - existing.windowStart >= windowMs) {
-    rateBuckets.set(key, { windowStart: now, count: 1 });
+  if (existing && now < existing.expiresAt) {
+    if (existing.count >= limit) return false;
+    existing.count += 1;
     return true;
   }
-  if (existing.count >= limit) return false;
-  existing.count += 1;
+  if (existing) {
+    // 窗口已过期：先删再插，维持 Map 按插入/过期顺序近似有序。
+    rateBuckets.delete(key);
+  }
+
+  // 节流全量清理，避免 >2000 突发唯一 IP 时每次遍历退化为 O(N^2)。
+  if (rateBuckets.size >= RATE_BUCKET_HARD_CAP && now - lastRateSweepAt >= RATE_SWEEP_INTERVAL_MS) {
+    lastRateSweepAt = now;
+    for (const [entryKey, bucket] of rateBuckets) {
+      if (now >= bucket.expiresAt) rateBuckets.delete(entryKey);
+    }
+  }
+  // 队头快速回收少量已过期槽位；仍触达硬上限时 O(1) 淘汰最旧槽位，严控内存上界。
+  let inspected = 0;
+  while (rateBuckets.size >= RATE_BUCKET_HARD_CAP && inspected < 8) {
+    const first = rateBuckets.entries().next();
+    if (first.done) break;
+    const [oldestKey, oldestBucket] = first.value;
+    if (now >= oldestBucket.expiresAt) {
+      rateBuckets.delete(oldestKey);
+      inspected += 1;
+    } else {
+      break;
+    }
+  }
+  while (rateBuckets.size >= RATE_BUCKET_HARD_CAP) {
+    const oldestKey = rateBuckets.keys().next().value;
+    if (oldestKey === undefined) break;
+    rateBuckets.delete(oldestKey);
+  }
+
+  rateBuckets.set(key, { windowStart: now, expiresAt: now + windowMs, count: 1 });
   return true;
 }
 
 /** 单测用：清空进程内限流状态。 */
 export function resetRateLimits(): void {
   rateBuckets.clear();
+  lastRateSweepAt = 0;
+}
+
+/** 单测用：观测进程内限流表大小。 */
+export function rateBucketCount(): number {
+  return rateBuckets.size;
 }
 
 function parseCookies(request: Request): Record<string, string> {
@@ -341,16 +390,100 @@ function passwordFromBody(body: Record<string, unknown>, key = "password"): stri
   return typeof body[key] === "string" ? (body[key] as string) : "";
 }
 
-async function readBody(request: Request): Promise<Record<string, unknown> | null> {
-  if (requestTooLarge(request)) return null;
-  try {
-    const body = (await request.json()) as unknown;
-    return body && typeof body === "object" && !Array.isArray(body)
-      ? (body as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
+type JsonBodyResult =
+  | { ok: true; body: Record<string, unknown> }
+  | { ok: false; reason: "too_large" | "invalid" };
+
+async function readJsonBody(request: Request): Promise<JsonBodyResult> {
+  if (contentLengthTooLarge(request)) {
+    return { ok: false, reason: "too_large" };
   }
+  const bodyStream = (request as { body?: ReadableStream<Uint8Array> | null }).body;
+  if (bodyStream && typeof bodyStream.getReader === "function") {
+    const reader = bodyStream.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_JSON_BYTES) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, reason: "too_large" };
+        }
+        chunks.push(value);
+      }
+    } catch {
+      return { ok: false, reason: "invalid" };
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // 已释放。
+      }
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(merged)) as unknown;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? { ok: true, body: parsed as Record<string, unknown> }
+        : { ok: false, reason: "invalid" };
+    } catch {
+      return { ok: false, reason: "invalid" };
+    }
+  }
+  if (typeof (request as { arrayBuffer?: () => Promise<ArrayBuffer> }).arrayBuffer === "function") {
+    try {
+      const buf = await request.arrayBuffer();
+      if (buf.byteLength > MAX_JSON_BYTES) return { ok: false, reason: "too_large" };
+      const parsed = JSON.parse(new TextDecoder().decode(buf)) as unknown;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? { ok: true, body: parsed as Record<string, unknown> }
+        : { ok: false, reason: "invalid" };
+    } catch {
+      return { ok: false, reason: "invalid" };
+    }
+  }
+  if (typeof (request as { text?: () => Promise<string> }).text === "function") {
+    try {
+      const text = await request.text();
+      if (new TextEncoder().encode(text).byteLength > MAX_JSON_BYTES) {
+        return { ok: false, reason: "too_large" };
+      }
+      const parsed = JSON.parse(text) as unknown;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? { ok: true, body: parsed as Record<string, unknown> }
+        : { ok: false, reason: "invalid" };
+    } catch {
+      return { ok: false, reason: "invalid" };
+    }
+  }
+  try {
+    const parsed = (await request.json()) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, reason: "invalid" };
+    }
+    if (new TextEncoder().encode(JSON.stringify(parsed)).byteLength > MAX_JSON_BYTES) {
+      return { ok: false, reason: "too_large" };
+    }
+    return { ok: true, body: parsed as Record<string, unknown> };
+  } catch {
+    return { ok: false, reason: "invalid" };
+  }
+}
+
+function jsonBodyError(reason: "too_large" | "invalid"): Response {
+  if (reason === "too_large") {
+    return json({ code: "payload_too_large", message: "body too large" }, 413);
+  }
+  return json({ code: "bad_request", message: "invalid json" }, 400);
 }
 
 // ---------- 监测台鉴权 ----------
@@ -375,8 +508,9 @@ async function handleAuthSetup(request: Request, env: Env): Promise<Response> {
   if (await hasPassword(env)) {
     return json({ code: "conflict", message: "password already set; use /auth/reset" }, 409);
   }
-  const body = await readBody(request);
-  if (!body) return json({ code: "bad_request", message: "invalid json" }, 400);
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return jsonBodyError(parsedBody.reason);
+  const body = parsedBody.body;
   if (!env.MONITOR_SETUP_TOKEN) {
     return json({ code: "setup_token_missing", message: "MONITOR_SETUP_TOKEN is not configured" }, 503);
   }
@@ -413,8 +547,9 @@ async function handleAuthReset(request: Request, env: Env): Promise<Response> {
   if (!env.MONITOR_SETUP_TOKEN) {
     return json({ code: "setup_token_missing", message: "MONITOR_SETUP_TOKEN is not configured" }, 503);
   }
-  const body = await readBody(request);
-  if (!body) return json({ code: "bad_request", message: "invalid json" }, 400);
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return jsonBodyError(parsedBody.reason);
+  const body = parsedBody.body;
   if (!validSetupToken(env, setupTokenFrom(request, body))) {
     return json({ code: "unauthorized", message: "invalid setup token" }, 401);
   }
@@ -479,6 +614,7 @@ async function allowAuthAttempt(
 }
 
 async function authenticatePassword(env: Env, password: string): Promise<IssuedSession | null> {
+  if (password.length < 1 || password.length > 256) return null;
   const row = await env.DB.prepare("SELECT password_hash, salt FROM auth WHERE id=1").first<{
     password_hash: string;
     salt: string;
@@ -511,8 +647,9 @@ async function handleAuthLogin(request: Request, env: Env): Promise<Response> {
   if (!(await hasPassword(env))) {
     return json({ code: "setup_required", message: "password not set" }, 412);
   }
-  const body = await readBody(request);
-  if (!body) return json({ code: "bad_request", message: "invalid json" }, 400);
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return jsonBodyError(parsedBody.reason);
+  const body = parsedBody.body;
   const password = passwordFromBody(body);
   if (password.length < 1 || password.length > 256) {
     return json({ code: "unauthorized", message: "invalid password" }, 401);
@@ -537,9 +674,14 @@ async function handleAuthToken(request: Request, env: Env): Promise<Response> {
   if (!(await hasPassword(env))) {
     return json({ code: "setup_required", message: "password not set" }, 412);
   }
-  const body = await readBody(request);
-  if (!body) return json({ code: "bad_request", message: "invalid json" }, 400);
-  const issued = await authenticatePassword(env, passwordFromBody(body));
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return jsonBodyError(parsedBody.reason);
+  const body = parsedBody.body;
+  const password = passwordFromBody(body);
+  if (password.length < 1 || password.length > 256) {
+    return json({ code: "unauthorized", message: "invalid password" }, 401);
+  }
+  const issued = await authenticatePassword(env, password);
   if (!issued) return json({ code: "unauthorized", message: "invalid password" }, 401);
   return json({
     ok: true,
@@ -569,10 +711,14 @@ async function handleAuthChangePassword(request: Request, env: Env): Promise<Res
       "Retry-After": "60",
     });
   }
-  const body = await readBody(request);
-  if (!body) return json({ code: "bad_request", message: "invalid json" }, 400);
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return jsonBodyError(parsedBody.reason);
+  const body = parsedBody.body;
   const oldPassword = passwordFromBody(body, "oldPassword");
   const newPassword = passwordFromBody(body, "newPassword");
+  if (oldPassword.length < 1 || oldPassword.length > 256) {
+    return json({ code: "unauthorized", message: "invalid old password" }, 401);
+  }
   if (newPassword.length < 8 || newPassword.length > 256) {
     return json({ code: "bad_request", message: "new password must be 8..256 chars" }, 400);
   }
@@ -629,15 +775,9 @@ async function handleHeartbeat(request: Request, env: Env): Promise<Response> {
   if (!timingSafeEqual(token, env.MONITOR_TOKEN)) {
     return json({ code: "unauthorized", message: "invalid monitor token" }, 401);
   }
-  if (requestTooLarge(request)) return json({ code: "payload_too_large", message: "body too large" }, 413);
-  let body: Record<string, unknown>;
-  try {
-    const parsed = (await request.json()) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("object");
-    body = parsed as Record<string, unknown>;
-  } catch {
-    return json({ code: "bad_request", message: "invalid json" }, 400);
-  }
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return jsonBodyError(parsedBody.reason);
+  const body = parsedBody.body;
   const nodeId = String(body.node_id ?? "").trim().toLowerCase();
   if (!/^[0-9a-f]{16}$/.test(nodeId)) {
     return json({ code: "bad_request", message: "node_id must be 16 hex" }, 400);
@@ -790,7 +930,7 @@ async function handleDevices(request: Request, env: Env): Promise<Response> {
   const session = await getSession(request, env);
   if (!session) return json({ code: "unauthorized", message: "session required" }, 401);
   const url = new URL(request.url);
-  const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit")) || 200));
+  const limit = queryInt(url.searchParams.get("limit"), 200, 1, 500);
   const { results } = await env.DB.prepare(
     `SELECT node_id, alias, virtual_ipv4, version, last_ip, online, last_seen_ms, first_seen_ms,
             path_tier, relay_connected, direct_peers, relay_peers, total_peers, avg_rtt_ms,
@@ -849,13 +989,25 @@ async function handleOverview(request: Request, env: Env): Promise<Response> {
   let paths: Array<{ path: string; count: number }> = [];
   let versions: Array<{ version: string; count: number }> = [];
   try {
+    // 先按原始 5 分钟桶统计每个采样时刻的在线节点数，再按目标展示桶取均值，
+    // 避免 7d(30m=6×5m) / 30d(60m=12×5m) 直接 SUM(online) 将在线数放大 6×/12×。
     const samples = await env.DB.prepare(
       `SELECT CAST(bucket_ms / ?1 AS INTEGER) * ?1 AS bucket_ms,
-              COUNT(*) AS samples,
-              SUM(online) AS online,
-              AVG(avg_rtt_ms) AS avg_rtt,
-              MAX(p95_rtt_ms) AS p95_rtt
-       FROM device_samples WHERE bucket_ms>=?2
+              SUM(samples) AS samples,
+              AVG(online) AS online,
+              CASE WHEN SUM(rtt_cnt) > 0 THEN CAST(SUM(rtt_sum) AS REAL) / SUM(rtt_cnt) ELSE NULL END AS avg_rtt,
+              MAX(p95_rtt) AS p95_rtt
+       FROM (
+         SELECT bucket_ms,
+                COUNT(*) AS samples,
+                SUM(online) AS online,
+                SUM(avg_rtt_ms) AS rtt_sum,
+                COUNT(avg_rtt_ms) AS rtt_cnt,
+                MAX(p95_rtt_ms) AS p95_rtt
+         FROM device_samples
+         WHERE bucket_ms>=?2
+         GROUP BY bucket_ms
+       )
        GROUP BY CAST(bucket_ms / ?1 AS INTEGER)
        ORDER BY bucket_ms ASC LIMIT 1000`,
     )
@@ -863,7 +1015,7 @@ async function handleOverview(request: Request, env: Env): Promise<Response> {
       .all<Record<string, number | null>>();
     series = (samples.results || []).map((row) => ({
       ts: Number(row.bucket_ms || 0),
-      online: Number(row.online || 0),
+      online: Math.round(Number(row.online || 0)),
       samples: Number(row.samples || 0),
       avgRttMs: row.avg_rtt == null ? null : Math.round(Number(row.avg_rtt)),
       p95RttMs: row.p95_rtt == null ? null : Number(row.p95_rtt),
@@ -909,8 +1061,8 @@ async function handleDevicesApi(request: Request, env: Env): Promise<Response> {
   const session = await getSession(request, env);
   if (!session) return json({ code: "unauthorized", message: "session required" }, 401);
   const url = new URL(request.url);
-  const page = Math.min(10_000, Math.max(1, Number(url.searchParams.get("page")) || 1));
-  const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get("pageSize")) || 25));
+  const page = queryInt(url.searchParams.get("page"), 1, 1, 10_000);
+  const pageSize = queryInt(url.searchParams.get("pageSize"), 25, 1, 100);
   const q = (url.searchParams.get("q") || "").trim().slice(0, 64);
   const status = (url.searchParams.get("status") || "").trim();
   const path = (url.searchParams.get("path") || "").trim();
@@ -968,7 +1120,8 @@ async function handleDevicesApi(request: Request, env: Env): Promise<Response> {
 async function handleDeviceSamples(request: Request, env: Env, nodeId: string): Promise<Response> {
   const session = await getSession(request, env);
   if (!session) return json({ code: "unauthorized", message: "session required" }, 401);
-  if (!/^[0-9a-f]{16}$/i.test(nodeId)) return json({ code: "bad_request", message: "invalid node_id" }, 400);
+  const normalizedNodeId = nodeId.trim().toLowerCase();
+  if (!/^[0-9a-f]{16}$/.test(normalizedNodeId)) return json({ code: "bad_request", message: "invalid node_id" }, 400);
   const url = new URL(request.url);
   const since = Date.now() - rangeMs(url.searchParams.get("range"));
   const rows = await env.DB.prepare(
@@ -977,10 +1130,10 @@ async function handleDeviceSamples(request: Request, env: Env, nodeId: string): 
      FROM device_samples WHERE node_id=?1 AND bucket_ms>=?2
      ORDER BY bucket_ms DESC LIMIT ${MAX_SAMPLE_ROWS}`,
   )
-    .bind(nodeId, since)
+    .bind(normalizedNodeId, since)
     .all<Record<string, number | string | null>>();
   return json({
-    nodeId,
+    nodeId: normalizedNodeId,
     samples: (rows.results || []).reverse().map((row) => ({
       ts: Number(row.bucket_ms || 0),
       online: Number(row.online || 0) === 1,
@@ -1000,14 +1153,15 @@ async function handleDeviceSamples(request: Request, env: Env, nodeId: string): 
 async function handleDeviceDetail(request: Request, env: Env, nodeId: string): Promise<Response> {
   const session = await getSession(request, env);
   if (!session) return json({ code: "unauthorized", message: "session required" }, 401);
-  if (!/^[0-9a-f]{16}$/i.test(nodeId)) return json({ code: "bad_request", message: "invalid node_id" }, 400);
+  const normalizedNodeId = nodeId.trim().toLowerCase();
+  if (!/^[0-9a-f]{16}$/.test(normalizedNodeId)) return json({ code: "bad_request", message: "invalid node_id" }, 400);
   const row = await env.DB.prepare(
     `SELECT node_id, alias, virtual_ipv4, version, last_ip, online, last_seen_ms, first_seen_ms,
             path_tier, relay_connected, direct_peers, relay_peers, total_peers, avg_rtt_ms,
             p95_rtt_ms, tx_bytes, rx_bytes, uptime_s
      FROM devices WHERE node_id=?1`,
   )
-    .bind(nodeId)
+    .bind(normalizedNodeId)
     .first<DeviceRow>();
   if (!row) return json({ code: "not_found", message: "device not found" }, 404);
   return json({ device: publicDevice(row, Date.now()) });
@@ -1076,9 +1230,8 @@ export async function runRetention(env: Env, now: number = Date.now()): Promise<
   if (OFFLINE_DEVICE_RETENTION_DAYS > 0) {
     const deviceCutoff = now - OFFLINE_DEVICE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
     try {
-      const res = await env.DB.prepare(
-        "DELETE FROM devices WHERE last_seen_ms < ?1 AND online=0",
-      )
+      // 无论退出前是否发过优雅下线（online=0），超过保留期未上报心跳的设备均已失联，必须清理。
+      const res = await env.DB.prepare("DELETE FROM devices WHERE last_seen_ms < ?1")
         .bind(deviceCutoff)
         .run();
       deleted.devices = Number(res?.meta?.changes ?? 0);
@@ -1210,6 +1363,8 @@ export class MeshRoom {
   private readonly peers = new Set<string>();
   private indexed = false;
   private roomHash = "";
+  /** 单调递增连接代数（写入 WS tag `seq:<n>`，Hibernation 唤醒后按最大代数恢复）。 */
+  private connSeq = 0;
 
   private forwarded = 0;
   private dropped = 0;
@@ -1219,6 +1374,16 @@ export class MeshRoom {
   private kicked = 0;
   private lastLogAt = 0;
   private lastDropLogAt = 0;
+
+  private static parseConnSeq(tags: string[]): number {
+    for (const tag of tags) {
+      if (tag.startsWith("seq:")) {
+        const value = Number(tag.slice(4));
+        if (Number.isSafeInteger(value) && value > 0) return value;
+      }
+    }
+    return 0;
+  }
 
   constructor(state: DurableObjectState, env: Env) {
     this.state = state;
@@ -1262,7 +1427,8 @@ export class MeshRoom {
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
-    this.state.acceptWebSocket(server, [peerId]);
+    this.connSeq += 1;
+    this.state.acceptWebSocket(server, [peerId, `seq:${this.connSeq}`]);
     this.sockets.set(peerId, server);
     this.socketPeers.set(server, peerId);
     this.peers.add(peerId);
@@ -1273,32 +1439,59 @@ export class MeshRoom {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  /** Hibernation 唤醒后，内存索引为空；按 tags 重建一次。 */
+  /** Hibernation 唤醒后，内存索引为空；按 tags 重建并仅保留每个 peer 最新代数连接。 */
   private ensureIndex(): void {
     if (this.indexed) return;
     this.indexed = true;
+    const entries: Array<{ ws: WebSocket; peer: string; seq: number; idx: number; closed: boolean }> = [];
+    const best = new Map<string, { seq: number; idx: number }>();
+    let idx = 0;
     for (const ws of this.state.getWebSockets()) {
       const tags = this.state.getTags(ws);
       const peer = tags.find((tag) => validatePeerId(tag));
-      if (!peer || this.sockets.has(peer)) continue;
-      this.sockets.set(peer, ws);
-      this.socketPeers.set(ws, peer);
-      this.peers.add(peer);
+      if (!peer) continue;
+      const seq = MeshRoom.parseConnSeq(tags);
+      if (seq > this.connSeq) this.connSeq = seq;
+      const readyState = (ws as unknown as { readyState?: number }).readyState;
+      const closed = typeof readyState === "number" && (readyState === 2 || readyState === 3);
+      entries.push({ ws, peer, seq, idx, closed });
+      const currentBest = best.get(peer);
+      if (!currentBest || seq > currentBest.seq || (seq === currentBest.seq && idx > currentBest.idx)) {
+        best.set(peer, { seq, idx });
+      }
+      idx += 1;
+    }
+    for (const entry of entries) {
+      const winner = best.get(entry.peer);
+      const isWinner = !!winner && entry.seq === winner.seq && entry.idx === winner.idx;
+      if (isWinner && !entry.closed) {
+        this.sockets.set(entry.peer, entry.ws);
+        this.socketPeers.set(entry.ws, entry.peer);
+        this.peers.add(entry.peer);
+      } else if (!isWinner && !entry.closed) {
+        // 已被更新一代替换的旧连接：绝不入索引，并主动补关。
+        try {
+          entry.ws.close(4001, "replaced by newer connection");
+        } catch {
+          // 已关闭则忽略。
+        }
+      }
     }
   }
 
   /** 一条 WS 二进制消息 = 一个完整 MobiHop 帧（32B 头 + 载荷）。 */
   webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): void {
     this.ensureIndex();
-    const sender = this.senderPeerId(ws);
-    if (!sender) {
+    // 严格校验当前 ws 仍是该 peer 的唯一活跃连接；被踢旧连接不得恢复身份、扣减新连接限速或重新入表。
+    const sender = this.socketPeers.get(ws);
+    if (!sender || this.sockets.get(sender) !== ws) {
       this.invalid += 1;
+      try {
+        ws.close(4001, "replaced by newer connection");
+      } catch {
+        // 已关闭则忽略。
+      }
       return;
-    }
-    if (!this.sockets.has(sender)) {
-      this.sockets.set(sender, ws);
-      this.socketPeers.set(ws, sender);
-      this.peers.add(sender);
     }
     if (typeof message === "string") {
       this.invalid += 1;
@@ -1366,10 +1559,16 @@ export class MeshRoom {
   }
 
   webSocketClose(ws: WebSocket, code: number, reason: string, _wasClean: boolean): void {
-    const peer = this.senderPeerId(ws);
+    this.ensureIndex();
+    const peer = this.socketPeers.get(ws) ?? this.tagPeerId(ws);
     if (peer) {
-      this.remove(ws, peer);
-      this.log("close", peer, reason.length);
+      const wasActive = this.sockets.get(peer) === ws;
+      if (wasActive) {
+        this.remove(ws, peer);
+      } else {
+        this.socketPeers.delete(ws);
+      }
+      this.log(wasActive ? "close" : "close_stale", peer, reason.length);
       try {
         ws.close(code === 4001 ? 4001 : 1000, code === 4001 ? "replaced" : "closed");
       } catch {
@@ -1379,8 +1578,15 @@ export class MeshRoom {
   }
 
   webSocketError(ws: WebSocket, error: unknown): void {
-    const peer = this.senderPeerId(ws);
-    if (peer) this.remove(ws, peer);
+    this.ensureIndex();
+    const peer = this.socketPeers.get(ws) ?? this.tagPeerId(ws);
+    if (peer) {
+      if (this.sockets.get(peer) === ws) {
+        this.remove(ws, peer);
+      } else {
+        this.socketPeers.delete(ws);
+      }
+    }
     this.invalid += 1;
     this.log("error", peer ?? "unknown", 0);
     void error;
@@ -1391,13 +1597,10 @@ export class MeshRoom {
     }
   }
 
-  private senderPeerId(ws: WebSocket): string | null {
-    const indexed = this.socketPeers.get(ws);
-    if (indexed) return indexed;
+  /** 只读读取 ws 的 peer_id 标签（绝不回写 `socketPeers`，防止已踢旧连接复活）。 */
+  private tagPeerId(ws: WebSocket): string | null {
     const tags = this.state.getTags(ws);
-    const tag = tags.find((candidate) => validatePeerId(candidate));
-    if (tag) this.socketPeers.set(ws, tag);
-    return tag ?? null;
+    return tags.find((candidate) => validatePeerId(candidate)) ?? null;
   }
 
   private remove(ws: WebSocket, peer: string): void {

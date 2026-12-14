@@ -1454,7 +1454,7 @@ var SlidingWindow = class {
   totalBytes = 0;
   totalPackets = 0;
   current = null;
-  nextExpireAt = 0;
+  nextExpireAt = Number.POSITIVE_INFINITY;
   constructor(limits) {
     if (limits.windowMs <= 0 || limits.maxBytes <= 0 || limits.maxPackets <= 0) {
       throw new Error("invalid rate limits");
@@ -1464,26 +1464,37 @@ var SlidingWindow = class {
     this.bucketCount = Math.ceil(limits.windowMs / this.bucketMs) + 1;
     this.buckets = Array.from({ length: this.bucketCount }, () => ({ start: 0, bytes: 0, packets: 0 }));
   }
+  recomputeNextExpire() {
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const bucket of this.buckets) {
+      if (bucket.packets !== 0 && bucket.start < earliest) earliest = bucket.start;
+    }
+    this.nextExpireAt = Number.isFinite(earliest) ? earliest + this.limits.windowMs : Number.POSITIVE_INFINITY;
+  }
   expire(nowMs) {
     if (nowMs < this.nextExpireAt) return;
-    this.nextExpireAt = nowMs + this.bucketMs;
     const cutoff = nowMs - this.limits.windowMs;
+    let earliest = Number.POSITIVE_INFINITY;
     for (const bucket of this.buckets) {
-      if (bucket.packets !== 0 && bucket.start <= cutoff) {
+      if (bucket.packets === 0) continue;
+      if (bucket.start <= cutoff) {
         this.totalBytes -= bucket.bytes;
         this.totalPackets -= bucket.packets;
         if (this.current === bucket) this.current = null;
         bucket.start = 0;
         bucket.bytes = 0;
         bucket.packets = 0;
+      } else if (bucket.start < earliest) {
+        earliest = bucket.start;
       }
     }
+    this.nextExpireAt = Number.isFinite(earliest) ? earliest + this.limits.windowMs : Number.POSITIVE_INFINITY;
   }
   bucketFor(nowMs) {
     const start = Math.floor(nowMs / this.bucketMs) * this.bucketMs;
     if (this.current && this.current.start === start) return this.current;
     for (const bucket of this.buckets) {
-      if (bucket.start === start) {
+      if (bucket.packets !== 0 && bucket.start === start) {
         this.current = bucket;
         return bucket;
       }
@@ -1505,6 +1516,7 @@ var SlidingWindow = class {
     oldest.bytes = 0;
     oldest.packets = 0;
     this.current = oldest;
+    this.recomputeNextExpire();
     return oldest;
   }
   allow(nowMs, bytes) {
@@ -1523,6 +1535,8 @@ var SlidingWindow = class {
     bucket.packets += 1;
     this.totalBytes += bytes;
     this.totalPackets += 1;
+    const expireAt = bucket.start + this.limits.windowMs;
+    if (expireAt < this.nextExpireAt) this.nextExpireAt = expireAt;
     return { allowed: true };
   }
   retryAfter(nowMs) {
@@ -1531,7 +1545,7 @@ var SlidingWindow = class {
       if (bucket.packets !== 0 && bucket.start < earliest) earliest = bucket.start;
     }
     if (!Number.isFinite(earliest)) return this.limits.windowMs;
-    return Math.max(0, earliest + this.limits.windowMs - nowMs);
+    return Math.max(1, Math.ceil(earliest + this.limits.windowMs - nowMs));
   }
   /** 窗口内当前用量（观测 / 单测）。 */
   usage(nowMs) {
@@ -1642,34 +1656,71 @@ function html(body, nonce) {
     }
   });
 }
-function requestTooLarge(request) {
+function contentLengthTooLarge(request) {
   const raw = request.headers.get("Content-Length");
   if (!raw) return false;
   const length = Number(raw);
   return Number.isFinite(length) && length > MAX_JSON_BYTES;
 }
+function queryInt(raw, fallback, min, max) {
+  if (raw === null || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  const floored = Math.floor(value);
+  if (floored < min) return min;
+  if (floored > max) return max;
+  return floored;
+}
 function clientIp(request) {
   return request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() || "unknown";
 }
+var RATE_BUCKET_HARD_CAP = 4096;
+var RATE_SWEEP_INTERVAL_MS = 5e3;
 var rateBuckets = /* @__PURE__ */ new Map();
-function allowRate(key, limit, windowMs) {
-  const now = Date.now();
-  if (rateBuckets.size > 2e3) {
-    for (const [entryKey, bucket] of rateBuckets) {
-      if (now - bucket.windowStart >= windowMs) rateBuckets.delete(entryKey);
-    }
-  }
+var lastRateSweepAt = 0;
+function allowRate(key, limit, windowMs, now = Date.now()) {
+  if (limit <= 0) return false;
   const existing = rateBuckets.get(key);
-  if (!existing || now - existing.windowStart >= windowMs) {
-    rateBuckets.set(key, { windowStart: now, count: 1 });
+  if (existing && now < existing.expiresAt) {
+    if (existing.count >= limit) return false;
+    existing.count += 1;
     return true;
   }
-  if (existing.count >= limit) return false;
-  existing.count += 1;
+  if (existing) {
+    rateBuckets.delete(key);
+  }
+  if (rateBuckets.size >= RATE_BUCKET_HARD_CAP && now - lastRateSweepAt >= RATE_SWEEP_INTERVAL_MS) {
+    lastRateSweepAt = now;
+    for (const [entryKey, bucket] of rateBuckets) {
+      if (now >= bucket.expiresAt) rateBuckets.delete(entryKey);
+    }
+  }
+  let inspected = 0;
+  while (rateBuckets.size >= RATE_BUCKET_HARD_CAP && inspected < 8) {
+    const first = rateBuckets.entries().next();
+    if (first.done) break;
+    const [oldestKey, oldestBucket] = first.value;
+    if (now >= oldestBucket.expiresAt) {
+      rateBuckets.delete(oldestKey);
+      inspected += 1;
+    } else {
+      break;
+    }
+  }
+  while (rateBuckets.size >= RATE_BUCKET_HARD_CAP) {
+    const oldestKey = rateBuckets.keys().next().value;
+    if (oldestKey === void 0) break;
+    rateBuckets.delete(oldestKey);
+  }
+  rateBuckets.set(key, { windowStart: now, expiresAt: now + windowMs, count: 1 });
   return true;
 }
 function resetRateLimits() {
   rateBuckets.clear();
+  lastRateSweepAt = 0;
+}
+function rateBucketCount() {
+  return rateBuckets.size;
 }
 function parseCookies(request) {
   const header = request.headers.get("Cookie") || "";
@@ -1785,14 +1836,89 @@ function validSetupToken(env, provided) {
 function passwordFromBody(body, key = "password") {
   return typeof body[key] === "string" ? body[key] : "";
 }
-async function readBody(request) {
-  if (requestTooLarge(request)) return null;
-  try {
-    const body = await request.json();
-    return body && typeof body === "object" && !Array.isArray(body) ? body : null;
-  } catch {
-    return null;
+async function readJsonBody(request) {
+  if (contentLengthTooLarge(request)) {
+    return { ok: false, reason: "too_large" };
   }
+  const bodyStream = request.body;
+  if (bodyStream && typeof bodyStream.getReader === "function") {
+    const reader = bodyStream.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_JSON_BYTES) {
+          await reader.cancel().catch(() => {
+          });
+          return { ok: false, reason: "too_large" };
+        }
+        chunks.push(value);
+      }
+    } catch {
+      return { ok: false, reason: "invalid" };
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+      }
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(merged));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ok: true, body: parsed } : { ok: false, reason: "invalid" };
+    } catch {
+      return { ok: false, reason: "invalid" };
+    }
+  }
+  if (typeof request.arrayBuffer === "function") {
+    try {
+      const buf = await request.arrayBuffer();
+      if (buf.byteLength > MAX_JSON_BYTES) return { ok: false, reason: "too_large" };
+      const parsed = JSON.parse(new TextDecoder().decode(buf));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ok: true, body: parsed } : { ok: false, reason: "invalid" };
+    } catch {
+      return { ok: false, reason: "invalid" };
+    }
+  }
+  if (typeof request.text === "function") {
+    try {
+      const text = await request.text();
+      if (new TextEncoder().encode(text).byteLength > MAX_JSON_BYTES) {
+        return { ok: false, reason: "too_large" };
+      }
+      const parsed = JSON.parse(text);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ok: true, body: parsed } : { ok: false, reason: "invalid" };
+    } catch {
+      return { ok: false, reason: "invalid" };
+    }
+  }
+  try {
+    const parsed = await request.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, reason: "invalid" };
+    }
+    if (new TextEncoder().encode(JSON.stringify(parsed)).byteLength > MAX_JSON_BYTES) {
+      return { ok: false, reason: "too_large" };
+    }
+    return { ok: true, body: parsed };
+  } catch {
+    return { ok: false, reason: "invalid" };
+  }
+}
+function jsonBodyError(reason) {
+  if (reason === "too_large") {
+    return json({ code: "payload_too_large", message: "body too large" }, 413);
+  }
+  return json({ code: "bad_request", message: "invalid json" }, 400);
 }
 async function handleAuthStatus(request, env) {
   const session = await getSession(request, env);
@@ -1813,8 +1939,9 @@ async function handleAuthSetup(request, env) {
   if (await hasPassword(env)) {
     return json({ code: "conflict", message: "password already set; use /auth/reset" }, 409);
   }
-  const body = await readBody(request);
-  if (!body) return json({ code: "bad_request", message: "invalid json" }, 400);
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return jsonBodyError(parsedBody.reason);
+  const body = parsedBody.body;
   if (!env.MONITOR_SETUP_TOKEN) {
     return json({ code: "setup_token_missing", message: "MONITOR_SETUP_TOKEN is not configured" }, 503);
   }
@@ -1846,8 +1973,9 @@ async function handleAuthReset(request, env) {
   if (!env.MONITOR_SETUP_TOKEN) {
     return json({ code: "setup_token_missing", message: "MONITOR_SETUP_TOKEN is not configured" }, 503);
   }
-  const body = await readBody(request);
-  if (!body) return json({ code: "bad_request", message: "invalid json" }, 400);
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return jsonBodyError(parsedBody.reason);
+  const body = parsedBody.body;
   if (!validSetupToken(env, setupTokenFrom(request, body))) {
     return json({ code: "unauthorized", message: "invalid setup token" }, 401);
   }
@@ -1884,6 +2012,7 @@ async function allowAuthAttempt(request, env, kind, limit = 10) {
   }
 }
 async function authenticatePassword(env, password) {
+  if (password.length < 1 || password.length > 256) return null;
   const row = await env.DB.prepare("SELECT password_hash, salt FROM auth WHERE id=1").first();
   if (!row) return null;
   const hash = await deriveHash(password, unb64(row.salt));
@@ -1910,8 +2039,9 @@ async function handleAuthLogin(request, env) {
   if (!await hasPassword(env)) {
     return json({ code: "setup_required", message: "password not set" }, 412);
   }
-  const body = await readBody(request);
-  if (!body) return json({ code: "bad_request", message: "invalid json" }, 400);
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return jsonBodyError(parsedBody.reason);
+  const body = parsedBody.body;
   const password = passwordFromBody(body);
   if (password.length < 1 || password.length > 256) {
     return json({ code: "unauthorized", message: "invalid password" }, 401);
@@ -1934,9 +2064,14 @@ async function handleAuthToken(request, env) {
   if (!await hasPassword(env)) {
     return json({ code: "setup_required", message: "password not set" }, 412);
   }
-  const body = await readBody(request);
-  if (!body) return json({ code: "bad_request", message: "invalid json" }, 400);
-  const issued = await authenticatePassword(env, passwordFromBody(body));
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return jsonBodyError(parsedBody.reason);
+  const body = parsedBody.body;
+  const password = passwordFromBody(body);
+  if (password.length < 1 || password.length > 256) {
+    return json({ code: "unauthorized", message: "invalid password" }, 401);
+  }
+  const issued = await authenticatePassword(env, password);
   if (!issued) return json({ code: "unauthorized", message: "invalid password" }, 401);
   return json({
     ok: true,
@@ -1964,10 +2099,14 @@ async function handleAuthChangePassword(request, env) {
       "Retry-After": "60"
     });
   }
-  const body = await readBody(request);
-  if (!body) return json({ code: "bad_request", message: "invalid json" }, 400);
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return jsonBodyError(parsedBody.reason);
+  const body = parsedBody.body;
   const oldPassword = passwordFromBody(body, "oldPassword");
   const newPassword = passwordFromBody(body, "newPassword");
+  if (oldPassword.length < 1 || oldPassword.length > 256) {
+    return json({ code: "unauthorized", message: "invalid old password" }, 401);
+  }
   if (newPassword.length < 8 || newPassword.length > 256) {
     return json({ code: "bad_request", message: "new password must be 8..256 chars" }, 400);
   }
@@ -2011,15 +2150,9 @@ async function handleHeartbeat(request, env) {
   if (!timingSafeEqual(token, env.MONITOR_TOKEN)) {
     return json({ code: "unauthorized", message: "invalid monitor token" }, 401);
   }
-  if (requestTooLarge(request)) return json({ code: "payload_too_large", message: "body too large" }, 413);
-  let body;
-  try {
-    const parsed = await request.json();
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("object");
-    body = parsed;
-  } catch {
-    return json({ code: "bad_request", message: "invalid json" }, 400);
-  }
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return jsonBodyError(parsedBody.reason);
+  const body = parsedBody.body;
   const nodeId = String(body.node_id ?? "").trim().toLowerCase();
   if (!/^[0-9a-f]{16}$/.test(nodeId)) {
     return json({ code: "bad_request", message: "node_id must be 16 hex" }, 400);
@@ -2137,7 +2270,7 @@ async function handleDevices(request, env) {
   const session = await getSession(request, env);
   if (!session) return json({ code: "unauthorized", message: "session required" }, 401);
   const url = new URL(request.url);
-  const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit")) || 200));
+  const limit = queryInt(url.searchParams.get("limit"), 200, 1, 500);
   const { results } = await env.DB.prepare(
     `SELECT node_id, alias, virtual_ipv4, version, last_ip, online, last_seen_ms, first_seen_ms,
             path_tier, relay_connected, direct_peers, relay_peers, total_peers, avg_rtt_ms,
@@ -2193,17 +2326,27 @@ async function handleOverview(request, env) {
   try {
     const samples = await env.DB.prepare(
       `SELECT CAST(bucket_ms / ?1 AS INTEGER) * ?1 AS bucket_ms,
-              COUNT(*) AS samples,
-              SUM(online) AS online,
-              AVG(avg_rtt_ms) AS avg_rtt,
-              MAX(p95_rtt_ms) AS p95_rtt
-       FROM device_samples WHERE bucket_ms>=?2
+              SUM(samples) AS samples,
+              AVG(online) AS online,
+              CASE WHEN SUM(rtt_cnt) > 0 THEN CAST(SUM(rtt_sum) AS REAL) / SUM(rtt_cnt) ELSE NULL END AS avg_rtt,
+              MAX(p95_rtt) AS p95_rtt
+       FROM (
+         SELECT bucket_ms,
+                COUNT(*) AS samples,
+                SUM(online) AS online,
+                SUM(avg_rtt_ms) AS rtt_sum,
+                COUNT(avg_rtt_ms) AS rtt_cnt,
+                MAX(p95_rtt_ms) AS p95_rtt
+         FROM device_samples
+         WHERE bucket_ms>=?2
+         GROUP BY bucket_ms
+       )
        GROUP BY CAST(bucket_ms / ?1 AS INTEGER)
        ORDER BY bucket_ms ASC LIMIT 1000`
     ).bind(seriesBucketMs, since).all();
     series = (samples.results || []).map((row) => ({
       ts: Number(row.bucket_ms || 0),
-      online: Number(row.online || 0),
+      online: Math.round(Number(row.online || 0)),
       samples: Number(row.samples || 0),
       avgRttMs: row.avg_rtt == null ? null : Math.round(Number(row.avg_rtt)),
       p95RttMs: row.p95_rtt == null ? null : Number(row.p95_rtt)
@@ -2246,8 +2389,8 @@ async function handleDevicesApi(request, env) {
   const session = await getSession(request, env);
   if (!session) return json({ code: "unauthorized", message: "session required" }, 401);
   const url = new URL(request.url);
-  const page = Math.min(1e4, Math.max(1, Number(url.searchParams.get("page")) || 1));
-  const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get("pageSize")) || 25));
+  const page = queryInt(url.searchParams.get("page"), 1, 1, 1e4);
+  const pageSize = queryInt(url.searchParams.get("pageSize"), 25, 1, 100);
   const q = (url.searchParams.get("q") || "").trim().slice(0, 64);
   const status = (url.searchParams.get("status") || "").trim();
   const path = (url.searchParams.get("path") || "").trim();
@@ -2300,7 +2443,8 @@ async function handleDevicesApi(request, env) {
 async function handleDeviceSamples(request, env, nodeId) {
   const session = await getSession(request, env);
   if (!session) return json({ code: "unauthorized", message: "session required" }, 401);
-  if (!/^[0-9a-f]{16}$/i.test(nodeId)) return json({ code: "bad_request", message: "invalid node_id" }, 400);
+  const normalizedNodeId = nodeId.trim().toLowerCase();
+  if (!/^[0-9a-f]{16}$/.test(normalizedNodeId)) return json({ code: "bad_request", message: "invalid node_id" }, 400);
   const url = new URL(request.url);
   const since = Date.now() - rangeMs(url.searchParams.get("range"));
   const rows = await env.DB.prepare(
@@ -2308,9 +2452,9 @@ async function handleDeviceSamples(request, env, nodeId) {
             avg_rtt_ms, p95_rtt_ms, tx_bytes, rx_bytes
      FROM device_samples WHERE node_id=?1 AND bucket_ms>=?2
      ORDER BY bucket_ms DESC LIMIT ${MAX_SAMPLE_ROWS}`
-  ).bind(nodeId, since).all();
+  ).bind(normalizedNodeId, since).all();
   return json({
-    nodeId,
+    nodeId: normalizedNodeId,
     samples: (rows.results || []).reverse().map((row) => ({
       ts: Number(row.bucket_ms || 0),
       online: Number(row.online || 0) === 1,
@@ -2329,13 +2473,14 @@ async function handleDeviceSamples(request, env, nodeId) {
 async function handleDeviceDetail(request, env, nodeId) {
   const session = await getSession(request, env);
   if (!session) return json({ code: "unauthorized", message: "session required" }, 401);
-  if (!/^[0-9a-f]{16}$/i.test(nodeId)) return json({ code: "bad_request", message: "invalid node_id" }, 400);
+  const normalizedNodeId = nodeId.trim().toLowerCase();
+  if (!/^[0-9a-f]{16}$/.test(normalizedNodeId)) return json({ code: "bad_request", message: "invalid node_id" }, 400);
   const row = await env.DB.prepare(
     `SELECT node_id, alias, virtual_ipv4, version, last_ip, online, last_seen_ms, first_seen_ms,
             path_tier, relay_connected, direct_peers, relay_peers, total_peers, avg_rtt_ms,
             p95_rtt_ms, tx_bytes, rx_bytes, uptime_s
      FROM devices WHERE node_id=?1`
-  ).bind(nodeId).first();
+  ).bind(normalizedNodeId).first();
   if (!row) return json({ code: "not_found", message: "device not found" }, 404);
   return json({ device: publicDevice(row, Date.now()) });
 }
@@ -2376,9 +2521,7 @@ async function runRetention(env, now = Date.now()) {
   if (OFFLINE_DEVICE_RETENTION_DAYS > 0) {
     const deviceCutoff = now - OFFLINE_DEVICE_RETENTION_DAYS * 24 * 60 * 60 * 1e3;
     try {
-      const res = await env.DB.prepare(
-        "DELETE FROM devices WHERE last_seen_ms < ?1 AND online=0"
-      ).bind(deviceCutoff).run();
+      const res = await env.DB.prepare("DELETE FROM devices WHERE last_seen_ms < ?1").bind(deviceCutoff).run();
       deleted.devices = Number(res?.meta?.changes ?? 0);
     } catch {
     }
@@ -2475,7 +2618,7 @@ var index_default = {
     );
   }
 };
-var MeshRoom = class {
+var MeshRoom = class _MeshRoom {
   state;
   limits;
   maxPeers;
@@ -2487,6 +2630,8 @@ var MeshRoom = class {
   peers = /* @__PURE__ */ new Set();
   indexed = false;
   roomHash = "";
+  /** 单调递增连接代数（写入 WS tag `seq:<n>`，Hibernation 唤醒后按最大代数恢复）。 */
+  connSeq = 0;
   forwarded = 0;
   dropped = 0;
   rateLimited = 0;
@@ -2495,6 +2640,15 @@ var MeshRoom = class {
   kicked = 0;
   lastLogAt = 0;
   lastDropLogAt = 0;
+  static parseConnSeq(tags) {
+    for (const tag of tags) {
+      if (tag.startsWith("seq:")) {
+        const value = Number(tag.slice(4));
+        if (Number.isSafeInteger(value) && value > 0) return value;
+      }
+    }
+    return 0;
+  }
   constructor(state, env) {
     this.state = state;
     this.limits = limitsFromEnv(env);
@@ -2531,7 +2685,8 @@ var MeshRoom = class {
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
-    this.state.acceptWebSocket(server, [peerId]);
+    this.connSeq += 1;
+    this.state.acceptWebSocket(server, [peerId, `seq:${this.connSeq}`]);
     this.sockets.set(peerId, server);
     this.socketPeers.set(server, peerId);
     this.peers.add(peerId);
@@ -2539,31 +2694,54 @@ var MeshRoom = class {
     this.log("join", peerId, 0);
     return new Response(null, { status: 101, webSocket: client });
   }
-  /** Hibernation 唤醒后，内存索引为空；按 tags 重建一次。 */
+  /** Hibernation 唤醒后，内存索引为空；按 tags 重建并仅保留每个 peer 最新代数连接。 */
   ensureIndex() {
     if (this.indexed) return;
     this.indexed = true;
+    const entries = [];
+    const best = /* @__PURE__ */ new Map();
+    let idx = 0;
     for (const ws of this.state.getWebSockets()) {
       const tags = this.state.getTags(ws);
       const peer = tags.find((tag) => validatePeerId(tag));
-      if (!peer || this.sockets.has(peer)) continue;
-      this.sockets.set(peer, ws);
-      this.socketPeers.set(ws, peer);
-      this.peers.add(peer);
+      if (!peer) continue;
+      const seq = _MeshRoom.parseConnSeq(tags);
+      if (seq > this.connSeq) this.connSeq = seq;
+      const readyState = ws.readyState;
+      const closed = typeof readyState === "number" && (readyState === 2 || readyState === 3);
+      entries.push({ ws, peer, seq, idx, closed });
+      const currentBest = best.get(peer);
+      if (!currentBest || seq > currentBest.seq || seq === currentBest.seq && idx > currentBest.idx) {
+        best.set(peer, { seq, idx });
+      }
+      idx += 1;
+    }
+    for (const entry of entries) {
+      const winner = best.get(entry.peer);
+      const isWinner = !!winner && entry.seq === winner.seq && entry.idx === winner.idx;
+      if (isWinner && !entry.closed) {
+        this.sockets.set(entry.peer, entry.ws);
+        this.socketPeers.set(entry.ws, entry.peer);
+        this.peers.add(entry.peer);
+      } else if (!isWinner && !entry.closed) {
+        try {
+          entry.ws.close(4001, "replaced by newer connection");
+        } catch {
+        }
+      }
     }
   }
   /** 一条 WS 二进制消息 = 一个完整 MobiHop 帧（32B 头 + 载荷）。 */
   webSocketMessage(ws, message) {
     this.ensureIndex();
-    const sender = this.senderPeerId(ws);
-    if (!sender) {
+    const sender = this.socketPeers.get(ws);
+    if (!sender || this.sockets.get(sender) !== ws) {
       this.invalid += 1;
+      try {
+        ws.close(4001, "replaced by newer connection");
+      } catch {
+      }
       return;
-    }
-    if (!this.sockets.has(sender)) {
-      this.sockets.set(sender, ws);
-      this.socketPeers.set(ws, sender);
-      this.peers.add(sender);
     }
     if (typeof message === "string") {
       this.invalid += 1;
@@ -2626,10 +2804,16 @@ var MeshRoom = class {
     }
   }
   webSocketClose(ws, code, reason, _wasClean) {
-    const peer = this.senderPeerId(ws);
+    this.ensureIndex();
+    const peer = this.socketPeers.get(ws) ?? this.tagPeerId(ws);
     if (peer) {
-      this.remove(ws, peer);
-      this.log("close", peer, reason.length);
+      const wasActive = this.sockets.get(peer) === ws;
+      if (wasActive) {
+        this.remove(ws, peer);
+      } else {
+        this.socketPeers.delete(ws);
+      }
+      this.log(wasActive ? "close" : "close_stale", peer, reason.length);
       try {
         ws.close(code === 4001 ? 4001 : 1e3, code === 4001 ? "replaced" : "closed");
       } catch {
@@ -2637,8 +2821,15 @@ var MeshRoom = class {
     }
   }
   webSocketError(ws, error) {
-    const peer = this.senderPeerId(ws);
-    if (peer) this.remove(ws, peer);
+    this.ensureIndex();
+    const peer = this.socketPeers.get(ws) ?? this.tagPeerId(ws);
+    if (peer) {
+      if (this.sockets.get(peer) === ws) {
+        this.remove(ws, peer);
+      } else {
+        this.socketPeers.delete(ws);
+      }
+    }
     this.invalid += 1;
     this.log("error", peer ?? "unknown", 0);
     void error;
@@ -2647,13 +2838,10 @@ var MeshRoom = class {
     } catch {
     }
   }
-  senderPeerId(ws) {
-    const indexed = this.socketPeers.get(ws);
-    if (indexed) return indexed;
+  /** 只读读取 ws 的 peer_id 标签（绝不回写 `socketPeers`，防止已踢旧连接复活）。 */
+  tagPeerId(ws) {
     const tags = this.state.getTags(ws);
-    const tag = tags.find((candidate) => validatePeerId(candidate));
-    if (tag) this.socketPeers.set(ws, tag);
-    return tag ?? null;
+    return tags.find((candidate) => validatePeerId(candidate)) ?? null;
   }
   remove(ws, peer) {
     this.socketPeers.delete(ws);
@@ -2723,8 +2911,11 @@ function normalizeBinary(message) {
 var WIRE_FRAME_LIMIT = MAX_WIRE_FRAME;
 export {
   MeshRoom,
+  RATE_BUCKET_HARD_CAP,
   WIRE_FRAME_LIMIT,
+  allowRate,
   index_default as default,
+  rateBucketCount,
   resetRateLimits,
   runRetention
 };

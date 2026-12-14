@@ -241,7 +241,7 @@ export class SlidingWindow {
   private totalBytes = 0;
   private totalPackets = 0;
   private current: { start: number; bytes: number; packets: number } | null = null;
-  private nextExpireAt = 0;
+  private nextExpireAt = Number.POSITIVE_INFINITY;
 
   constructor(limits: RateLimits) {
     if (limits.windowMs <= 0 || limits.maxBytes <= 0 || limits.maxPackets <= 0) {
@@ -255,28 +255,44 @@ export class SlidingWindow {
     this.buckets = Array.from({ length: this.bucketCount }, () => ({ start: 0, bytes: 0, packets: 0 }));
   }
 
-  private expire(nowMs: number): void {
-    // 同一 100ms 桶内的调用不必重复扫桶：最多多计一个桶，限速只会更保守。
-    if (nowMs < this.nextExpireAt) return;
-    this.nextExpireAt = nowMs + this.bucketMs;
-    const cutoff = nowMs - this.limits.windowMs;
+  private recomputeNextExpire(): void {
+    let earliest = Number.POSITIVE_INFINITY;
     for (const bucket of this.buckets) {
-      if (bucket.packets !== 0 && bucket.start <= cutoff) {
+      if (bucket.packets !== 0 && bucket.start < earliest) earliest = bucket.start;
+    }
+    this.nextExpireAt = Number.isFinite(earliest)
+      ? earliest + this.limits.windowMs
+      : Number.POSITIVE_INFINITY;
+  }
+
+  private expire(nowMs: number): void {
+    // 仅当最早非空桶已到达过期时刻（earliest.start + windowMs）时才扫桶，精确无误拒。
+    if (nowMs < this.nextExpireAt) return;
+    const cutoff = nowMs - this.limits.windowMs;
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const bucket of this.buckets) {
+      if (bucket.packets === 0) continue;
+      if (bucket.start <= cutoff) {
         this.totalBytes -= bucket.bytes;
         this.totalPackets -= bucket.packets;
         if (this.current === bucket) this.current = null;
         bucket.start = 0;
         bucket.bytes = 0;
         bucket.packets = 0;
+      } else if (bucket.start < earliest) {
+        earliest = bucket.start;
       }
     }
+    this.nextExpireAt = Number.isFinite(earliest)
+      ? earliest + this.limits.windowMs
+      : Number.POSITIVE_INFINITY;
   }
 
   private bucketFor(nowMs: number): { start: number; bytes: number; packets: number } {
     const start = Math.floor(nowMs / this.bucketMs) * this.bucketMs;
     if (this.current && this.current.start === start) return this.current;
     for (const bucket of this.buckets) {
-      if (bucket.start === start) {
+      if (bucket.packets !== 0 && bucket.start === start) {
         this.current = bucket;
         return bucket;
       }
@@ -299,6 +315,7 @@ export class SlidingWindow {
     oldest.bytes = 0;
     oldest.packets = 0;
     this.current = oldest;
+    this.recomputeNextExpire();
     return oldest;
   }
 
@@ -318,6 +335,8 @@ export class SlidingWindow {
     bucket.packets += 1;
     this.totalBytes += bytes;
     this.totalPackets += 1;
+    const expireAt = bucket.start + this.limits.windowMs;
+    if (expireAt < this.nextExpireAt) this.nextExpireAt = expireAt;
     return { allowed: true };
   }
 
@@ -327,7 +346,7 @@ export class SlidingWindow {
       if (bucket.packets !== 0 && bucket.start < earliest) earliest = bucket.start;
     }
     if (!Number.isFinite(earliest)) return this.limits.windowMs;
-    return Math.max(0, earliest + this.limits.windowMs - nowMs);
+    return Math.max(1, Math.ceil(earliest + this.limits.windowMs - nowMs));
   }
 
   /** 窗口内当前用量（观测 / 单测）。 */
