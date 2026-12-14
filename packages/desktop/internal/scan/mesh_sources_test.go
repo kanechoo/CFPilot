@@ -2,6 +2,8 @@ package scan
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -81,5 +83,48 @@ func TestParseSourcePayloadKeepsPortForMesh(t *testing.T) {
 	}
 	if p, ok := got["104.16.1.1"]; !ok || p != 0 {
 		t.Errorf("裸 IP 不应带端口，实际 %d", p)
+	}
+}
+
+// M-36：IPv6+端口必须加方括号（net.JoinHostPort），且 HTTP 重定向必须重新过 SSRF 校验。
+func TestFetchMeshEntryCandidatesIPv6BracketsAndSSRFRedirect(t *testing.T) {
+	// 1) IPv6 + port 格式化
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := "[2606:4700::1]:8443#hk\n2606:4700::2\n146.56.223.6:8443\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Header:     make(http.Header),
+		}, nil
+	})
+	got, err := fetchMeshEntryCandidatesWithTransport(context.Background(), tr, "https://bestcf.pages.dev/list.txt", 0, 10)
+	if err != nil {
+		t.Fatalf("拉取应成功：%v", err)
+	}
+	want := []string{"[2606:4700::1]:8443", "2606:4700::2", "146.56.223.6:8443"}
+	if len(got) != len(want) {
+		t.Fatalf("结果条数不对：got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("第 %d 条应为 %q，实际 %q", i, want[i], got[i])
+		}
+	}
+
+	// 2) 重定向到私网/回环必须被 CheckRedirect 拦截
+	ssrfTr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "127.0.0.1" {
+			t.Fatal("不应把请求真的发到 127.0.0.1")
+		}
+		h := make(http.Header)
+		h.Set("Location", "https://127.0.0.1/internal")
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Body:       io.NopCloser(strings.NewReader("")),
+			Header:     h,
+		}, nil
+	})
+	if _, err := fetchMeshEntryCandidatesWithTransport(context.Background(), ssrfTr, "https://bestcf.pages.dev/list.txt", 0, 10); err == nil {
+		t.Fatal("重定向至回环地址应被 SSRF 校验拒绝")
 	}
 }

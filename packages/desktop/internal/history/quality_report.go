@@ -436,8 +436,43 @@ func BuildQualityReport(list []Session, sessionID, ip string, port int, now time
 	add("history.successRate", "available", r.History.SuccessRate, "仅统计保留的优选与复测样本，不代表全部候选")
 	return r, nil
 }
+// normalizeTargetHost 归一化质量报告目标：兼容 IPv4、IPv6 与优选域名。
+func normalizeTargetHost(raw string) (ip net.IP, host string, ok bool) {
+	h := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), "[]"))
+	if h == "" {
+		return nil, "", false
+	}
+	if parsed := net.ParseIP(h); parsed != nil {
+		return parsed, parsed.String(), true
+	}
+	h = strings.ToLower(strings.TrimSuffix(h, "."))
+	if len(h) == 0 || len(h) > 253 || !strings.Contains(h, ".") {
+		return nil, "", false
+	}
+	if strings.HasPrefix(h, ".") || strings.HasPrefix(h, "-") || strings.HasSuffix(h, "-") || strings.Contains(h, "..") {
+		return nil, "", false
+	}
+	for _, r := range h {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '.' || r == '_') {
+			return nil, "", false
+		}
+	}
+	return nil, h, true
+}
+
 func sameTarget(a string, ap int, b string, bp int) bool {
-	return net.ParseIP(a) != nil && net.ParseIP(a).Equal(net.ParseIP(b)) && ap == bp
+	if ap != bp {
+		return false
+	}
+	ipa, ha, oka := normalizeTargetHost(a)
+	ipb, hb, okb := normalizeTargetHost(b)
+	if !oka || !okb {
+		return false
+	}
+	if ipa != nil && ipb != nil {
+		return ipa.Equal(ipb)
+	}
+	return ipa == nil && ipb == nil && ha == hb
 }
 
 // purityScoreValue 返回纯净度评分的可展示值（未取到时为 nil）。
@@ -485,7 +520,7 @@ func firstNonEmptyStr(values ...string) string {
 
 // SaveQualityReport 将独立实验报告存入指定会话；调用方不得把无绑定的出口结果关联候选。
 func (s *Store) SaveQualityReport(sessionID string, report QualityReport) error {
-	if report.Version != 1 || net.ParseIP(report.IP) == nil || report.Port < 1 || report.Port > 65535 {
+	if _, _, ok := normalizeTargetHost(report.IP); report.Version != 1 || !ok || report.Port < 1 || report.Port > 65535 {
 		return errors.New("IP 质量报告无效")
 	}
 	historyMu.Lock()

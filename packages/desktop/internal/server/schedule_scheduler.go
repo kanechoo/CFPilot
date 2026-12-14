@@ -172,13 +172,32 @@ func (s *Server) runScheduledTask(ctx context.Context, task schedule.Task) {
 		s.logLevel("定时优选：本轮有其它任务在执行，跳过「"+task.Name+"」", "warn")
 		return
 	}
-	defer func() { s.sched.end(nil) }()
+	var taskErr error
+	defer func() { s.sched.end(taskErr) }()
 
+	// 与手动 / 一键优选共用 s.scan 互斥锁：正在跑手动或一键优选时跳过本轮，
+	// 不标记任务已执行，待下一 tick（仍在 30 分钟运行窗口内）再试，避免抢带宽破坏测速。
+	s.scan.mu.Lock()
+	if s.scan.running {
+		s.scan.mu.Unlock()
+		s.logLevel("定时优选：当前已有扫描在执行，跳过「"+task.Name+"」（稍后重试）", "warn")
+		return
+	}
 	runCtx, cancel := context.WithTimeout(ctx, schedMaxRun)
-	defer cancel()
+	s.scan.running = true
+	s.scan.cancel = cancel
+	s.scan.mu.Unlock()
+	defer func() {
+		s.scan.mu.Lock()
+		s.scan.running = false
+		s.scan.cancel = nil
+		s.scan.mu.Unlock()
+		cancel()
+	}()
 
 	summary, entries, host, note, err := s.executeScheduledTask(runCtx, task)
 	if err != nil {
+		taskErr = err
 		s.finishScheduledTask(task, schedule.StatusFailed, err.Error(), 0, "")
 		return
 	}
@@ -346,12 +365,20 @@ func (s *Server) executeScheduledTask(ctx context.Context, task schedule.Task) (
 		},
 	})
 	if err != nil {
+		// 未取消且已产生真实探测观测时保留本轮学习成果（如国家筛选 0 命中但前面阶段观测均有效）。
+		if ctx.Err() == nil {
+			s.saveAdaptive(adaptive)
+		}
 		return nil, nil, "", "", err
 	}
 
-	// ---- 5. 写优选历史（与手动优选同一套留底，便于回看与复测）----
+	// 持久化本轮自适应观测（与手动优选 / 一键优选一致）。
+	s.saveAdaptive(adaptive)
+
+	// ---- 5. 写优选历史（与手动优选同一套留底，便于回看、复测与 A/B 对照）----
 	s.saveScanHistory("scheduled", host, wsPath, scan.ProbeDefaultPath,
-		task.Scan.SpeedMode == "off", summary.Entries, "", historyStats(summary), false, 0)
+		task.Scan.SpeedMode == "off", summary.Entries, s.scanHistoryProfileID(adaptive),
+		historyStats(summary), adaptive.enabled, s.exploreRateOf())
 
 	// ---- 6. 写本地 IP 池（IP 去重覆盖）----
 	entries := make([]schedule.PoolEntry, 0, len(summary.Entries))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -56,9 +57,14 @@ func BuiltinMeshEntrySources() []MeshEntrySource {
 
 // FetchMeshEntryCandidates 拉取一份第三方清单并解析成候选（保留端口）。
 //
-// 只接受 HTTPS，且用 ValidateSourceURL 拒绝内网/回环地址（防 SSRF）。
-// 返回 "ip" 或 "ip:port" 形式的字符串，已去重、截断到 max。
+// 只接受 HTTPS，且用 ValidateSourceURL 拒绝内网/回环地址（含逐跳重定向复检，防 SSRF）。
+// 返回 "ip" 或 "ip:port" / "[v6]:port" 形式的字符串，已去重、截断到 max。
 func FetchMeshEntryCandidates(ctx context.Context, rawURL string, timeout time.Duration, max int) ([]string, error) {
+	return fetchMeshEntryCandidatesWithTransport(ctx, nil, rawURL, timeout, max)
+}
+
+// fetchMeshEntryCandidatesWithTransport 允许单测注入 Transport，同时强制启用 SSRF 重定向校验。
+func fetchMeshEntryCandidatesWithTransport(ctx context.Context, transport http.RoundTripper, rawURL string, timeout time.Duration, max int) ([]string, error) {
 	u, err := ValidateSourceURL(rawURL, false)
 	if err != nil {
 		return nil, err
@@ -72,12 +78,24 @@ func FetchMeshEntryCandidates(ctx context.Context, rawURL string, timeout time.D
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) > SourceMaxRedirects {
+				return fmt.Errorf("重定向超过 %d 跳上限", SourceMaxRedirects)
+			}
+			_, err := ValidateSourceURL(req.URL.String(), false)
+			return err
+		},
+	}
+
 	req, err := http.NewRequestWithContext(cctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "CFPilot-Mesh/1.0")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("拉取失败：%w", err)
 	}
@@ -95,13 +113,13 @@ func FetchMeshEntryCandidates(ctx context.Context, rawURL string, timeout time.D
 	seen := make(map[string]bool, len(parsed))
 	out := make([]string, 0, len(parsed))
 	for _, c := range parsed {
-		host := strings.TrimSpace(c.IP)
+		host := strings.Trim(strings.TrimSpace(c.IP), "[]")
 		if host == "" {
 			continue
 		}
 		key := host
 		if c.Port != nil && *c.Port > 0 {
-			key = host + ":" + strconv.Itoa(*c.Port)
+			key = net.JoinHostPort(host, strconv.Itoa(*c.Port))
 		}
 		if seen[key] {
 			continue

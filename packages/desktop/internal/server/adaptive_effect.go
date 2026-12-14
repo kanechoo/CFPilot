@@ -73,10 +73,26 @@ func (s *Server) handleAdaptiveEffect(w http.ResponseWriter, r *http.Request) {
 	if profileID == "" {
 		profileID = s.currentProfileID()
 	}
+	if profileID == "" {
+		profileID = s.configuredProfileID()
+	}
 	list, err := s.historyStore().Load()
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "读取历史失败：" + err.Error()})
 		return
+	}
+
+	// 同一档案的开启/关闭轮次参与对照；
+	// 兼容旧版本关闭自适应时写入的空 NetworkProfileID 历史对照记录（仅限 !sess.Adaptive），
+	// 同时严格排除明确属于其它档案的会话。
+	matchesProfile := func(sess history.Session) bool {
+		if profileID == "" {
+			return true
+		}
+		if sess.NetworkProfileID == profileID {
+			return true
+		}
+		return !sess.Adaptive && sess.NetworkProfileID == ""
 	}
 
 	// 只取同一档案、同一域名的会话 —— 换了域名或档案就不是同一实验了。
@@ -89,7 +105,7 @@ func (s *Server) handleAdaptiveEffect(w http.ResponseWriter, r *http.Request) {
 		if sess.Stats == nil || sess.Stats.Candidates <= 0 {
 			continue
 		}
-		if profileID != "" && sess.NetworkProfileID != profileID {
+		if !matchesProfile(sess) {
 			continue
 		}
 		hostCount[sess.Host]++
@@ -108,7 +124,7 @@ func (s *Server) handleAdaptiveEffect(w http.ResponseWriter, r *http.Request) {
 		if sess.Stats == nil || sess.Stats.Candidates <= 0 {
 			continue
 		}
-		if profileID != "" && sess.NetworkProfileID != profileID {
+		if !matchesProfile(sess) {
 			continue
 		}
 		if sess.Host != host {

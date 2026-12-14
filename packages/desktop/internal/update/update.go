@@ -106,6 +106,9 @@ type Asset struct {
 // versionRe 提取语义化版本号的核心三字段。
 var versionRe = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
 
+// semverExtractRe 从带前缀的 tag 或版本号中提取核心三段与预发布后缀（忽略 +build）。
+var semverExtractRe = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?`)
+
 // ParseVersion 解析版本号，返回 [major, minor, patch]。
 //
 // 找不到合法版本号时返回 [0,0,0]（与 Electron 版一致）。
@@ -128,6 +131,106 @@ func CompareVersion(a, b [3]int) int {
 		}
 	}
 	return 0
+}
+
+type parsedSemver struct {
+	core [3]int
+	pre  string
+}
+
+func parseSemverParts(tag string) parsedSemver {
+	m := semverExtractRe.FindStringSubmatch(strings.TrimSpace(tag))
+	if len(m) < 4 {
+		return parsedSemver{}
+	}
+	a, _ := strconv.Atoi(m[1])
+	b, _ := strconv.Atoi(m[2])
+	c, _ := strconv.Atoi(m[3])
+	return parsedSemver{
+		core: [3]int{a, b, c},
+		pre:  m[4],
+	}
+}
+
+// CompareSemver 按 SemVer 2.0.0 完整比较两个版本/tag（含预发布后缀，忽略 +build）：
+//   - 1.0.0-beta.1 > 0.50.0（稳定用户仍会收到高版本测试版提示）
+//   - 1.0.0-beta.2 > 1.0.0-beta.1、1.0.0-beta.10 > 1.0.0-beta.2
+//   - 1.0.0 > 1.0.0-beta.1（测试版能平滑升到同号正式版，正式版不会倒退到测试版）
+func CompareSemver(a, b string) int {
+	va := parseSemverParts(a)
+	vb := parseSemverParts(b)
+	if c := CompareVersion(va.core, vb.core); c != 0 {
+		return c
+	}
+	switch {
+	case va.pre == "" && vb.pre == "":
+		return 0
+	case va.pre == "":
+		return 1
+	case vb.pre == "":
+		return -1
+	}
+	as := strings.Split(va.pre, ".")
+	bs := strings.Split(vb.pre, ".")
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		if c := comparePreIdent(as[i], bs[i]); c != 0 {
+			return c
+		}
+	}
+	if len(as) != len(bs) {
+		if len(as) > len(bs) {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
+func isASCIIUint(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func comparePreIdent(a, b string) int {
+	aNum := isASCIIUint(a)
+	bNum := isASCIIUint(b)
+	switch {
+	case aNum && bNum:
+		an, aErr := strconv.ParseUint(a, 10, 64)
+		bn, bErr := strconv.ParseUint(b, 10, 64)
+		if aErr == nil && bErr == nil {
+			if an < bn {
+				return -1
+			}
+			if an > bn {
+				return 1
+			}
+			return 0
+		}
+		// 超出 uint64 的纯数字标识：去前导零按长度与字典序比较
+		ta := strings.TrimLeft(a, "0")
+		tb := strings.TrimLeft(b, "0")
+		if len(ta) != len(tb) {
+			if len(ta) < len(tb) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(ta, tb)
+	case aNum:
+		return -1 // SemVer 2.0.0：纯数字标识优先级低于字母数字标识
+	case bNum:
+		return 1
+	default:
+		return strings.Compare(a, b)
+	}
 }
 
 // maxNotesBytes 是随状态推送的发行说明体积上限。
@@ -171,10 +274,9 @@ func Check(ctx context.Context, current string) *CheckResult {
 	res.Latest = latest.Version
 	res.DownloadURL = latest.URL
 	res.Notes = clampNotes(latest.Notes)
-	res.HasUpdate = CompareVersion(ParseVersion(latest.Tag), ParseVersion(current)) > 0
-	// 预发布标识（beta/rc 等）：让稳定用户也能收到提示，但界面必须标注「测试版」。
-	// 注意 ParseVersion 故意丢弃后缀 —— 这是为了让 0.50.0 用户能收到 1.0.0-beta.1
-	// 的提示（用户明确要求知晓新版本的改进），而非把它当正式版静默跳过。
+	res.HasUpdate = CompareSemver(latest.Tag, current) > 0
+	// 预发布标识（beta/rc 等）：让稳定用户也能收到高版本测试版提示（1.0.0-beta.1 > 0.50.0），
+	// 同时让测试版用户能正确收到后续测试版（beta.2）及同号正式版（1.0.0）的更新。
 	res.PrereleaseLabel = prereleaseLabel(latest.Version)
 	res.Prerelease = res.PrereleaseLabel != ""
 	return res
@@ -194,12 +296,14 @@ func fetchReleases(ctx context.Context) ([]Release, error) {
 	}
 	out := make([]Release, 0, len(all))
 	for _, r := range all {
-		asset := pickAsset(r.Assets)
-		if asset == nil {
-			continue // 这个发行版没有本平台的包，跳过
+		if asset := pickAsset(r.Assets); asset != nil {
+			r.URL = asset.URL
+			out = append(out, r)
+			continue
 		}
-		r.URL = asset.URL
-		out = append(out, r)
+		if r.URL != "" {
+			out = append(out, r)
+		}
 	}
 	return out, nil
 }
@@ -294,7 +398,7 @@ func parseReleases(body io.Reader) ([]Release, error) {
 	}
 
 	sort.Slice(out, func(i, j int) bool {
-		return CompareVersion(ParseVersion(out[i].Tag), ParseVersion(out[j].Tag)) > 0
+		return CompareSemver(out[i].Tag, out[j].Tag) > 0
 	})
 	return out, nil
 }

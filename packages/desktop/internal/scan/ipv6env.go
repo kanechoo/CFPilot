@@ -56,12 +56,17 @@ type IPv6EnvResult struct {
 // notReadyPrefix 是面向用户的固定前缀，与界面提示保持同一句话。
 const notReadyPrefix = "当前网络环境不具备 IPv6 测速条件"
 
-// 三个探测点做成包级变量，单测可以替换成假实现（不碰真实网络与真实路由表）。
+// 探测点做成包级变量，单测可以替换成假实现（不碰真实网络与真实路由表）。
 var (
 	findGlobalIPv6Fn = defaultFindGlobalIPv6
 	probeRouteFn     = defaultProbeRoute
 	tcpReachableFn   = defaultTCPReachable
+	lookupIPv6Fn     = defaultLookupIPv6
 )
+
+func defaultLookupIPv6(ctx context.Context, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip6", host)
+}
 
 // defaultFindGlobalIPv6 扫描网卡，取第一个公网全局单播 IPv6 地址。
 func defaultFindGlobalIPv6() (address, ifaceName string, ok bool) {
@@ -257,12 +262,17 @@ func DiscoverIPv6Prefixes(hosts []string, timeout time.Duration) []string {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		addrs, err := net.DefaultResolver.LookupIP(ctx, "ip6", host)
+		addrs, err := lookupIPv6Fn(ctx, host)
 		cancel()
 		if err != nil {
 			continue
 		}
 		for _, addr := range addrs {
+			// 过滤被污染 / 私有 / 文档 / Teredo 等非公网全局单播 AAAA（如 2001::1、::1、fc00::/7），
+			// 避免把假前缀注进活跃 v6 采样池。
+			if !isPublicIPv6(addr.String()) {
+				continue
+			}
 			if key := IPv6Prefix48(addr.String()); key != "" {
 				found[key] = true
 			}

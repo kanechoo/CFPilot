@@ -257,15 +257,34 @@ type purityGeoResponse struct {
 // 公开的归属接口对 ASN 的返回不统一（有的给 13335，有的给 "AS13335"），
 // 按字符串收会因为类型不匹配直接失败 —— 整个查询白跑。
 func (p *purityGeoResponse) UnmarshalJSON(data []byte) error {
-	type alias purityGeoResponse
-	aux := struct {
-		*alias
-		RawASN json.RawMessage `json:"asn"`
-	}{alias: (*alias)(p)}
+	var aux struct {
+		Success     bool            `json:"success"`
+		Message     string          `json:"message"`
+		Country     string          `json:"country"`
+		CountryCode string          `json:"country_code"`
+		City        string          `json:"city"`
+		RawASN      json.RawMessage `json:"asn"`
+		Connection  struct {
+			ASN json.RawMessage `json:"asn"`
+			Org string          `json:"org"`
+			ISP string          `json:"isp"`
+		} `json:"connection"`
+	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-	raw := strings.Trim(strings.TrimSpace(string(aux.RawASN)), `"`)
+	p.Success = aux.Success
+	p.Message = aux.Message
+	p.Country = aux.Country
+	p.CountryCode = aux.CountryCode
+	p.City = aux.City
+	p.Connection.Org = aux.Connection.Org
+	p.Connection.ISP = aux.Connection.ISP
+	// ipwho.is 的 asn 位于 connection.asn；同时兼容放在顶层的归属源。
+	raw := strings.Trim(strings.TrimSpace(string(aux.Connection.ASN)), `"`)
+	if raw == "" || raw == "null" {
+		raw = strings.Trim(strings.TrimSpace(string(aux.RawASN)), `"`)
+	}
 	if raw != "" && raw != "null" {
 		p.Connection.ASN = json.Number(raw)
 	}

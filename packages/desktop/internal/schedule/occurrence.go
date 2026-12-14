@@ -104,7 +104,7 @@ func modDays(a, n int) int {
 
 // occurrenceOnOrAfter 返回不早于 from 的最近一次运行时刻。
 //
-// 找不到（理论上不会，搜索窗口足够大）时返回零值。
+// 直接按同余算术求最近运行日（O(1)），支持任意大小的 IntervalDays（含 >400）。
 func (t Task) occurrenceOnOrAfter(from time.Time, loc *time.Location) time.Time {
 	hh, mm, err := parseRunAt(t.RunAt)
 	if err != nil {
@@ -118,24 +118,22 @@ func (t Task) occurrenceOnOrAfter(from time.Time, loc *time.Location) time.Time 
 	fy, fm, fd := from.Date()
 	base := dayNumber(fy, fm, fd)
 
-	// 最多往后找 400 天：周期再大也够覆盖一个完整周期。
-	for i := 0; i <= 400; i++ {
-		day := base + i
-		if modDays(offsetDays(anchor, day), interval) != 0 {
-			continue
-		}
-		cand := occurrenceOn(day, hh, mm, loc)
-		if cand.Before(from) {
-			continue
-		}
-		return cand
+	rem := modDays(offsetDays(anchor, base), interval)
+	day := base
+	if rem > 0 {
+		day = base + (interval - rem)
 	}
-	return time.Time{}
+	cand := occurrenceOn(day, hh, mm, loc)
+	if cand.Before(from) {
+		cand = occurrenceOn(day+interval, hh, mm, loc)
+	}
+	return cand
 }
 
 // LastOccurrence 返回不晚于 now 的最近一次运行时刻。
 //
 // 调度器用它判断「这一轮是否该跑」以及「是否已经跑过」。
+// 直接按同余算术回推（O(1)），支持任意大小的 IntervalDays（含 >400）。
 func (t Task) LastOccurrence(now time.Time) time.Time {
 	loc := now.Location()
 	hh, mm, err := parseRunAt(t.RunAt)
@@ -150,19 +148,13 @@ func (t Task) LastOccurrence(now time.Time) time.Time {
 	ny, nm, nd := now.Date()
 	base := dayNumber(ny, nm, nd)
 
-	// 从当天往回找，最多回溯 400 天。
-	for i := 0; i <= 400; i++ {
-		day := base - i
-		if modDays(offsetDays(anchor, day), interval) != 0 {
-			continue
-		}
-		cand := occurrenceOn(day, hh, mm, loc)
-		if cand.After(now) {
-			continue
-		}
-		return cand
+	rem := modDays(offsetDays(anchor, base), interval)
+	day := base - rem
+	cand := occurrenceOn(day, hh, mm, loc)
+	if cand.After(now) {
+		cand = occurrenceOn(day-interval, hh, mm, loc)
 	}
-	return time.Time{}
+	return cand
 }
 
 // NextOccurrence 返回 now 之后的下一次运行时刻。

@@ -452,6 +452,11 @@ func (m *windowMeter) finish(now time.Time) (total int64, steadyMBps, peakMBps f
 	peakMBps = m.peak
 	if m.steadySeconds > 0 {
 		steadyMBps = m.steadyBytes / 1024 / 1024 / m.steadySeconds
+		// 仅当末尾短窗被峰值保护跳过、且之前未结算过满窗时，
+		// 用稳态兜底保证 peak >= steady 的口径不变式。
+		if peakMBps < steadyMBps {
+			peakMBps = steadyMBps
+		}
 	} else {
 		// 整段都在预热期：退回峰值，绝不能报 0（否则会被当成「测速失败」）。
 		steadyMBps = m.peak
@@ -493,10 +498,15 @@ func (m *windowMeter) settleLocked(now time.Time) {
 	share := effectiveSeconds / dt
 	m.steadyBytes += float64(n) * share
 	m.steadySeconds += effectiveSeconds
-	// 窗口内平均速率不受折算影响（分子分母同比缩小）
-	speed := float64(n) / 1024 / 1024 / dt
-	if speed > m.peak {
-		m.peak = speed
+	// 末尾残窗过短（例如 finish 紧跟 tick 触发，dt 仅亚毫秒或数毫秒）时，
+	// 单次 socket 读缓冲会被除以极小 dt 放大数十倍导致 PeakMBps 虚高；
+	// 仅在窗口时长达到有效阈值时刷新峰值，稳态仍按真实字节与时长累加。
+	minPeakDt := math.Min(0.1, m.window.Seconds()*0.5)
+	if dt >= minPeakDt {
+		speed := float64(n) / 1024 / 1024 / dt
+		if speed > m.peak {
+			m.peak = speed
+		}
 	}
 }
 
@@ -560,10 +570,10 @@ func MeasureThroughput(ctx context.Context, opt MeasureOptions) DownloadResult {
 	if duration <= 0 {
 		duration = defMeasureDurationMs * time.Millisecond
 	}
-	if duration < 2000*time.Millisecond {
-		// 与 CLI true-probe 的 command 层保持一致：低于 2 秒会落在慢启动期，
-		// 稳态吞吐不可比且会系统性低估快链路。
-		duration = 2000 * time.Millisecond
+	// 允许两轮测速的短测粗排（默认 1200ms），仅兜底极小异常值；
+	// 精测 2000ms 下限由 scan.Run 阶段三单独约束，避免粗排超 240s 总预算。
+	if duration < 500*time.Millisecond {
+		duration = 500 * time.Millisecond
 	}
 	if duration > maxMeasureDurationMs*time.Millisecond {
 		duration = maxMeasureDurationMs * time.Millisecond

@@ -60,7 +60,7 @@ func LearnedPrefixWeight(prefix string, observations []PrefixObservation, profil
 	var best *PrefixObservation
 	rank := func(stage string) int {
 		switch stage {
-		case "ws":
+		case "ws", "xhttp":
 			return 3
 		case "tls":
 			return 2
@@ -145,25 +145,33 @@ func DynamicPrefixWeight(static float64, observation *PrefixObservation, options
 // 而容量只用来分配预算与集中度，钳到一个够大的有限值即可。
 const maxBucketCapacity = 1e9
 
+var maxBucketCapacityBig = big.NewInt(maxBucketCapacity)
+
+// smallV6EnumLimit 是 IPv6 小桶直接枚举洗牌的容量阈值，
+// 避免 /128~/116 这类窄段在随机碰撞 64 次后提前判尽。
+var smallV6EnumLimit = big.NewInt(4096)
+
 // adaptiveBucket 是采样桶。两族共用一个结构，用 family 区分地址表示：
 //
 //   - family 4：baseV4/sizeV4 + order（小桶可枚举后打乱）
-//   - family 6：baseV6/spanV6 + usedV6（大桶只能随机取，枚举会 OOM）
+//   - family 6：baseV6/spanV6 + orderV6（窄段枚举）/ usedV6（大桶随机取，枚举会 OOM）
 //
 // prefix 是观测前缀，**必须与 CLI 的 networkBucket() 逐字节一致**
 // （v4: `x.x.x.0/24`，v6: `x:x:x::/48`），否则写进档案的历史永远查不到。
 type adaptiveBucket struct {
-	family  int
-	baseV4  uint32
-	baseV6  *big.Int
-	sizeV4  uint64
-	spanV6  *big.Int
-	weight  float64
-	used    int
-	order   []uint32
-	usedV6  map[string]bool
-	prefix  string
-	concKey string
+	family    int
+	baseV4    uint32
+	baseV6    *big.Int
+	sizeV4    uint64
+	spanV6    *big.Int
+	weight    float64
+	used      int
+	exhausted bool
+	order     []uint32
+	orderV6   []uint64
+	usedV6    map[string]bool
+	prefix    string
+	concKey   string
 }
 
 // ExploreBudget 返回一轮采样中留给「均匀探索」的配额。
@@ -276,11 +284,36 @@ func SampleAdaptiveCandidates(opt SampleOptions) []string {
 	case len(v6Pool) == 0:
 		return extractAdaptive(v4Pool, opt.Count, opt.Neutral, rng, options)
 	}
-	half := (opt.Count + 1) / 2 // 与 CLI 的 Math.round(count/2) 一致
-	return append(
-		extractAdaptive(v4Pool, half, opt.Neutral, rng, options),
-		extractAdaptive(v6Pool, half, opt.Neutral, rng, options)...,
-	)
+	v4Cap := adaptivePoolCapacity(v4Pool, opt.Count)
+	v6Cap := adaptivePoolCapacity(v6Pool, opt.Count)
+	v4Quota, v6Quota := splitFamilyQuota(opt.Count, v4Cap, v6Cap)
+	v4Out := extractAdaptive(v4Pool, v4Quota, opt.Neutral, rng, options)
+	v6Out := extractAdaptive(v6Pool, v6Quota, opt.Neutral, rng, options)
+	// 若某族因零权重利用耗尽导致产出少于配额，从另一族剩余桶中补齐。
+	if deficit := opt.Count - len(v4Out) - len(v6Out); deficit > 0 {
+		if len(v4Out) < v4Quota {
+			v6Out = append(v6Out, extractAdaptive(v6Pool, deficit, opt.Neutral, rng, options)...)
+		} else if len(v6Out) < v6Quota {
+			v4Out = append(v4Out, extractAdaptive(v4Pool, deficit, opt.Neutral, rng, options)...)
+		}
+	}
+	return append(v4Out, v6Out...)
+}
+
+// adaptivePoolCapacity 返回桶池可用容量（封顶到 capAt，避免多桶 1e9 累加溢出 int）。
+func adaptivePoolCapacity(buckets []adaptiveBucket, capAt int) int {
+	total := 0
+	for i := range buckets {
+		rem := bucketCapacity(&buckets[i]) - buckets[i].used
+		if rem <= 0 {
+			continue
+		}
+		if rem >= capAt-total {
+			return capAt
+		}
+		total += rem
+	}
+	return total
 }
 
 // buildObservedPrefixes 把档案里的观测按前缀归并（阶段优先 ws > tls > tcp）。
@@ -306,10 +339,10 @@ func buildObservedPrefixes(opt SampleOptions, options AdaptiveSamplingOptions) m
 			continue
 		}
 		previous, exists := observed[v.Prefix]
-		// 后续已完成阶段优先，不能让较新的 TCP 成功掩盖 WS 失败。
+		// 后续已完成阶段优先，不能让较新的 TCP 成功掩盖 WS / XHTTP 失败。
 		rank := func(stage string) int {
 			switch stage {
-			case "ws":
+			case "ws", "xhttp":
 				return 3
 			case "tls":
 				return 2
@@ -445,8 +478,13 @@ func buildV6Buckets(pool []string, extra []string, observed map[string]PrefixObs
 // bucketCapacity 返回桶的可用容量（只用于分配预算与集中度）。
 func bucketCapacity(b *adaptiveBucket) int {
 	if b.family == 6 {
-		// /48 有 2^80 个地址，钳到与 CLI 一致的上限即可
-		return int(maxBucketCapacity)
+		if b.spanV6 == nil || b.spanV6.Sign() <= 0 {
+			return 0
+		}
+		if b.spanV6.Cmp(maxBucketCapacityBig) >= 0 {
+			return int(maxBucketCapacity)
+		}
+		return int(b.spanV6.Int64())
 	}
 	n := int(b.sizeV4)
 	if b.sizeV4 > 2 {
@@ -465,6 +503,24 @@ func (b *adaptiveBucket) nextAddress(rng *mathrand.Rand) net.IP {
 	if b.family == 6 {
 		if b.spanV6 == nil || b.spanV6.Sign() <= 0 {
 			return nil
+		}
+		// 窄 IPv6 桶（如 /128~/116）：直接枚举洗牌，避免 64 次随机碰撞提前判尽。
+		if b.spanV6.Cmp(smallV6EnumLimit) <= 0 {
+			if b.orderV6 == nil {
+				n := int(b.spanV6.Int64())
+				b.orderV6 = make([]uint64, n)
+				for i := 0; i < n; i++ {
+					b.orderV6[i] = uint64(i)
+				}
+				rng.Shuffle(len(b.orderV6), func(i, j int) { b.orderV6[i], b.orderV6[j] = b.orderV6[j], b.orderV6[i] })
+			}
+			if b.used >= len(b.orderV6) {
+				return nil
+			}
+			addr := new(big.Int).Add(b.baseV6, new(big.Int).SetUint64(b.orderV6[b.used]))
+			buf := make([]byte, net.IPv6len)
+			addr.FillBytes(buf)
+			return net.IP(buf)
 		}
 		// 大桶只能随机取：枚举 2^80 个地址会直接把内存吃光。
 		//
@@ -527,13 +583,22 @@ func extractAdaptive(buckets []adaptiveBucket, budget int, neutral bool, rng *ma
 	if budget <= 0 || len(buckets) == 0 {
 		return []string{}
 	}
-	total := 0
+	var total int64
 	for i := range buckets {
-		total += bucketCapacity(&buckets[i])
+		if buckets[i].exhausted {
+			continue
+		}
+		rem := bucketCapacity(&buckets[i]) - buckets[i].used
+		if rem > 0 {
+			total += int64(rem)
+		}
 	}
 	count := budget
-	if count > total {
-		count = total
+	if int64(count) > total {
+		count = int(total)
+	}
+	if count <= 0 {
+		return []string{}
 	}
 	capPerPrefix := PrefixCap(count, options.MaxPrefixShare)
 	explore := ExploreBudget(count, options.ExplorationRatio)
@@ -548,7 +613,7 @@ func extractAdaptive(buckets []adaptiveBucket, budget int, neutral bool, rng *ma
 		for i := range buckets {
 			b := &buckets[i]
 			cap := bucketCapacity(b)
-			if b.used >= cap || byPrefix[b.concKey] >= capPerPrefix {
+			if b.exhausted || b.used >= cap || byPrefix[b.concKey] >= capPerPrefix {
 				continue
 			}
 			w := b.weight
@@ -563,7 +628,7 @@ func extractAdaptive(buckets []adaptiveBucket, budget int, neutral bool, rng *ma
 			available := false
 			for i := range buckets {
 				b := &buckets[i]
-				if b.used < bucketCapacity(b) && (isExplore || b.weight > 0) {
+				if !b.exhausted && b.used < bucketCapacity(b) && (isExplore || b.weight > 0) {
 					available = true
 					break
 				}
@@ -592,7 +657,9 @@ func extractAdaptive(buckets []adaptiveBucket, budget int, neutral bool, rng *ma
 		b := &buckets[chosen]
 		ip := b.nextAddress(rng)
 		if ip == nil {
-			break
+			// 只标记该桶耗尽，继续从其余桶采样，不能中断整个候选池抽取。
+			b.exhausted = true
+			continue
 		}
 		b.used++
 		byPrefix[b.concKey]++

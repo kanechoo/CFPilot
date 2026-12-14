@@ -43,11 +43,20 @@ func (s *Server) registerScheduleRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/schedule/pool/push", s.guard(s.handleSchedulePoolPush))
 }
 
-// scheduleStore 返回定时任务的本地存储。
+// scheduleStore 返回定时任务的本地存储（按目录缓存的单例）。
 //
-// 目录取凭据库目录（~/.cfpilot-gui），与优选历史、网络档案同级。
+// 目录取凭据库目录（~/.cfpilot-gui），与优选历史、网络档案同级；
+// 复用同一实例确保所有 HTTP 接口与后台调度器共享同一把 Store.mu 互斥锁。
 func (s *Server) scheduleStore() *schedule.Store {
-	return schedule.New(s.store.DirPath())
+	dir := s.store.DirPath()
+	s.schedStoreMu.Lock()
+	defer s.schedStoreMu.Unlock()
+	if s.schedStore != nil && s.schedStoreDir == dir {
+		return s.schedStore
+	}
+	s.schedStore = schedule.New(dir)
+	s.schedStoreDir = dir
+	return s.schedStore
 }
 
 // accountInfo 是界面上显示的归属账号信息。

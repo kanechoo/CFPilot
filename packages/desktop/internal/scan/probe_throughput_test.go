@@ -369,3 +369,71 @@ func TestWindowMeterSemantics(t *testing.T) {
 		t.Errorf("无数据时应全为 0，实际 total=%d steady=%.2f peak=%.2f", total, emptySteady, emptyPeak)
 	}
 }
+
+// Low：末尾亚毫秒窗口（finish 紧跟 tick 触发）不得把单次 32KB 读放大成虚高 PeakMBps。
+func TestWindowMeterTrailingSubMsDoesNotInflatePeak(t *testing.T) {
+	start := time.Unix(0, 0)
+	m := newWindowMeter(start, 0, 400*time.Millisecond)
+	// 正常 400ms 窗口：800KB / 0.4s ≈ 1.91 MB/s
+	m.add(800 * 1024)
+	m.tick(start.Add(400 * time.Millisecond))
+	m.add(800 * 1024)
+	m.tick(start.Add(800 * time.Millisecond))
+	// 末尾 100µs 内到达一个 32KB 读块（未保护时会算出 305 MB/s！）
+	m.add(32 * 1024)
+	_, steady, peak := m.finish(start.Add(800*time.Millisecond + 100*time.Microsecond))
+	if peak > 3.0 {
+		t.Fatalf("末尾亚毫秒窗口不应虚高 PeakMBps：steady=%.2f peak=%.2f", steady, peak)
+	}
+	if peak+0.01 < steady {
+		t.Fatalf("PeakMBps 不应低于 SteadyMBps：steady=%.2f peak=%.2f", steady, peak)
+	}
+}
+
+// M-32：MeasureThroughput 不得把两轮测速的 1200ms 粗测强行钳高至 2000ms。
+func TestMeasureThroughputHonorsCoarseDuration(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setProbeHeaders(w, 100*1024*1024)
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		buf := make([]byte, 32*1024)
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				if _, err := w.Write(buf); err != nil {
+					return
+				}
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	host, port := splitTLSAddr(t, srv)
+	start := time.Now()
+	res := MeasureThroughput(context.Background(), MeasureOptions{
+		IP:          host,
+		Port:        port,
+		Host:        "test.example.com",
+		BytesWanted: 100 * 1024 * 1024,
+		Timeout:     4 * time.Second,
+		Path:        "/__edge_probe",
+		Connections: 2,
+		Duration:    1200 * time.Millisecond,
+		Warmup:      300 * time.Millisecond,
+		Window:      300 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+	if !res.OK {
+		t.Fatalf("粗测应成功，实际 error=%q bytes=%d", res.Error, res.Bytes)
+	}
+	if elapsed >= 1800*time.Millisecond {
+		t.Fatalf("1200ms 粗测不应被钳高到 2000ms，实际耗时 %v", elapsed)
+	}
+}

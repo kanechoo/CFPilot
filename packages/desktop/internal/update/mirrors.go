@@ -52,6 +52,9 @@ var ReleasesWebBase = "https://github.com/" + RepoOwner + "/" + RepoName + "/rel
 // apiTimeout 是 API 查询的超时。
 const apiTimeout = 20 * time.Second
 
+// noAPITimeout 是免 API 通道**单个候选源**的超时（测试可覆盖）。
+var noAPITimeout = 15 * time.Second
+
 // FetchAllReleasesFallback 拉取发行版列表，带镜像回退。
 //
 // 与 fetchAllReleases 的区别：这里**不会因为直连失败就返回错误**，
@@ -130,47 +133,63 @@ func fetchReleasesFrom(ctx context.Context, url string) ([]Release, error) {
 // ⚠️ 必须**禁止自动跟随重定向**：Go 的 http.Client 默认跟随，
 // 跟到最终页面就拿不到 Location 了。
 func fetchLatestReleaseWithoutAPI(ctx context.Context) (Release, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
 	var errs []string
 	for _, src := range downloadSources(ReleasesWebBase + "/latest") {
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, src.URL, nil)
+		if ctx.Err() != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", src.Name, ctx.Err()))
+			break
+		}
+		version, statusCode, err := probeLatestReleaseVersion(ctx, src.URL)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", src.Name, err))
 			continue
 		}
-		req.Header.Set("User-Agent", "CFPilot-Desktop")
-
-		client := proxy.Resolve().Client(15 * time.Second)
-		// 禁止自动跟随 —— 否则读不到 Location
-		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
-		res, err := client.Do(req)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", src.Name, err))
-			continue
-		}
-		_ = res.Body.Close()
-
-		location := res.Header.Get("Location")
-		version := versionFromReleaseURL(location)
 		if version == "" {
-			errs = append(errs, fmt.Sprintf("%s: HTTP %d 且 Location 里没有版本号", src.Name, res.StatusCode))
+			errs = append(errs, fmt.Sprintf("%s: HTTP %d 且 Location 里没有版本号", src.Name, statusCode))
 			continue
 		}
 
 		tag := "v" + version
+		desktopName := DesktopAssetName(version, runtime.GOOS, runtime.GOARCH)
+		desktopURL := fmt.Sprintf("%s/download/%s/%s", ReleasesWebBase, tag, desktopName)
+		fixed := fixedNameAssets()
+		assets := make([]Asset, 0, 1+len(fixed))
+		assets = append(assets, Asset{Name: desktopName, URL: desktopURL})
+		assets = append(assets, fixed...)
 		release := Release{
 			Tag:     tag,
 			Version: version,
-			URL:     fmt.Sprintf("%s/download/%s/%s", ReleasesWebBase, tag, DesktopAssetName(version, runtime.GOOS, runtime.GOARCH)),
-			Assets:  fixedNameAssets(),
+			URL:     desktopURL,
+			Assets:  assets,
 		}
 		return release, nil
 	}
 	return Release{}, fmt.Errorf("%s", strings.Join(errs, "；"))
+}
+
+// probeLatestReleaseVersion 对单个免 API 源发起带独立超时的请求并解析 Location 版本号。
+// 每个镜像拥有独立超时上下文，避免直连挂死耗尽总超时后饿死后续镜像。
+func probeLatestReleaseVersion(ctx context.Context, rawURL string) (version string, statusCode int, err error) {
+	reqCtx, cancel := context.WithTimeout(ctx, noAPITimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", 0, err
+	}
+	req.Header.Set("User-Agent", "CFPilot-Desktop")
+
+	client := proxy.Resolve().Client(noAPITimeout)
+	// 禁止自动跟随 —— 否则读不到 Location
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return "", 0, err
+	}
+	_ = res.Body.Close()
+	return versionFromReleaseURL(res.Header.Get("Location")), res.StatusCode, nil
 }
 
 // versionFromReleaseURL 从发行版 URL 里解析版本号。

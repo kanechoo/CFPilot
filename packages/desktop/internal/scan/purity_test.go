@@ -124,3 +124,28 @@ func TestPurityScenariosNeverGuessesWithoutEvidence(t *testing.T) {
 		t.Fatalf("机房属性时流媒体场景应为 caution，实际 %q", byLabel["流媒体与 AI 服务"])
 	}
 }
+
+// Low：connection.asn 为字符串（如 "AS13335"）时也能正常反序列化，不再因 json.Number 失败。
+func TestFetchPurityGeoStringASNInConnection(t *testing.T) {
+	origRep, origGeo := purityReputationURL, purityGeoURL
+	defer func() { purityReputationURL, purityGeoURL = origRep, origGeo }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/reputation/") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"country":"Japan","country_code":"JP","city":"Tokyo","connection":{"asn":"AS13335","org":"Cloudflare","isp":"Cloudflare"}}`))
+	}))
+	defer srv.Close()
+	purityReputationURL = srv.URL + "/reputation/"
+	purityGeoURL = srv.URL + "/geo/"
+
+	res := FetchPurity(context.Background(), "104.16.1.1")
+	if res.ASN != "AS13335" {
+		t.Fatalf("应解析出 connection.asn 字符串 AS13335，实际 %q（error=%q）", res.ASN, res.Error)
+	}
+	if res.CountryCode != "JP" || res.City != "Tokyo" {
+		t.Fatalf("其余归属字段解析不对：%+v", res)
+	}
+}

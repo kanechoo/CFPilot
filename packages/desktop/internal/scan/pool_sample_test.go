@@ -222,3 +222,19 @@ func TestSampleFromPoolSpillsToOtherISP(t *testing.T) {
 		t.Fatalf("应补足到 4 条，实际 %d", len(sample.Candidates))
 	}
 }
+
+// M-34：roundRobinPickRanked 必须先排桶内再排桶序，不受同桶内候选插入顺序影响。
+func TestRoundRobinPickRankedBucketOrderIndependentOfInsertion(t *testing.T) {
+	// 桶 104.18.0 包含「中性源（排在前面插入）+ 同运营商源（排在后面插入）」；
+	// 桶 104.17.0 只包含中性源（按字典序 104.17.0 < 104.18.0）。
+	// 排序后 104.18.0 的最优项是同运营商（rank 0），必须排在 104.17.0（rank 1）之前。
+	cNeutral17 := sampleCandidate("104.17.0.1", func(c *ExternalCandidate) { c.Sources = []string{"generic-src"} })
+	cNeutral18 := sampleCandidate("104.18.0.1", func(c *ExternalCandidate) { c.Sources = []string{"generic-src"} })
+	cSameISP18 := sampleCandidate("104.18.0.2", func(c *ExternalCandidate) { c.Sources = []string{"bestcf-mjz-cu"} })
+
+	rank := func(c *ExternalCandidate) int { return sourceIspRank(c, "cu") }
+	got := roundRobinPickRanked([]*ExternalCandidate{&cNeutral17, &cNeutral18, &cSameISP18}, 1, rank)
+	if len(got) != 1 || got[0].IP != "104.18.0.2" {
+		t.Fatalf("含同运营商候选的桶应优先选中，不受插入顺序影响，实际 %+v", got)
+	}
+}

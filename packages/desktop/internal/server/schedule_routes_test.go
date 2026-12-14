@@ -414,3 +414,19 @@ func TestScheduleTasksNoAccount(t *testing.T) {
 		t.Fatal("应给出提示文案")
 	}
 }
+
+// H-40：Server.scheduleStore() 必须返回同一进程级单例（且切换 Store 目录时自动刷新）。
+func TestScheduleStoreIsSingletonPerDir(t *testing.T) {
+	s := newScheduleTestServer(t)
+	a := s.scheduleStore()
+	b := s.scheduleStore()
+	if a != b {
+		t.Fatal("scheduleStore() 每次调用新建实例会彻底废除 Store.mu 并发锁")
+	}
+	// SetStore 换新目录后应刷新为新实例
+	s.SetStore(store.New(t.TempDir()))
+	c := s.scheduleStore()
+	if c == a {
+		t.Fatal("SetStore 切换目录后应返回对应新目录的 Store")
+	}
+}

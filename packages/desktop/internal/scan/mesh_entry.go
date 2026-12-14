@@ -187,6 +187,7 @@ func RunMeshEntry(ctx context.Context, raw MeshEntryOptions) (*MeshEntrySummary,
 			c := list[i]
 			res := MeshEntryResult{IP: c.host, Port: c.port}
 			var best int64 = -1
+		attemptLoop:
 			for attempt := 0; attempt < opt.Attempts; attempt++ {
 				if ctx.Err() != nil {
 					break
@@ -200,7 +201,7 @@ func RunMeshEntry(ctx context.Context, raw MeshEntryOptions) (*MeshEntrySummary,
 				select {
 				case sem <- struct{}{}:
 				case <-ctx.Done():
-					break
+					break attemptLoop
 				}
 				r := ProbeWS101(ctx, c.host, c.port, host, timeout, path)
 				<-sem

@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -37,62 +38,157 @@ const (
 
 // tunnelConn 把 101 之后的 WS 隧道包装成字节流，供 tls.Client / http 读写使用。
 //
-// 只实现探测需要的部分：binary 帧双向透传、text 帧按数据、close 帧转 EOF、
-// ping 帧回 pong。VLESS 的 2 字节协议响应头在第一次读时剥掉。
+// 支持完整 WS 帧流式缓冲（跨 TCP 分片 / 大于 4096B 的证书链帧）、
+// continuation 帧（opcode 0）、close 帧转 EOF、ping 帧回 pong，
+// 以及 VLESS 响应头（2+addonsLen 字节，支持跨首帧拆分）的剥离。
 type tunnelConn struct {
 	raw        net.Conn
+	writeMu    sync.Mutex
+	rawBuf     []byte
 	pending    []byte
+	inDataMsg  bool
 	stripVless bool
 	stripped   bool
+	eof        bool
+	readErr    error
 	closed     bool
 }
 
-func (c *tunnelConn) Read(p []byte) (int, error) {
-	for len(c.pending) == 0 {
-		tmp := make([]byte, 4096)
-		n, err := c.raw.Read(tmp)
-		if n > 0 {
-			buf := tmp[:n]
-			for {
-				frame, rest, ok := decodeServerFrame(buf)
-				if !ok {
-					break
-				}
-				buf = rest
-				switch frame.opcode {
-				case 8: // close
-					return 0, io.EOF
-				case 9: // ping → 回 pong
-					pong, encErr := encodeClientFrame(frame.payload, 0x0A)
-					if encErr == nil {
-						_, _ = c.raw.Write(pong)
-					}
-				case 1, 2:
-					c.pending = append(c.pending, frame.payload...)
+// decodeBufferedFrames 把 rawBuf 里所有已到达的完整 WS 帧解码到 pending。
+func (c *tunnelConn) decodeBufferedFrames() error {
+	for len(c.rawBuf) > 0 {
+		frame, rest, ok, err := decodeServerFrame(c.rawBuf)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		if len(rest) == 0 {
+			c.rawBuf = c.rawBuf[:0]
+		} else {
+			c.rawBuf = append(c.rawBuf[:0], rest...)
+		}
+		switch frame.opcode {
+		case 0: // continuation 帧
+			if c.inDataMsg {
+				c.pending = append(c.pending, frame.payload...)
+				if frame.fin {
+					c.inDataMsg = false
 				}
 			}
-			if len(buf) > 0 {
-				// 不完整帧：当前实现要求整帧到达（隧道响应帧由数据面整帧转发，
-				// 与 VerifyTunnel 的读法一致）。
-				return 0, errors.New("隧道响应帧不完整")
+		case 1, 2: // text / binary
+			c.pending = append(c.pending, frame.payload...)
+			c.inDataMsg = !frame.fin
+		case 8: // close：先交付已缓存载荷，下次 Read 再返 EOF
+			c.eof = true
+			return nil
+		case 9: // ping → 回 pong（控制帧不影响进行中的分片消息状态）
+			if pong, encErr := encodeClientFrame(frame.payload, 0x0A); encErr == nil {
+				c.writeMu.Lock()
+				_, _ = c.raw.Write(pong)
+				c.writeMu.Unlock()
+			}
+		case 10: // pong → 忽略
+		}
+	}
+	return nil
+}
+
+// tryStripVlessHeader 剥离 VLESS 响应头（version=0x00 + addonsLen + addons）。
+// 数据不足时返回 false，调用方继续读后续帧；无需剥离或已完成时返回 true。
+func (c *tunnelConn) tryStripVlessHeader() bool {
+	if !c.stripVless || c.stripped {
+		return true
+	}
+	if len(c.pending) < 2 {
+		return false
+	}
+	if c.pending[0] == 0x00 {
+		hdrLen := 2 + int(c.pending[1])
+		if len(c.pending) < hdrLen {
+			return false
+		}
+		c.pending = c.pending[hdrLen:]
+		if len(c.pending) == 0 {
+			c.pending = c.pending[:0]
+		}
+	}
+	c.stripped = true
+	return true
+}
+
+func (c *tunnelConn) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	tmp := make([]byte, 16*1024)
+	for {
+		if len(c.rawBuf) > 0 && !c.eof {
+			if err := c.decodeBufferedFrames(); err != nil {
+				return 0, err
+			}
+		}
+		if c.tryStripVlessHeader() && len(c.pending) > 0 {
+			n := copy(p, c.pending)
+			c.pending = c.pending[n:]
+			if len(c.pending) == 0 {
+				c.pending = c.pending[:0]
+			}
+			return n, nil
+		}
+		if c.eof {
+			if c.stripVless && !c.stripped && len(c.pending) > 0 {
+				return 0, errors.New("隧道响应过短")
+			}
+			return 0, io.EOF
+		}
+		if c.readErr != nil {
+			err := c.readErr
+			c.readErr = nil
+			return 0, err
+		}
+
+		n, err := c.raw.Read(tmp)
+		if n > 0 {
+			c.rawBuf = append(c.rawBuf, tmp[:n]...)
+			if decErr := c.decodeBufferedFrames(); decErr != nil {
+				return 0, decErr
+			}
+			if c.tryStripVlessHeader() && len(c.pending) > 0 {
+				copied := copy(p, c.pending)
+				c.pending = c.pending[copied:]
+				if len(c.pending) == 0 {
+					c.pending = c.pending[:0]
+				}
+				if err != nil {
+					if errors.Is(err, io.EOF) {
+						c.eof = true
+					} else {
+						c.readErr = err
+					}
+				}
+				return copied, nil
 			}
 		}
 		if err != nil {
+			if c.eof {
+				if c.stripVless && !c.stripped && len(c.pending) > 0 {
+					return 0, errors.New("隧道响应过短")
+				}
+				return 0, io.EOF
+			}
+			if errors.Is(err, io.EOF) {
+				if len(c.rawBuf) > 0 {
+					return 0, errors.New("隧道响应帧不完整")
+				}
+				if c.stripVless && !c.stripped && len(c.pending) > 0 {
+					return 0, errors.New("隧道响应过短")
+				}
+			}
 			return 0, err
 		}
 	}
-	if c.stripVless && !c.stripped {
-		if len(c.pending) < 2 {
-			return 0, errors.New("隧道响应过短")
-		}
-		if c.pending[0] == 0x00 && c.pending[1] == 0x00 {
-			c.pending = c.pending[2:]
-		}
-		c.stripped = true
-	}
-	n := copy(p, c.pending)
-	c.pending = c.pending[n:]
-	return n, nil
 }
 
 func (c *tunnelConn) Write(p []byte) (int, error) {
@@ -100,14 +196,19 @@ func (c *tunnelConn) Write(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if _, err := c.raw.Write(frame); err != nil {
+	c.writeMu.Lock()
+	_, err = c.raw.Write(frame)
+	c.writeMu.Unlock()
+	if err != nil {
 		return 0, err
 	}
 	return len(p), nil
 }
 
 func (c *tunnelConn) Close() error {
+	c.writeMu.Lock()
 	if c.closed {
+		c.writeMu.Unlock()
 		return nil
 	}
 	c.closed = true
@@ -115,6 +216,7 @@ func (c *tunnelConn) Close() error {
 	if frame, err := encodeClientFrame(closePayload(), 0x08); err == nil {
 		_, _ = c.raw.Write(frame)
 	}
+	c.writeMu.Unlock()
 	return c.raw.Close()
 }
 
@@ -172,26 +274,9 @@ func openTunnel(ctx context.Context, ip string, port int, host, wsPath string, u
 		_ = raw.Close()
 		return nil, err
 	}
-	c := &tunnelConn{raw: raw, stripVless: isVless}
-	if len(rest) > 0 {
-		// 101 响应与第一个数据帧同批到达的残留字节：先喂进解码缓冲。
-		// 这里包一层：把 rest 重新注入 pending 的解码路径。
-		c.pending = append(c.pending, rest...)
-		// pending 里是**原始帧字节**而非载荷，需立即解码一次。
-		buf := c.pending
-		c.pending = nil
-		for {
-			f, remain, ok := decodeServerFrame(buf)
-			if !ok {
-				break
-			}
-			buf = remain
-			if f.opcode == 1 || f.opcode == 2 {
-				c.pending = append(c.pending, f.payload...)
-			}
-		}
-	}
-	return c, nil
+	// 101 响应与首个 WS 帧（含半帧）可能同批到达：完整放进 rawBuf，
+	// 交给 Read() 的流式解码器统一处理（避免截断半帧或丢弃控制帧）。
+	return &tunnelConn{raw: raw, rawBuf: rest, stripVless: isVless}, nil
 }
 
 // TunnelWebsiteTarget 是穿隧道检测的一个目标站（HTTP 明文或 HTTPS）。

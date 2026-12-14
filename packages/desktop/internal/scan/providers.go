@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"sort"
@@ -126,35 +127,30 @@ func providerGet(ctx context.Context, rawURL string, opts ProviderOptions) (map[
 
 // RepresentativeIP 从 /24（v4）或 /48（v6）取一个确定性代表 IP。
 func RepresentativeIP(prefix string) string {
-	parts := strings.Split(strings.TrimSpace(prefix), "/")
-	if len(parts) != 2 || parts[1] == "" {
+	p, err := netip.ParsePrefix(strings.TrimSpace(prefix))
+	if err != nil {
 		return ""
 	}
-	addr, bits := parts[0], parts[1]
-	if strings.Contains(addr, ":") {
-		if bits != "48" {
+	p = p.Masked()
+	addr := p.Addr()
+	if addr.Is6() {
+		if p.Bits() != 48 {
 			return ""
 		}
-		var groups []string
-		for _, g := range strings.Split(addr, ":") {
-			if g != "" {
-				groups = append(groups, g)
-			}
-		}
-		if len(groups) < 3 {
+		b := addr.As16()
+		b[15] = 1
+		return netip.AddrFrom16(b).String()
+	}
+	if addr.Is4() {
+		if p.Bits() != 24 {
 			return ""
 		}
-		return groups[0] + ":" + groups[1] + ":" + groups[2] + "::1"
+		// 固定 .130：避开网络地址 / 广播地址，同一前缀每次结果一致
+		b := addr.As4()
+		b[3] = 130
+		return netip.AddrFrom4(b).String()
 	}
-	if bits != "24" {
-		return ""
-	}
-	octets := strings.Split(addr, ".")
-	if len(octets) != 4 {
-		return ""
-	}
-	// 固定 .130：避开网络地址 / 广播地址，同一前缀每次结果一致
-	return octets[0] + "." + octets[1] + "." + octets[2] + ".130"
+	return ""
 }
 
 // spreadIPs 按父段桶轮转取样，避免一次取样全挤在同一个 /16 或 /32。

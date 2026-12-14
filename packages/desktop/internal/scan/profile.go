@@ -127,7 +127,7 @@ type PrefixObservation struct {
 }
 
 func validStage(stage string) bool {
-	return stage == "tcp" || stage == "tls" || stage == "ws" || stage == "speed"
+	return stage == "tcp" || stage == "tls" || stage == "ws" || stage == "xhttp" || stage == "speed"
 }
 func validFailure(kind string) bool {
 	switch kind {
@@ -198,9 +198,18 @@ func isPublicIPv6(ip string) bool {
 	}
 	if b[0] == 0x20 && b[1] == 0x01 {
 		second := binary.BigEndian.Uint16(b[2:4])
-		if second == 0x0db8 || second == 0x0000 { // 2001:db8::/32 与 2001::/32
+		if second == 0x0db8 || second == 0x0000 || second == 0x0002 { // 2001:db8::/32、2001::/32 (Teredo)、2001:2::/48 (benchmarking)
 			return false
 		}
+		if second&0xfff0 == 0x0010 || second&0xfff0 == 0x0020 { // 2001:10::/28 & 2001:20::/28 (ORCHID)
+			return false
+		}
+	}
+	if b[0] == 0x20 && b[1] == 0x02 { // 2002::/16 (6to4)
+		return false
+	}
+	if b[0] == 0x3f && b[1] == 0xff && b[2]&0xf0 == 0x00 { // 3fff::/20 (RFC 9637 documentation)
+		return false
 	}
 	return true
 }

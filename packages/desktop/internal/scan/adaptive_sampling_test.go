@@ -2,6 +2,7 @@ package scan
 
 import (
 	"math"
+	"math/big"
 	"net"
 	"reflect"
 	"testing"
@@ -149,5 +150,49 @@ func TestDynamicStageWeightHalfLife(t *testing.T) {
 func BenchmarkAdaptiveSamplingBuiltin(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		SampleCandidates(SampleOptions{Count: 500, Seed: 1, Adaptive: &AdaptiveSamplingOptions{}})
+	}
+}
+
+// H-43：IPv6 窄段（如 /128）应按真实容量计算权重，取尽后只标记该桶耗尽、不得中断整池采样。
+func TestAdaptiveIPv6NarrowBucketCapacityAndNoEarlyAbort(t *testing.T) {
+	out := SampleAdaptiveCandidates(SampleOptions{
+		Count:  50,
+		Seed:   7,
+		Family: "v6",
+		CIDRs:  []string{"2606:4700:3035::1/128", "2606:4700:3030::/48"},
+		Adaptive: &AdaptiveSamplingOptions{
+			ExplorationRatio: 0.2,
+			MaxPrefixShare:   1,
+		},
+	})
+	if len(out) != 50 {
+		t.Fatalf("窄段 /128 耗尽后应继续从 /48 采满 50 个，实际只采到 %d 个", len(out))
+	}
+	seen := make(map[string]bool, len(out))
+	narrowHits := 0
+	for _, ip := range out {
+		if seen[ip] || net.ParseIP(ip) == nil {
+			t.Fatalf("重复或无效地址：%s", ip)
+		}
+		seen[ip] = true
+		if ip == "2606:4700:3035::1" {
+			narrowHits++
+		}
+	}
+	if narrowHits > 1 {
+		t.Fatalf("/128 最多只能采出 1 次，实际 %d", narrowHits)
+	}
+	// 直接验证 bucketCapacity：/128 容量为 1，/120 为 256，/48 钳到 maxBucketCapacity
+	b128 := &adaptiveBucket{family: 6, spanV6: new(big.Int).Lsh(big.NewInt(1), 0)}
+	b120 := &adaptiveBucket{family: 6, spanV6: new(big.Int).Lsh(big.NewInt(1), 8)}
+	b48 := &adaptiveBucket{family: 6, spanV6: new(big.Int).Lsh(big.NewInt(1), 80)}
+	if got := bucketCapacity(b128); got != 1 {
+		t.Fatalf("/128 bucketCapacity = %d, want 1", got)
+	}
+	if got := bucketCapacity(b120); got != 256 {
+		t.Fatalf("/120 bucketCapacity = %d, want 256", got)
+	}
+	if got := bucketCapacity(b48); got != int(maxBucketCapacity) {
+		t.Fatalf("/48 bucketCapacity = %d, want %d", got, int(maxBucketCapacity))
 	}
 }

@@ -1,9 +1,11 @@
 package schedule
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
@@ -569,6 +571,74 @@ func TestStoreCreatesDir(t *testing.T) {
 	}
 	if _, err := os.Stat(st.TasksPath()); err != nil {
 		t.Fatalf("文件未生成：%v", err)
+	}
+}
+
+// H-40：多实例 / 多协程并发写同一目录不得互相覆盖固定 .tmp 临时文件或残留临时文件。
+func TestStoreConcurrentAtomicWritesNoTmpCollision(t *testing.T) {
+	dir := t.TempDir()
+	st := New(dir)
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for g := 0; g < 16; g++ {
+		g := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := st.UpdateTasks(func(tasks []Task) []Task {
+				return append(tasks, Task{ID: fmt.Sprintf("t-%d", g), Name: "ok"})
+			})
+			if err != nil {
+				errs <- err
+			}
+		}()
+	}
+	// 同时再起 8 个独立 Store 实例并发落盘池文件，验证唯一临时文件不撞车
+	for g := 0; g < 8; g++ {
+		g := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			other := New(dir)
+			if err := other.SavePool([]PoolEntry{{IP: fmt.Sprintf("104.16.0.%d", g+1), Port: 443}}); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("并发原子写失败：%v", err)
+	}
+	if got := st.Tasks(); len(got) != 16 {
+		t.Fatalf("同一 Store 并发 UpdateTasks 不应丢写入：got %d, want 16", len(got))
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, ".*.tmp-*")); len(matches) != 0 {
+		t.Fatalf("不应残留临时文件：%v", matches)
+	}
+}
+
+// Low：IntervalDays > 400 不得因线性扫描上限返回零时间。
+func TestOccurrenceLargeIntervalDays(t *testing.T) {
+	loc := fixedLoc(t, "Asia/Shanghai")
+	anchor := time.Date(2026, time.January, 1, 10, 0, 0, 0, loc)
+	task := Task{
+		IntervalDays: 500,
+		RunAt:        "09:00",
+		AnchorAt:     anchor.UnixMilli(),
+	}
+	from := time.Date(2026, time.January, 2, 8, 0, 0, 0, loc)
+	next := task.NextOccurrence(from)
+	wantNext := time.Date(2026, time.January, 1, 9, 0, 0, 0, loc).AddDate(0, 0, 500)
+	if !next.Equal(wantNext) {
+		t.Fatalf("IntervalDays=500 NextOccurrence=%v, want %v", next, wantNext)
+	}
+
+	now := anchor.AddDate(0, 0, 480)
+	last := task.LastOccurrence(now)
+	wantLast := time.Date(2026, time.January, 1, 9, 0, 0, 0, loc)
+	if !last.Equal(wantLast) {
+		t.Fatalf("IntervalDays=500 LastOccurrence=%v, want %v", last, wantLast)
 	}
 }
 

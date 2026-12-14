@@ -242,3 +242,31 @@ func TestQualityReportPongAndTunnelEvidence(t *testing.T) {
 		t.Fatalf("隧道失败原因应带阶段名: %q", tunnelReason)
 	}
 }
+
+// Low：质量报告与保存必须同时支持优选域名（不仅是原始 IP）。
+func TestQualityReportAcceptsPreferredDomain(t *testing.T) {
+	st := newTestStore(t, 10)
+	sess := mkSession("dom1", "2026-11-01T00:00:00Z")
+	sess.Entries = []Entry{{IP: "cf.example.com", Port: 443, Colo: "SJC", Latency: 25, TLSMs: 60, TCPMs: 18, Speed: 4.5}}
+	if err := st.Save(sess); err != nil {
+		t.Fatal(err)
+	}
+	// 大小写与尾点归一化都能查到
+	report, err := st.QualityReport("dom1", "CF.Example.COM.", 443)
+	if err != nil {
+		t.Fatalf("优选域名应支持生成质量报告：%v", err)
+	}
+	if report.IP != "cf.example.com" || report.History.TestCount != 1 {
+		t.Fatalf("优选域名报告内容不对：%+v", report)
+	}
+	// SaveQualityReport 也要接受合法优选域名、拒绝非法目标
+	report.Purity = QualityPurity{Status: "available", Risk: "low"}
+	if err := st.SaveQualityReport("dom1", *report); err != nil {
+		t.Fatalf("优选域名应支持 SaveQualityReport：%v", err)
+	}
+	bad := *report
+	bad.IP = "not a host"
+	if err := st.SaveQualityReport("dom1", bad); err == nil {
+		t.Fatal("非法目标名应被拒绝")
+	}
+}

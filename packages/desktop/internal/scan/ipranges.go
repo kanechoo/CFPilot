@@ -384,6 +384,95 @@ func cidrSize(cidr string) uint64 {
 	return uint64(1) << uint(hostBits)
 }
 
+// usableCIDRHosts 返回网段内可供 sampleFromCIDR 实际采样的地址数。
+// IPv4 /32=1、/31=2（RFC 3021）、/0../30=2^hostBits-2（去掉网络/广播地址）；
+// IPv6 无广播地址，与 cidrSize 一致。
+func usableCIDRHosts(cidr string) uint64 {
+	_, ipnet, err := net.ParseCIDR(normalizeCIDR(cidr))
+	if err != nil {
+		return 0
+	}
+	ones, bits := ipnet.Mask.Size()
+	if bits == 0 {
+		return 0
+	}
+	hostBits := bits - ones
+	if bits == 128 {
+		if hostBits >= 63 {
+			return ^uint64(0)
+		}
+		return uint64(1) << uint(hostBits)
+	}
+	switch hostBits {
+	case 0:
+		return 1
+	case 1:
+		return 2
+	default:
+		return (uint64(1) << uint(hostBits)) - 2
+	}
+}
+
+// splitIPv4ByWeight 把被权重表细分的 IPv4 聚合段拆分到对应粒度。
+//
+// 例：`162.158.0.0/15` 在 BuiltinIPv4CIDRs 里，但权重表给 `162.158.0.0/16` (0.3)
+// 与 `162.159.0.0/16` (0.05) 配了不同权重；不拆的话 /15 会回落到 DefaultCIDRWeight (0.2)，
+// 让管理段 162.159/16 拿到 4 倍于预期的采样预算。
+func splitIPv4ByWeight(pool []string) []string {
+	hasFinerEntry := func(base uint32, ones int) bool {
+		if ones >= 32 {
+			return false
+		}
+		var mask uint32
+		if ones > 0 {
+			mask = ^uint32(0) << uint(32-ones)
+		}
+		for _, e := range weightTable {
+			if e.ones > ones && (e.base&mask) == (base&mask) {
+				return true
+			}
+		}
+		return false
+	}
+
+	out := make([]string, 0, len(pool))
+	seen := make(map[string]bool, len(pool))
+	var add func(base uint32, ones int)
+	add = func(base uint32, ones int) {
+		if hasFinerEntry(base, ones) {
+			half := uint32(1) << uint(32-(ones+1))
+			add(base, ones+1)
+			add(base+half, ones+1)
+			return
+		}
+		ip := make(net.IP, 4)
+		binary.BigEndian.PutUint32(ip, base)
+		cidr := fmt.Sprintf("%s/%d", ip.String(), ones)
+		if !seen[cidr] {
+			seen[cidr] = true
+			out = append(out, cidr)
+		}
+	}
+
+	for _, c := range pool {
+		if isIPv6CIDR(c) {
+			if !seen[c] {
+				seen[c] = true
+				out = append(out, c)
+			}
+			continue
+		}
+		_, ipnet, err := net.ParseCIDR(normalizeCIDR(c))
+		if err != nil || ipnet.IP.To4() == nil {
+			continue
+		}
+		ones, _ := ipnet.Mask.Size()
+		base := binary.BigEndian.Uint32(ipnet.IP.To4())
+		add(base, ones)
+	}
+	return out
+}
+
 // SampleOptions 是采样参数。
 type SampleOptions struct {
 	// Count 是期望采到的 IP 总数
@@ -557,6 +646,9 @@ func SampleCandidates(opt SampleOptions) []string {
 			v4Pool = append(v4Pool, c)
 		}
 	}
+	if includeV4 {
+		v4Pool = splitIPv4ByWeight(v4Pool)
+	}
 	if includeV6 {
 		v6Pool = resolveIPv6Pool(v6Pool, opt.ExtraIPv6CIDRs)
 	}
@@ -569,12 +661,26 @@ func SampleCandidates(opt SampleOptions) []string {
 	case len(v4Pool) == 0:
 		return sampleWeighted(v6Pool, opt.Count, opt)
 	}
-	half := (opt.Count + 1) / 2 // 与 CLI 的 Math.round(count/2) 一致
-	return append(sampleWeighted(v4Pool, half, opt), sampleWeighted(v6Pool, half, opt)...)
+	v4Quota := (opt.Count + 1) / 2
+	v6Quota := opt.Count - v4Quota
+	v4 := sampleWeighted(v4Pool, v4Quota, opt)
+	v6 := sampleWeighted(v6Pool, v6Quota, opt)
+	// 一族容量不足时把剩余配额回补给另一族，避免缩减候选总数。
+	if len(v4) < v4Quota {
+		v6 = sampleWeighted(v6Pool, opt.Count-len(v4), opt)
+	} else if len(v6) < v6Quota {
+		v4 = sampleWeighted(v4Pool, opt.Count-len(v6), opt)
+	}
+	return append(v4, v6...)
 }
 
 // sampleWeighted 对单一地址族按「大小 × 权重」分配预算并采样。
 func sampleWeighted(pool []string, count int, opt SampleOptions) []string {
+	if count <= 0 {
+		return []string{}
+	}
+	pool = splitIPv4ByWeight(pool)
+
 	type seg struct {
 		cidr   string
 		weight float64
@@ -590,7 +696,7 @@ func sampleWeighted(pool []string, count int, opt SampleOptions) []string {
 		if w <= 0 {
 			continue // 权重 0 的网段完全不采样
 		}
-		sz := cidrSize(c)
+		sz := usableCIDRHosts(c)
 		if sz == 0 {
 			continue
 		}
@@ -602,13 +708,16 @@ func sampleWeighted(pool []string, count int, opt SampleOptions) []string {
 		return []string{}
 	}
 
-	// 第一轮：按比例分配整数部分
+	// 第一轮：按比例分配整数部分。
+	// 只有在总预算足够覆盖全部网段（count >= len(segs)）时才保底每段 1 个；
+	// 否则小 count 时给前排小段强行保底 1 个会把后排高权重网段（如 104.16/13、104.24/14）完全饿死。
+	enforceMinOne := count >= len(segs)
 	assigned := 0
 	for i := range segs {
 		segs[i].budget = float64(count) * (float64(segs[i].size) * segs[i].weight) / totalWeight
 		segs[i].alloc = int(segs[i].budget)
-		if segs[i].alloc < 1 {
-			segs[i].alloc = 1 // 至少 1 个
+		if enforceMinOne && segs[i].alloc < 1 {
+			segs[i].alloc = 1
 		}
 		if uint64(segs[i].alloc) > segs[i].size {
 			segs[i].alloc = int(segs[i].size)
@@ -616,17 +725,49 @@ func sampleWeighted(pool []string, count int, opt SampleOptions) []string {
 		assigned += segs[i].alloc
 	}
 
-	// 第二轮：用最大余数法补齐差额
+	// 保底每段 1 个可能让 assigned 略高于 count：从可缩减（alloc > 1）的段里
+	// 按「最接近向下取整」依次扣回，保证总分配严格等于 count，不靠尾部截断丢高权重段。
+	for assigned > count {
+		victim := -1
+		minFrac := 2.0
+		for i := range segs {
+			if segs[i].alloc <= 1 {
+				continue
+			}
+			frac := segs[i].budget - float64(segs[i].alloc-1)
+			if victim < 0 || frac < minFrac {
+				victim = i
+				minFrac = frac
+			}
+		}
+		if victim < 0 {
+			break
+		}
+		segs[victim].alloc--
+		assigned--
+	}
+
+	// 第二轮：用最大余数法补齐差额（余数相同按原始预算降序，确保高权重段优先）
 	if assigned < count {
 		type rem struct {
 			idx int
 			r   float64
+			b   float64
 		}
 		rems := make([]rem, 0, len(segs))
 		for i := range segs {
-			rems = append(rems, rem{idx: i, r: segs[i].budget - float64(int(segs[i].budget))})
+			rems = append(rems, rem{
+				idx: i,
+				r:   segs[i].budget - float64(segs[i].alloc),
+				b:   segs[i].budget,
+			})
 		}
-		sort.Slice(rems, func(a, b int) bool { return rems[a].r > rems[b].r })
+		sort.Slice(rems, func(a, b int) bool {
+			if rems[a].r != rems[b].r {
+				return rems[a].r > rems[b].r
+			}
+			return rems[a].b > rems[b].b
+		})
 
 		for assigned < count {
 			progressed := false
@@ -651,6 +792,9 @@ func sampleWeighted(pool []string, count int, opt SampleOptions) []string {
 	seen := make(map[string]struct{}, count)
 	out := make([]string, 0, count)
 	for _, sg := range segs {
+		if sg.alloc <= 0 {
+			continue
+		}
 		for _, ip := range sampleFromCIDR(sg.cidr, sg.alloc, opt.Seed) {
 			if _, dup := seen[ip]; dup {
 				continue
@@ -668,7 +812,7 @@ func sampleWeighted(pool []string, count int, opt SampleOptions) []string {
 // sampleFromCIDR 在网段内随机取 n 个不重复的 IP。
 //
 // 不生成整段列表（/13 有 50 万个地址，展开会吃掉几十 MB 内存），
-// 而是随机生成索引后去重。
+// 而是随机生成索引后去重；仅对小网段且高采样比时直接洗牌枚举，避免碰撞耗尽。
 func sampleFromCIDR(cidr string, n int, seed int64) []string {
 	_, ipnet, err := net.ParseCIDR(normalizeCIDR(cidr))
 	if err != nil || n <= 0 {
@@ -687,16 +831,47 @@ func sampleFromCIDR(cidr string, n int, seed int64) []string {
 	}
 
 	base := binary.BigEndian.Uint32(ipnet.IP.To4())
-	maxHosts := uint64(1) << uint(hostBits)
-	if maxHosts > uint64(n)*4 && hostBits >= 8 {
-		// 跳过网络地址与广播地址（.0 与 .255 通常不可用）
-		maxHosts -= 2
+	total := uint64(1) << uint(hostBits)
+	// /31（RFC 3021 点对点）两个地址都可用；/0../30 严格排除首尾网络地址与广播地址，
+	// 确保 addr = base + startOffset + offset 永远落在当前子网内且不发生 uint32 回绕。
+	var startOffset, usable uint64
+	if hostBits == 1 {
+		startOffset = 0
+		usable = 2
+	} else {
+		startOffset = 1
+		usable = total - 2
+	}
+	if usable == 0 {
+		return nil
+	}
+	if uint64(n) > usable {
+		n = int(usable)
 	}
 
-	if uint64(n) > maxHosts {
-		n = int(maxHosts)
+	// 小子网高占比采样：直接洗牌枚举，保证精确采满 n 个且不越界。
+	if usable <= 1024 && uint64(n)*2 >= usable {
+		offsets := make([]uint64, int(usable))
+		for i := range offsets {
+			offsets[i] = uint64(i)
+		}
+		rng := newIPv4SampleRNG(seed)
+		rng.Shuffle(len(offsets), func(i, j int) { offsets[i], offsets[j] = offsets[j], offsets[i] })
+		out := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			addr := uint32(uint64(base) + startOffset + offsets[i])
+			ip := make(net.IP, 4)
+			binary.BigEndian.PutUint32(ip, addr)
+			out = append(out, ip.String())
+		}
+		return out
 	}
 
+	var rng *mathrand.Rand
+	if seed != 0 {
+		rng = mathrand.New(mathrand.NewSource(seed))
+	}
+	usableBig := new(big.Int).SetUint64(usable)
 	seen := make(map[uint32]struct{}, n)
 	out := make([]string, 0, n)
 	attempts := 0
@@ -705,18 +880,16 @@ func sampleFromCIDR(cidr string, n int, seed int64) []string {
 	for len(out) < n && attempts < maxAttempts {
 		attempts++
 		var offset uint64
-		if seed != 0 {
-			// 确定性采样（测试用）
-			offset = uint64(seed+int64(attempts)*7919) % maxHosts
+		if rng != nil {
+			offset = uint64(rng.Int63n(int64(usable)))
 		} else {
-			r, err := rand.Int(rand.Reader, big.NewInt(int64(maxHosts)))
+			r, err := rand.Int(rand.Reader, usableBig)
 			if err != nil {
 				continue
 			}
 			offset = r.Uint64()
 		}
-		// +1 跳过网络地址
-		addr := base + uint32(offset) + 1
+		addr := uint32(uint64(base) + startOffset + offset)
 		if _, dup := seen[addr]; dup {
 			continue
 		}
@@ -726,6 +899,18 @@ func sampleFromCIDR(cidr string, n int, seed int64) []string {
 		out = append(out, ip.String())
 	}
 	return out
+}
+
+// newIPv4SampleRNG 构造 IPv4 小子网洗牌用的随机数生成器（seed=0 时用密码学熵做种子）。
+func newIPv4SampleRNG(seed int64) *mathrand.Rand {
+	if seed != 0 {
+		return mathrand.New(mathrand.NewSource(seed))
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return mathrand.New(mathrand.NewSource(int64(binary.LittleEndian.Uint64(b[:]))))
+	}
+	return mathrand.New(mathrand.NewSource(1))
 }
 
 // sampleFromCIDRv6 在 IPv6 网段内随机取 n 个不重复的地址。

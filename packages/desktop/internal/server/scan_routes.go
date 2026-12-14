@@ -648,7 +648,7 @@ func (s *Server) handleScanRun(w http.ResponseWriter, r *http.Request) {
 		// 放在 publish 之前：界面收到 scan-result 后刷新历史列表时，
 		// 本次会议已经在文件里了。
 		stats := historyStats(sum)
-		sessionID := s.saveScanHistory("local", host, opt.WSPath, opt.ProbePath, req.SkipSpeed, sum.Entries, adaptive.profileID, stats, adaptive.enabled, s.exploreRateOf())
+		sessionID := s.saveScanHistory("local", host, opt.WSPath, opt.ProbePath, req.SkipSpeed, sum.Entries, s.scanHistoryProfileID(adaptive), stats, adaptive.enabled, s.exploreRateOf())
 		payload["sessionId"] = sessionID
 		// 标注本轮是否用了自适应采样（界面据此提示，样本也据此做 A/B 对照）。
 		payload["adaptive"] = map[string]any{

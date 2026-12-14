@@ -160,6 +160,83 @@ func TestAdaptiveEffectComparesSameProfileAndHost(t *testing.T) {
 	}
 }
 
+// H-39：关闭自适应时扫描写入当前配置网络档案 ID，A/B 对照接口能正确纳入关闭态对照轮次
+// （同时兼容历史遗留的 NetworkProfileID="" 关闭态记录，并排除其它档案会话）。
+func TestAdaptiveEffectIncludesAdaptiveOffControlRounds(t *testing.T) {
+	s, base := newTestServer(t)
+	s.SetStore(newEmptyStore(t))
+	cookie := loginCookie(t, s, base)
+
+	// 先在关闭自适应状态下配置网络维度并落盘一轮对照历史
+	_, body := postJSON(t, base+"/api/experimental", cookie, map[string]any{
+		"adaptiveSampling": false,
+		"exploreRatio":     0.2,
+		"isp":              "ct",
+		"region":           "福建",
+		"access":           "fixed",
+	})
+	if body["ok"] != true {
+		t.Fatalf("保存实验设置失败：%v", body)
+	}
+	offCtx := s.prepareAdaptive()
+	if offCtx.enabled || offCtx.profileID != "" {
+		t.Fatalf("关闭态上下文异常：%+v", offCtx)
+	}
+	offProfileID := s.scanHistoryProfileID(offCtx)
+	if offProfileID == "" {
+		t.Fatal("关闭态写入历史时应带当前配置网络档案 ID")
+	}
+	s.saveScanHistory("local", "ab.example.com", "/ws", "/__edge_probe", true,
+		[]scan.Entry{{IP: "104.16.1.1", Port: 443}}, offProfileID,
+		&history.ScanStats{Candidates: 100, TCPOK: 40, TLSOK: 35, WSOK: 30, SpeedOK: 4, ElapsedMs: 50000},
+		false, 0)
+
+	// 兼容旧版写入空 NetworkProfileID 的关闭态记录
+	s.saveScanHistory("local", "ab.example.com", "/ws", "/__edge_probe", true,
+		[]scan.Entry{{IP: "104.16.1.2", Port: 443}}, "",
+		&history.ScanStats{Candidates: 100, TCPOK: 60, TLSOK: 55, WSOK: 50, SpeedOK: 6, ElapsedMs: 50000},
+		false, 0)
+
+	// 明确属于其它网络档案的关闭态记录绝不能混进来
+	s.saveScanHistory("local", "ab.example.com", "/ws", "/__edge_probe", true,
+		[]scan.Entry{{IP: "104.16.1.3", Port: 443}}, "foreign-profile-id",
+		&history.ScanStats{Candidates: 100, TCPOK: 100, TLSOK: 100, WSOK: 100, SpeedOK: 99, ElapsedMs: 1000},
+		false, 0)
+
+	// 再开启自适应（同运营商/地区/接入）并落盘一轮开启历史
+	_, body = postJSON(t, base+"/api/experimental", cookie, map[string]any{
+		"adaptiveSampling": true,
+		"exploreRatio":     0.2,
+		"isp":              "ct",
+		"region":           "福建",
+		"access":           "fixed",
+	})
+	if body["ok"] != true {
+		t.Fatalf("开启自适应失败：%v", body)
+	}
+	onCtx := s.prepareAdaptive()
+	if onCtx.profileID != offProfileID {
+		t.Fatalf("同网络维度开启与关闭应对应同一档案 ID：%s vs %s", onCtx.profileID, offProfileID)
+	}
+	s.saveScanHistory("local", "ab.example.com", "/ws", "/__edge_probe", true,
+		[]scan.Entry{{IP: "104.16.1.4", Port: 443}}, s.scanHistoryProfileID(onCtx),
+		&history.ScanStats{Candidates: 100, TCPOK: 90, TLSOK: 85, WSOK: 80, SpeedOK: 12, ElapsedMs: 40000},
+		true, 0.2)
+
+	code, res := getJSON(t, base+"/api/scan/adaptive-effect", cookie)
+	if code != http.StatusOK || res["ok"] != true {
+		t.Fatalf("A/B 接口失败：%d %v", code, res)
+	}
+	en := res["enabled"].(map[string]any)
+	dis := res["disabled"].(map[string]any)
+	if en["runs"].(float64) != 1 || dis["runs"].(float64) != 2 {
+		t.Fatalf("应统计 1 轮开启 + 2 轮关闭（排除 foreign），实际 %v 开 / %v 关", en["runs"], dis["runs"])
+	}
+	if got := dis["tcpRate"].(float64); got < 0.49 || got > 0.51 {
+		t.Fatalf("关闭组均值应为 0.50（不含 foreign 1.0），实际 %v", got)
+	}
+}
+
 // 档案管理接口：列表、重命名、删除。
 func TestExperimentalProfileManagementAPI(t *testing.T) {
 	s, base := newTestServer(t)

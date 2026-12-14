@@ -44,6 +44,7 @@ import (
 	"github.com/xmwengxing/cfpilot/packages/desktop/internal/config"
 	"github.com/xmwengxing/cfpilot/packages/desktop/internal/safe"
 	"github.com/xmwengxing/cfpilot/packages/desktop/internal/scan"
+	"github.com/xmwengxing/cfpilot/packages/desktop/internal/schedule"
 	"github.com/xmwengxing/cfpilot/packages/desktop/internal/store"
 )
 
@@ -107,6 +108,10 @@ type Server struct {
 	// sched 是定时优选任务调度器。Start 启动、Stop 停止；
 	// 与手动优选共用 s.scan 那把互斥锁，同一时刻只跑一个扫描。
 	sched *scheduleScheduler
+	// schedStore 缓存进程内单例定时任务存储，确保 HTTP 接口与调度器共用同一把互斥锁与内存状态。
+	schedStoreMu  sync.Mutex
+	schedStore    *schedule.Store
+	schedStoreDir string
 }
 
 // New 创建一个服务实例（不启动监听）。
@@ -141,6 +146,10 @@ func New(settings config.DesktopSettings) (*Server, error) {
 // SetStore 注入凭据库（测试用；生产环境用默认目录）。
 func (s *Server) SetStore(st *store.Store) {
 	s.store = st
+	s.schedStoreMu.Lock()
+	s.schedStore = nil
+	s.schedStoreDir = ""
+	s.schedStoreMu.Unlock()
 }
 
 // SetCFAPIBase 注入 Cloudflare API 根地址（测试用）。

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -329,13 +330,7 @@ func (o Options) withDefaults() Options {
 		t = "ws"
 	}
 	o.ProbeTransport = t
-	if strings.TrimSpace(o.XHTTPPath) == "" {
-		o.XHTTPPath = "/xhttp"
-	}
-	o.XHTTPPath = strings.TrimRight(o.XHTTPPath, "/")
-	if o.XHTTPPath == "" {
-		o.XHTTPPath = "/xhttp"
-	}
+	o.XHTTPPath = xhttpBase(o.XHTTPPath)
 	return o
 }
 
@@ -437,11 +432,17 @@ func Run(ctx context.Context, raw Options) (*Summary, error) {
 		for attempt := 0; attempt < opt.Retries; attempt++ {
 			last = ProbeTCP(ctx, ip, opt.Port, msDuration(opt.TCPTimeoutMs))
 			if last.OK {
+				if opt.ProbeObserver != nil {
+					opt.ProbeObserver(last.IP, "tcp", true, last.Latency)
+				}
 				return last, true
 			}
 			if ctx.Err() != nil {
 				return last, false
 			}
+		}
+		if opt.ProbeObserver != nil {
+			opt.ProbeObserver(ip, "tcp", false, 0)
 		}
 		return last, false
 	}, func(done int) {
@@ -463,10 +464,6 @@ func Run(ctx context.Context, raw Options) (*Summary, error) {
 	for _, r := range tcpResults {
 		if r.OK {
 			tcpMsOf[r.IP] = r.Latency
-		}
-		// 把阶段一的真实成败交给网络档案（实验性）。
-		if opt.ProbeObserver != nil {
-			opt.ProbeObserver(r.IP, "tcp", r.OK, r.Latency)
 		}
 	}
 
@@ -609,7 +606,7 @@ func Run(ctx context.Context, raw Options) (*Summary, error) {
 	//
 	// 阈值取 SpeedLimit * 1.5，留出余量应对后续测速淘汰。
 	earlyExitTarget := opt.SpeedLimit * 3 / 2
-	matchedCount := 0
+	var matchedCount atomic.Int64
 	// 目标地区集合（阶段二拿到 colo 后比对）
 	//
 	// 用 ExpandCountryFilter：国家代码（US）展开成该国全部机房，
@@ -641,7 +638,7 @@ func Run(ctx context.Context, raw Options) (*Summary, error) {
 				}
 				if last.OK {
 					if len(wantCountries) > 0 && wantCountries[strings.ToUpper(last.Colo)] {
-						matchedCount++
+						matchedCount.Add(1)
 					}
 					if opt.ProbeObserver != nil {
 						opt.ProbeObserver(last.IP, "ws", true, last.Latency)
@@ -659,7 +656,7 @@ func Run(ctx context.Context, raw Options) (*Summary, error) {
 		}, func(done int) {
 			report(Progress{Stage: "probe", Done: done, Total: len(stage2), Message: "阶段二：WebSocket 101 校验"})
 		}, func() bool {
-			return len(opt.Countries) > 0 && matchedCount >= earlyExitTarget
+			return len(opt.Countries) > 0 && int(matchedCount.Load()) >= earlyExitTarget
 		})
 		stats["wsOk"] = len(wsOK)
 		if len(wsOK) == 0 && !needXhttp {
@@ -941,6 +938,11 @@ func Run(ctx context.Context, raw Options) (*Summary, error) {
 		//
 		// 口径对照 CLI packages/cli/src/scan/true-probe.ts 的
 		// measureProbeThroughput：多连接（默认 3）+ 丢预热 + 稳态吞吐。
+		fineDuration := msDuration(opt.SpeedDurationMs)
+		if fineDuration < 2000*time.Millisecond {
+			// 精测至少 2s，避免落入慢启动期；粗测（coarsePreRank）不走这里。
+			fineDuration = 2000 * time.Millisecond
+		}
 		dl := MeasureThroughput(ctx, MeasureOptions{
 			IP:          r.IP,
 			Port:        opt.Port,
@@ -949,7 +951,7 @@ func Run(ctx context.Context, raw Options) (*Summary, error) {
 			Timeout:     msDuration(opt.SpeedTimeoutMs),
 			Path:        opt.ProbePath,
 			Connections: opt.SpeedConnections,
-			Duration:    msDuration(opt.SpeedDurationMs),
+			Duration:    fineDuration,
 		})
 		speedMu.Lock()
 		lastSteady = dl.SteadyMBps
@@ -1086,13 +1088,25 @@ func forEachIPAdaptive[In any, Out any](
 	// 所以这里给每批的进度加上**已完成批次的偏移**。
 	offset := 0
 	for start := 0; start < len(items); start += batchSize {
+		if ctx.Err() != nil {
+			break
+		}
 		end := start + batchSize
 		if end > len(items) {
 			end = len(items)
 		}
 		batch := items[start:end]
 
-		results := forEachIP(ctx, batch, current, fn, func(done int) {
+		// 统计本批真实尝试数（含被 forEachIP 过滤掉的 ok=false 失败项），
+		// 否则 results 只剩成功项时成功率恒为 1.0，自适应降速会沦为死代码。
+		var attempted atomic.Int64
+		results := forEachIP(ctx, batch, current, func(it In) (Out, bool) {
+			val, keep := fn(it)
+			if ctx.Err() == nil {
+				attempted.Add(1)
+			}
+			return val, keep
+		}, func(done int) {
 			if onProgress != nil {
 				onProgress(offset + done)
 			}
@@ -1100,17 +1114,22 @@ func forEachIPAdaptive[In any, Out any](
 		out = append(out, results...)
 		offset += len(batch)
 
-		// 评估本批成功率
+		if ctx.Err() != nil {
+			break
+		}
+
+		// 评估本批成功率：分母必须是实际尝试数，而非仅保留下来的 results 长度。
 		okCount := 0
 		for _, r := range results {
 			if itemOK(r) {
 				okCount++
 			}
 		}
-		rate := 1.0
-		if len(results) > 0 {
-			rate = float64(okCount) / float64(len(results))
+		att := attempted.Load()
+		if att <= 0 {
+			continue
 		}
+		rate := float64(okCount) / float64(att)
 		if rate < 0.4 {
 			current = current / 2
 			if current < minConcurrency {
@@ -1142,7 +1161,7 @@ func itemOK(v any) bool {
 	case WSResult:
 		return r.OK
 	default:
-		return false
+		return true
 	}
 }
 
@@ -1291,8 +1310,33 @@ func PickWithDiversity(entries []Entry, top int) []Entry {
 	case len(v6) == 0:
 		return roundRobinBy(v4, top, keyOf)
 	}
-	half := (top + 1) / 2 // 与 CLI 的 Math.round(top/2) 一致
-	return append(roundRobinBy(v4, half, keyOf), roundRobinBy(v6, half, keyOf)...)
+	v4Quota, v6Quota := splitFamilyQuota(top, len(v4), len(v6))
+	return append(roundRobinBy(v4, v4Quota, keyOf), roundRobinBy(v6, v6Quota, keyOf)...)
+}
+
+// splitFamilyQuota 按双栈均衡原则把 total 拆给 v4 / v6，
+// 保证 v4Quota + v6Quota <= total（奇数不超发），且一族稀少时由另一族回补。
+func splitFamilyQuota(total, availV4, availV6 int) (v4Quota, v6Quota int) {
+	if total <= 0 {
+		return 0, 0
+	}
+	v4Quota = (total + 1) / 2
+	v6Quota = total - v4Quota
+	if availV4 < v4Quota {
+		v6Quota += v4Quota - availV4
+		v4Quota = availV4
+	}
+	if availV6 < v6Quota {
+		v4Quota += v6Quota - availV6
+		v6Quota = availV6
+	}
+	if v4Quota > availV4 {
+		v4Quota = availV4
+	}
+	if v6Quota > availV6 {
+		v6Quota = availV6
+	}
+	return v4Quota, v6Quota
 }
 
 // selectForFineTest 按粗测速度挑出进入精测的候选（纯逻辑，便于单测）。
@@ -1397,8 +1441,8 @@ func pickWSDiverse(items []WSResult, top int) []WSResult {
 	case len(v6) == 0:
 		return roundRobinBy(v4, top, keyOf)
 	}
-	half := (top + 1) / 2
-	return append(roundRobinBy(v4, half, keyOf), roundRobinBy(v6, half, keyOf)...)
+	v4Quota, v6Quota := splitFamilyQuota(top, len(v4), len(v6))
+	return append(roundRobinBy(v4, v4Quota, keyOf), roundRobinBy(v6, v6Quota, keyOf)...)
 }
 
 // roundRobinBy 按给定分桶键轮流取前 top 条（桶内保持原顺序）。

@@ -1,6 +1,10 @@
 package scan
 
 import (
+	"bytes"
+	"encoding/binary"
+	"io"
+	"net"
 	"net/http"
 	"testing"
 )
@@ -58,5 +62,91 @@ func TestValidateTunnelTargetRejectsLocal(t *testing.T) {
 	}
 	if err := validateTunnelTarget(TunnelWebsiteTarget{Host: "example.com", Port: 443, Path: "/"}); err != nil {
 		t.Fatalf("公网域名应放行: %v", err)
+	}
+}
+
+func makeRawServerFrame(fin bool, opcode byte, payload []byte) []byte {
+	first := opcode & 0x0f
+	if fin {
+		first |= 0x80
+	}
+	var out []byte
+	switch {
+	case len(payload) < 126:
+		out = []byte{first, byte(len(payload))}
+	case len(payload) <= 65535:
+		out = make([]byte, 4)
+		out[0], out[1] = first, 126
+		binary.BigEndian.PutUint16(out[2:4], uint16(len(payload)))
+	default:
+		out = make([]byte, 10)
+		out[0], out[1] = first, 127
+		binary.BigEndian.PutUint64(out[2:10], uint64(len(payload)))
+	}
+	return append(out, payload...)
+}
+
+// H-37：覆盖 >4096B 大帧跨 TCP 分片、continuation 帧（opcode 0）、中间插 ping 帧、
+// 1B+1B 拆分的 VLESS 首帧头以及与 close 同包的尾载荷交付。
+func TestTunnelConnBuffersLargeFragmentedAndVlessSplitFrames(t *testing.T) {
+	clientRaw, serverRaw := net.Pipe()
+	defer func() {
+		_ = clientRaw.Close()
+		_ = serverRaw.Close()
+	}()
+
+	largeBody := bytes.Repeat([]byte("CERT-CHAIN-BLOCK-"), 512) // ~8.7 KiB (> 4096B)
+	tailBody := []byte("CONTINUATION-TAIL")
+	want := append(append([]byte(nil), largeBody...), tailBody...)
+
+	// 模拟 101 之后 rest 中已经带着首个 1 字节 VLESS 头半帧的片段
+	vlessByte1 := makeRawServerFrame(false, 0x02, []byte{0x00})
+	vlessByte2 := makeRawServerFrame(false, 0x00, []byte{0x00})
+	bigChunk := makeRawServerFrame(false, 0x00, largeBody)
+	pingFrame := makeRawServerFrame(true, 0x09, []byte("hi"))
+	contTail := makeRawServerFrame(true, 0x00, tailBody)
+	closeFrame := makeRawServerFrame(true, 0x08, []byte{0x03, 0xe8})
+
+	stream := append([]byte{}, vlessByte1...)
+	stream = append(stream, vlessByte2...)
+	stream = append(stream, bigChunk...)
+	stream = append(stream, pingFrame...)
+	stream = append(stream, contTail...)
+	stream = append(stream, closeFrame...)
+
+	// 前 2 字节放进 rawBuf 模拟 openTunnel rest 半帧
+	tc := &tunnelConn{raw: clientRaw, rawBuf: append([]byte(nil), stream[:2]...), stripVless: true}
+
+	pongReceived := make(chan bool, 1)
+	go func() {
+		// 并发读走客户端回的 pong 帧，避免 net.Pipe 阻塞
+		buf := make([]byte, 64)
+		n, err := serverRaw.Read(buf)
+		pongReceived <- (err == nil && n > 0 && buf[0]&0x0f == 0x0A)
+	}()
+	go func() {
+		// 按 257B 小分片写入，把 >8KiB 大帧切碎成几十段 TCP 分片
+		rem := stream[2:]
+		for len(rem) > 0 {
+			step := 257
+			if step > len(rem) {
+				step = len(rem)
+			}
+			if _, err := serverRaw.Write(rem[:step]); err != nil {
+				return
+			}
+			rem = rem[step:]
+		}
+	}()
+
+	got, err := io.ReadAll(tc)
+	if err != nil {
+		t.Fatalf("tunnelConn.Read 应完整读取大帧与续帧，实际错误: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("读取载荷不匹配：got %d bytes, want %d bytes", len(got), len(want))
+	}
+	if !<-pongReceived {
+		t.Error("收到 ping 帧时应回写 pong 帧")
 	}
 }

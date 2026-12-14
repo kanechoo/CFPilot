@@ -170,20 +170,62 @@ func TestEncodeClientFrameIsMasked(t *testing.T) {
 
 func TestDecodeServerFrame(t *testing.T) {
 	f := serverFrame(0x01, []byte(`{"pong":true}`))
-	frame, rest, ok := decodeServerFrame(append(f, []byte("tail")...))
-	if !ok || frame.opcode != 0x01 || string(frame.payload) != `{"pong":true}` {
-		t.Fatalf("解析失败: ok=%v frame=%+v", ok, frame)
+	frame, rest, ok, err := decodeServerFrame(append(f, []byte("tail")...))
+	if err != nil || !ok || frame.opcode != 0x01 || !frame.fin || string(frame.payload) != `{"pong":true}` {
+		t.Fatalf("解析失败: ok=%v err=%v frame=%+v", ok, err, frame)
 	}
 	if string(rest) != "tail" {
 		t.Fatalf("剩余字节错误: %q", rest)
 	}
-	if _, _, ok := decodeServerFrame(f[:3]); ok {
-		t.Fatal("数据不足时不应返回完整帧")
+	// 半包：ok=false 且 err=nil（需继续读取）
+	if _, _, ok, err := decodeServerFrame(f[:3]); ok || err != nil {
+		t.Fatalf("数据不足时应返回 ok=false, err=nil，实际 ok=%v err=%v", ok, err)
 	}
-	// 畸形超大长度必须被挡住，不能拿去分配内存
+	// 畸形超大长度必须返回明确错误，不能与半包混淆导致缓冲区无限增长
 	bad := []byte{0x82, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
-	if _, _, ok := decodeServerFrame(bad); ok {
-		t.Fatal("畸形长度不应被接受")
+	if _, _, ok, err := decodeServerFrame(bad); ok || err == nil {
+		t.Fatalf("畸形超大长度应返回错误，实际 ok=%v err=%v", ok, err)
+	}
+	// 超过 1 MiB 的帧头立即返回错误
+	over := make([]byte, 10)
+	over[0] = 0x82
+	over[1] = 0x7f
+	binary.BigEndian.PutUint64(over[2:10], uint64(maxFramePayload)+1)
+	if _, _, ok, err := decodeServerFrame(over); ok || err == nil {
+		t.Fatalf("超 1MiB 帧应返回错误，实际 ok=%v err=%v", ok, err)
+	}
+	// RFC 6455 §5.1：服务端帧带掩码位必须判协议错
+	masked := []byte{0x81, 0x80 | 4, 1, 2, 3, 4, 'a', 'b', 'c', 'd'}
+	if _, _, ok, err := decodeServerFrame(masked); ok || err == nil {
+		t.Fatalf("服务端掩码帧应返回错误，实际 ok=%v err=%v", ok, err)
+	}
+}
+
+func TestProbeWSPingRejectsOversizedFrameImmediately(t *testing.T) {
+	srv := newRawTLSServer(t, func(conn net.Conn) {
+		r := bufio.NewReader(conn)
+		if !readRequestHead(r) {
+			return
+		}
+		_, _ = conn.Write([]byte(upgrade101))
+		_, _, _ = readClientFrame(r)
+		// 只发 10 字节声明 2MiB 载荷的帧头然后保持连接，客户端必须立刻失败而不是继续读
+		hdr := make([]byte, 10)
+		hdr[0] = 0x81
+		hdr[1] = 0x7f
+		binary.BigEndian.PutUint64(hdr[2:10], 2*1024*1024)
+		_, _ = conn.Write(hdr)
+		time.Sleep(3 * time.Second)
+	})
+	defer srv.stop()
+
+	start := time.Now()
+	res := ProbeWSPing(context.Background(), srv.Addr, srv.Port, "test.example.com", 2*time.Second, "/__edge_probe")
+	if res.OK {
+		t.Fatal("超大帧不应判成功")
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("超大帧应立即中止，实际耗时 %v", time.Since(start))
 	}
 }
 

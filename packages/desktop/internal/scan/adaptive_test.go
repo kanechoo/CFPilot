@@ -45,3 +45,36 @@ func TestAdaptiveConcurrencyNeverExceedsLimit(t *testing.T) {
 		}
 	}
 }
+
+// H-35：当 fn 对失败项返回 ok=false（与阶段一 TCP / TLS 真实调用一致）时，
+// forEachIPAdaptive 必须按实际尝试数计算成功率并触发降并发（不能因 results 为空而把成功率算成 1.0）。
+func TestForEachIPAdaptiveBacksOffWhenFailuresFilteredOut(t *testing.T) {
+	items := make([]int, 40) // 4 批 × 10，初始并发 32 → 降到 16 → 降到 8
+	for i := range items {
+		items[i] = i
+	}
+	var batchPeak [4]int32
+	var active [4]int32
+
+	out := forEachIPAdaptive(context.Background(), items, 32, func(i int) (TCPResult, bool) {
+		b := i / 10
+		cur := atomic.AddInt32(&active[b], 1)
+		for {
+			old := atomic.LoadInt32(&batchPeak[b])
+			if cur <= old || atomic.CompareAndSwapInt32(&batchPeak[b], old, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		atomic.AddInt32(&active[b], -1)
+		return TCPResult{OK: false}, false
+	}, nil, 10)
+
+	if len(out) != 0 {
+		t.Fatalf("全部失败时结果应为空，实际 %d", len(out))
+	}
+	// 第 1 批并发 32（实际 10 条并发最多 10）；第 2 批降到 16；第 3 批降到 8（minConcurrency）
+	if got := atomic.LoadInt32(&batchPeak[2]); got > 8 {
+		t.Fatalf("连续 0%% 成功率后第 3 批并发应退避到 <=8，实际峰值 %d（peaks=%v）", got, batchPeak)
+	}
+}

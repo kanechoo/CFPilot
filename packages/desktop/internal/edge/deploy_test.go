@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -233,9 +234,9 @@ func TestSetupMonitorPasswordConflictIsIdempotent(t *testing.T) {
 }
 
 func TestQueryD1WithRetryBoundsInFlightRequestByDeadline(t *testing.T) {
-	attempts := 0
+	var attempts atomic.Int32
 	client := d1TestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		attempts++
+		attempts.Add(1)
 		select {
 		case <-r.Context().Done():
 		case <-time.After(time.Second):
@@ -250,8 +251,8 @@ func TestQueryD1WithRetryBoundsInFlightRequestByDeadline(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("request exceeded deadline: %s", elapsed)
 	}
-	if attempts != 1 {
-		t.Fatalf("attempts = %d, want 1", attempts)
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("attempts = %d, want 1", got)
 	}
 }
 

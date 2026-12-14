@@ -126,12 +126,8 @@ func roundRobinPickRanked(items []*ExternalCandidate, quota int, rank func(*Exte
 	for k := range buckets {
 		keys = append(keys, k)
 	}
-	sort.SliceStable(keys, func(i, j int) bool {
-		if ri, rj := rank(buckets[keys[i]][0]), rank(buckets[keys[j]][0]); ri != rj {
-			return ri < rj
-		}
-		return keys[i] < keys[j]
-	})
+	// 先排桶内顺序，使 buckets[k][0] 恒为该桶偏好名次最优的候选，
+	// 再据此排桶间顺序，避免同运营商优选受输入插入顺序影响。
 	for _, k := range keys {
 		list := buckets[k]
 		sort.SliceStable(list, func(i, j int) bool {
@@ -147,6 +143,12 @@ func roundRobinPickRanked(items []*ExternalCandidate, quota int, rank func(*Exte
 			return list[i].Key < list[j].Key
 		})
 	}
+	sort.SliceStable(keys, func(i, j int) bool {
+		if ri, rj := rank(buckets[keys[i]][0]), rank(buckets[keys[j]][0]); ri != rj {
+			return ri < rj
+		}
+		return keys[i] < keys[j]
+	})
 	out := make([]*ExternalCandidate, 0, quota)
 	for round := 0; len(out) < quota; round++ {
 		progressed := false

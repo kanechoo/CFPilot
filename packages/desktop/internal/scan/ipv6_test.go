@@ -9,6 +9,8 @@ package scan
 //   - 预检：三态齐全，且失败时**不产生任何观测**
 
 import (
+	"context"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -328,5 +330,68 @@ func TestDetectIPv6EnvStates(t *testing.T) {
 	r = DetectIPv6Env(nil, 0)
 	if r.Status != IPv6EnvOK || r.CanaryTried != 0 || !strings.Contains(r.Message, "未做金丝雀探测") {
 		t.Fatalf("无金丝雀时应按地址+路由判定：%+v", r)
+	}
+}
+
+// M-29：奇数 top 不得超发 1 条；一族稀少时必须从另一族回补满 top 条。
+func TestPickWithDiversityOddTopAndBackfill(t *testing.T) {
+	mk := func(ips ...string) []Entry {
+		out := make([]Entry, 0, len(ips))
+		for _, ip := range ips {
+			out = append(out, Entry{IP: ip})
+		}
+		return out
+	}
+	both := mk(
+		"104.16.1.1", "104.17.1.1", "104.18.1.1", "104.19.1.1", "104.20.1.1",
+		"2606:4700:3035::1", "2606:4700:3030::1", "2606:4700:10::1", "2606:4700:20::1", "2a06:98c1:3100::1",
+	)
+	if got := PickWithDiversity(both, 5); len(got) != 5 {
+		t.Fatalf("奇数 top=5 不应超发，实际返回 %d 条：%v", len(got), entryIPs(got))
+	}
+	scarceV6 := mk(
+		"104.16.1.1", "104.17.1.1", "104.18.1.1", "104.19.1.1", "104.20.1.1", "104.21.1.1", "104.22.1.1",
+		"2606:4700:3035::1",
+	)
+	got := PickWithDiversity(scarceV6, 6)
+	if len(got) != 6 {
+		t.Fatalf("v6 稀少时应由 v4 回补到 6 条，实际 %d 条：%v", len(got), entryIPs(got))
+	}
+	// pickWSDiverse 同口径
+	wsMixed := make([]WSResult, 0, len(scarceV6))
+	for _, e := range scarceV6 {
+		wsMixed = append(wsMixed, WSResult{IP: e.IP, OK: true})
+	}
+	if wsGot := pickWSDiverse(wsMixed, 5); len(wsGot) != 5 {
+		t.Fatalf("pickWSDiverse(top=5) 应精确返回 5 条，实际 %d 条", len(wsGot))
+	}
+	// SampleCandidates 与 SampleAdaptiveCandidates 奇数 Count 也不超发
+	if s := SampleCandidates(SampleOptions{Count: 11, Seed: 7, Family: "both"}); len(s) != 11 {
+		t.Fatalf("SampleCandidates(both, 11) 应精确返回 11 条，实际 %d 条", len(s))
+	}
+	if s := SampleCandidates(SampleOptions{Count: 11, Seed: 7, Family: "both", Adaptive: &AdaptiveSamplingOptions{}}); len(s) != 11 {
+		t.Fatalf("SampleAdaptiveCandidates(both, 11) 应精确返回 11 条，实际 %d 条", len(s))
+	}
+}
+
+// M-38：DiscoverIPv6Prefixes 必须过滤被污染/私有/Teredo/文档 AAAA 记录。
+func TestDiscoverIPv6PrefixesFiltersNonPublic(t *testing.T) {
+	orig := lookupIPv6Fn
+	defer func() { lookupIPv6Fn = orig }()
+	lookupIPv6Fn = func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{
+			net.ParseIP("2001::1"),            // Teredo（常见 DNS 污染）
+			net.ParseIP("2001:db8::1"),        // 文档段
+			net.ParseIP("2002::1"),            // 6to4
+			net.ParseIP("::1"),                // 回环
+			net.ParseIP("fc00::1"),            // ULA
+			net.ParseIP("fe80::1"),            // 链路本地
+			net.ParseIP("ff02::1"),            // 组播
+			net.ParseIP("2606:4700:3035::99"), // 真实公网单播
+		}, nil
+	}
+	got := DiscoverIPv6Prefixes([]string{"cf.example.com"}, time.Second)
+	if len(got) != 1 || got[0] != "2606:4700:3035::/48" {
+		t.Fatalf("应仅保留公网全局单播前缀 2606:4700:3035::/48，实际 %v", got)
 	}
 }

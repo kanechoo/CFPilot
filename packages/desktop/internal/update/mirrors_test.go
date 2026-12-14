@@ -4,8 +4,10 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestVersionFromReleaseURL 覆盖免 API 通道的版本解析。
@@ -175,5 +177,80 @@ func TestDownloadSourcesOrder(t *testing.T) {
 		if !strings.HasSuffix(s.URL, "https://github.com/a/b") {
 			t.Errorf("镜像 URL 应以原始 URL 结尾，实际 %q", s.URL)
 		}
+	}
+}
+
+// H-38：API 全部不可用走免 API 通道时，Check() 必须能匹配本平台桌面安装包，
+// 不能被 pickAsset(r.Assets) 过滤成 0 个发行版。
+func TestCheckFallbackWithoutAPIReturnsDesktopAsset(t *testing.T) {
+	oldAPI, oldWeb, oldMirrors := APIBase, ReleasesWebBase, Mirrors
+	defer func() {
+		APIBase, ReleasesWebBase, Mirrors = oldAPI, oldWeb, oldMirrors
+	}()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if r.URL.Path == "/releases/latest" {
+			w.Header().Set("Location", "http://"+r.Host+"/releases/tag/v9.9.9")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	APIBase = srv.URL + "/api/releases"
+	ReleasesWebBase = srv.URL + "/releases"
+	Mirrors = nil
+
+	res := Check(context.Background(), "0.1.0")
+	if res.Error != "" {
+		t.Fatalf("免 API 回退应成功，实际 error=%q", res.Error)
+	}
+	if !res.HasUpdate || res.Latest != "9.9.9" {
+		t.Fatalf("版本判定错误：%+v", res)
+	}
+	wantAsset := DesktopAssetName("9.9.9", runtime.GOOS, runtime.GOARCH)
+	if !strings.HasSuffix(res.DownloadURL, "/download/v9.9.9/"+wantAsset) {
+		t.Fatalf("下载地址应指向本平台安装包 %s，实际 %q", wantAsset, res.DownloadURL)
+	}
+}
+
+// M-37：免 API 通道的每个源必须有独立超时，直连挂死不得饿死后续镜像。
+func TestFetchLatestReleaseWithoutAPIPerSourceTimeout(t *testing.T) {
+	oldWeb, oldMirrors, oldTimeout := ReleasesWebBase, Mirrors, noAPITimeout
+	defer func() {
+		ReleasesWebBase, Mirrors, noAPITimeout = oldWeb, oldMirrors, oldTimeout
+	}()
+	noAPITimeout = 200 * time.Millisecond
+
+	// 直连源故意挂起 2s（远超单源 200ms 超时）
+	hangingDirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer hangingDirect.Close()
+
+	// 镜像源立即返回 302
+	fastMirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://github.com/o/r/releases/tag/v1.5.0")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer fastMirror.Close()
+
+	ReleasesWebBase = hangingDirect.URL + "/releases"
+	Mirrors = []Mirror{{Name: "fast-mirror", Prefix: fastMirror.URL + "/"}}
+
+	rel, err := fetchLatestReleaseWithoutAPI(context.Background())
+	if err != nil {
+		t.Fatalf("直连超时后后续镜像应能独立完成请求，实际失败：%v", err)
+	}
+	if rel.Version != "1.5.0" {
+		t.Fatalf("应拿到镜像返回的 1.5.0，实际 %q", rel.Version)
 	}
 }

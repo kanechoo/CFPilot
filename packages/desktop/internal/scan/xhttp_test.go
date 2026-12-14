@@ -147,3 +147,45 @@ func TestVerifyXHTTPTunnel(t *testing.T) {
 		t.Fatalf("应含 HTTP，实际 %q", r.FirstByte)
 	}
 }
+
+// M-33：xhttpBase 补齐前导斜杠；ProfileStore 接收并持久化 "xhttp" 阶段观测且驱动权重学习。
+func TestXHTTPBaseAndProfileStoreStage(t *testing.T) {
+	cases := map[string]string{
+		"":         "/xhttp",
+		"/":        "/xhttp",
+		"xhttp":    "/xhttp",
+		"xhttp/":   "/xhttp",
+		"/custom/": "/custom",
+		"custom/":  "/custom",
+	}
+	for in, want := range cases {
+		if got := xhttpBase(in); got != want {
+			t.Errorf("xhttpBase(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	st := NewProfileStore()
+	p := st.PutProfile(NetworkProfile{ISP: "ct", Region: "福建", Access: "fixed", Family: "ipv4"})
+	now := time.Now().UTC().Add(-time.Second)
+	for i := 0; i < 10; i++ {
+		if !st.RecordProbeResult(p.ID, "104.16.5.2", "xhttp", false, "http", 0, 0, now) {
+			t.Fatal("ProfileStore 应接受 xhttp 阶段观测")
+		}
+	}
+	path := t.TempDir() + "/profiles.json"
+	if err := st.Save(path); err != nil {
+		t.Fatalf("保存含 xhttp 观测的档案失败：%v", err)
+	}
+	loaded, err := LoadProfileStore(path)
+	if err != nil {
+		t.Fatalf("读取含 xhttp 观测的档案失败：%v", err)
+	}
+	obs := loaded.ForProfile(p.ID)
+	if len(obs) != 1 || obs[0].Stage != "xhttp" || obs[0].Attempts != 10 {
+		t.Fatalf("xhttp 观测未完整保留：%+v", obs)
+	}
+	w := LearnedPrefixWeight("104.16.5.0/24", obs, p.ID, AdaptiveSamplingOptions{Now: now})
+	if w >= 0.5 {
+		t.Fatalf("10 次 xhttp 失败应拉低静态权重 0.9，实际 %v", w)
+	}
+}

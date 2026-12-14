@@ -80,6 +80,9 @@ func xhttpBase(path string) string {
 	if path == "" {
 		return "/xhttp"
 	}
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
 	return path
 }
 
@@ -110,6 +113,7 @@ func ProbeXHTTP(ctx context.Context, ip string, port int, host string, xhttpPath
 	base := xhttpBase(xhttpPath)
 	session := randomXHTTPSession()
 	client := xhttpClient(ip, port, host, timeout)
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("https://%s:%d%s/%s/0", host, port, base, session), bytes.NewReader([]byte("probe")))
 	if err != nil {
 		return XHTTPResult{IP: ip, Latency: time.Since(start).Milliseconds(), Error: shortErr(err)}
@@ -128,7 +132,7 @@ func ProbeXHTTP(ctx context.Context, ip string, port int, host string, xhttpPath
 		return XHTTPResult{IP: ip, OK: true, Colo: colo, Status: resp.StatusCode, Latency: time.Since(start).Milliseconds()}
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode == http.StatusOK {
 		if bytes.Contains(body, []byte(neutralPageMarker)) {
 			return XHTTPResult{IP: ip, OK: true, Colo: colo, Status: resp.StatusCode, Latency: time.Since(start).Milliseconds()}
@@ -161,6 +165,7 @@ func VerifyXHTTPTunnel(ctx context.Context, ip string, port int, host string, xh
 	}
 	session := randomXHTTPSession()
 	client := xhttpClient(ip, port, host, timeout)
+	defer client.CloseIdleConnections()
 	stage := "handshake"
 	upURL := fmt.Sprintf("https://%s:%d%s/%s/0", host, port, base, session)
 	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, upURL, bytes.NewReader(payload))

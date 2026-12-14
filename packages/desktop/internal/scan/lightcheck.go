@@ -161,9 +161,16 @@ func LightCheckCandidates(ctx context.Context, inputs []CandidateInput, opts Lig
 					port = *input.Port
 				}
 				tcpOK := tcpProbe(workCtx, input.IP, port, timeout)
+				if !tcpOK && workCtx.Err() != nil {
+					// 30s 批次超时或主动取消：在途健康 IP 不是探测失败，不能写入 TCPOk=false 拉黑 7 天。
+					return
+				}
 				lc := &LightCheck{TCPOk: tcpOK, TLSOk: false, At: now}
 				if tcpOK {
 					ok, ms := tlsProbe(workCtx, input.IP, port, sni, timeout)
+					if !ok && workCtx.Err() != nil {
+						return
+					}
 					lc.TLSOk = ok
 					if ok && ms > 0 {
 						v := ms

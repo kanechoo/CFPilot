@@ -134,6 +134,31 @@ func (s *Server) loadProfileStore() *scan.ProfileStore {
 	return store
 }
 
+// configuredProfileID 返回当前实验设置对应的网络档案 ID（不要求开启自适应开关）。
+//
+// 用于关闭态对照轮次在历史会话中打上同一网络档案标识，
+// 让 /api/scan/adaptive-effect 能把同网络环境下的开启/关闭轮次配对比较。
+func (s *Server) configuredProfileID() string {
+	settings := normalizeExperimental(s.Settings().Experimental)
+	profile := scan.NewNetworkProfile(scan.NetworkProfile{
+		ISP:    settings.ISP,
+		Region: settings.Region,
+		Access: settings.Access,
+		Family: "ipv4",
+		Source: "manual",
+	})
+	return profile.ID
+}
+
+// scanHistoryProfileID 返回写入优选历史的 NetworkProfileID：
+// 开启自适应时用本次上下文的 profileID，关闭时记录当前网络环境对应的档案 ID 作为对照组标记。
+func (s *Server) scanHistoryProfileID(ctx adaptiveContext) string {
+	if ctx.profileID != "" {
+		return ctx.profileID
+	}
+	return s.configuredProfileID()
+}
+
 // prepareAdaptive 准备自适应采样上下文。
 //
 // 开关关闭、档案库损坏等情况一律**退化成原有采样**：

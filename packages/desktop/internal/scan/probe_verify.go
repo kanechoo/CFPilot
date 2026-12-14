@@ -161,10 +161,14 @@ func ProbeWSPing(ctx context.Context, ip string, port int, host string, timeout 
 
 	buf := rest
 	received := ""
+	inDataMsg := false
 	tmp := make([]byte, 4096)
 	for {
 		for {
-			frame, remain, ok := decodeServerFrame(buf)
+			frame, remain, ok, decErr := decodeServerFrame(buf)
+			if decErr != nil {
+				return finish(WSResult{Status: status, PongVerified: boolPtr(false), Error: decErr.Error()})
+			}
 			if !ok {
 				break
 			}
@@ -177,8 +181,22 @@ func ProbeWSPing(ctx context.Context, ip string, port int, host string, timeout 
 				return finish(WSResult{Status: status, PongVerified: boolPtr(false),
 					Error: fmt.Sprintf("WS 关闭（code %d）", code)})
 			}
-			if frame.opcode == 1 || frame.opcode == 2 {
+			if frame.opcode == 9 {
+				if pong, encErr := encodeClientFrame(frame.payload, 0x0A); encErr == nil {
+					_, _ = conn.Write(pong)
+				}
+				continue
+			}
+			if frame.opcode == 1 || frame.opcode == 2 || (frame.opcode == 0 && inDataMsg) {
+				if frame.opcode == 1 || frame.opcode == 2 {
+					inDataMsg = !frame.fin
+				} else if frame.fin {
+					inDataMsg = false
+				}
 				received += string(frame.payload)
+				if len(received) > 64*1024 {
+					return finish(WSResult{Status: status, PongVerified: boolPtr(false), Error: "PONG 响应过大"})
+				}
 				var parsed struct {
 					Pong bool   `json:"pong"`
 					Colo string `json:"colo"`
@@ -372,10 +390,16 @@ func VerifyTunnel(ctx context.Context, opt TunnelVerifyOptions) TunnelVerifyResu
 	}
 
 	buf := rest
+	var streamBuf []byte
+	vlessStripped := !isVless
+	inDataMsg := false
 	tmp := make([]byte, 4096)
 	for {
 		for {
-			f, remain, ok := decodeServerFrame(buf)
+			f, remain, ok, decErr := decodeServerFrame(buf)
+			if decErr != nil {
+				return finish(TunnelVerifyResult{Stage: "data", Error: decErr.Error()})
+			}
 			if !ok {
 				break
 			}
@@ -387,13 +411,36 @@ func VerifyTunnel(ctx context.Context, opt TunnelVerifyOptions) TunnelVerifyResu
 				}
 				return finish(TunnelVerifyResult{Stage: "protocol", Error: fmt.Sprintf("WS 关闭（code %d）", code)})
 			}
-			if (f.opcode == 1 || f.opcode == 2) && len(f.payload) > 0 {
-				body := f.payload
-				if isVless && len(body) >= 2 && body[0] == 0x00 && body[1] == 0x00 {
-					body = body[2:]
+			if f.opcode == 9 {
+				if pong, encErr := encodeClientFrame(f.payload, 0x0A); encErr == nil {
+					_, _ = conn.Write(pong)
 				}
-				if len(body) > 0 {
-					preview := body
+				continue
+			}
+			if f.opcode == 1 || f.opcode == 2 || (f.opcode == 0 && inDataMsg) {
+				if f.opcode == 1 || f.opcode == 2 {
+					inDataMsg = !f.fin
+				} else if f.fin {
+					inDataMsg = false
+				}
+				if len(f.payload) > 0 {
+					streamBuf = append(streamBuf, f.payload...)
+				}
+				if !vlessStripped {
+					if len(streamBuf) < 2 {
+						continue
+					}
+					if streamBuf[0] == 0x00 {
+						hdrLen := 2 + int(streamBuf[1])
+						if len(streamBuf) < hdrLen {
+							continue
+						}
+						streamBuf = streamBuf[hdrLen:]
+					}
+					vlessStripped = true
+				}
+				if len(streamBuf) > 0 {
+					preview := streamBuf
 					if len(preview) > 16 {
 						preview = preview[:16]
 					}

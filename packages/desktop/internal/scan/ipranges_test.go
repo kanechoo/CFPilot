@@ -365,3 +365,99 @@ func TestNeutralSampling(t *testing.T) {
 		}
 	}
 }
+
+// H-42：sampleFromCIDR 对所有前缀长度 /0../32 均不得越界到下一子网或发生 uint32 回绕。
+func TestSampleFromCIDRAllPrefixBounds(t *testing.T) {
+	cases := []struct {
+		cidr    string
+		req     int
+		wantLen int
+	}{
+		{"104.16.0.5/32", 5, 1},
+		{"104.16.0.0/31", 5, 2},
+		{"255.255.255.254/31", 5, 2},
+		{"104.16.0.0/30", 5, 2},
+		{"255.255.255.252/30", 5, 2},
+		{"104.16.0.248/29", 10, 6},
+		{"104.16.0.0/25", 100, 100},
+		{"104.16.0.128/25", 200, 126},
+		{"104.16.0.0/24", 100, 100}, // 旧实现 maxHosts<=4*n 不减 2，产出 104.16.1.0 越界
+		{"104.16.0.0/24", 254, 254},
+		{"104.16.0.0/24", 500, 254},
+		{"0.0.0.0/0", 50, 50},
+	}
+	for _, seed := range []int64{0, 42, -7} {
+		for _, tc := range cases {
+			_, ipnet, err := net.ParseCIDR(tc.cidr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ones, _ := ipnet.Mask.Size()
+			ips := sampleFromCIDR(tc.cidr, tc.req, seed)
+			if len(ips) != tc.wantLen {
+				t.Errorf("sampleFromCIDR(%s, %d, seed=%d) len=%d, want %d", tc.cidr, tc.req, seed, len(ips), tc.wantLen)
+			}
+			seen := make(map[string]bool, len(ips))
+			for _, ipStr := range ips {
+				ip := net.ParseIP(ipStr).To4()
+				if ip == nil || !ipnet.Contains(ip) {
+					t.Fatalf("sampleFromCIDR(%s, %d, seed=%d) 越界 IP: %s", tc.cidr, tc.req, seed, ipStr)
+				}
+				if seen[ipStr] {
+					t.Fatalf("sampleFromCIDR(%s, %d, seed=%d) 重复 IP: %s", tc.cidr, tc.req, seed, ipStr)
+				}
+				seen[ipStr] = true
+				// /0../30 不应采出子网首尾网络/广播地址
+				if ones <= 30 {
+					if ip.Equal(ipnet.IP) {
+						t.Fatalf("sampleFromCIDR(%s) 不应采出网络地址 %s", tc.cidr, ipStr)
+					}
+					bcast := make(net.IP, 4)
+					for i := 0; i < 4; i++ {
+						bcast[i] = ipnet.IP[i] | ^ipnet.Mask[i]
+					}
+					if ip.Equal(bcast) {
+						t.Fatalf("sampleFromCIDR(%s) 不应采出广播地址 %s", tc.cidr, ipStr)
+					}
+				}
+			}
+		}
+	}
+}
+
+// M-31：162.158.0.0/15 必须拆分为 162.158/16 (0.3) 与 162.159/16 (0.05)；
+// 小 Count 时不得饿死后排高权重网段（104.16/13、104.24/14、172.64/13）。
+func TestSampleWeightedSplits162158AndSmallCountFairness(t *testing.T) {
+	split := splitIPv4ByWeight([]string{"162.158.0.0/15"})
+	if len(split) != 2 || split[0] != "162.158.0.0/16" || split[1] != "162.159.0.0/16" {
+		t.Fatalf("162.158.0.0/15 应拆为两个 /16，实际 %v", split)
+	}
+	ips := SampleCandidates(SampleOptions{Count: 350, Seed: 7, CIDRs: []string{"162.158.0.0/15"}})
+	c158, c159 := 0, 0
+	for _, ip := range ips {
+		if strings.HasPrefix(ip, "162.158.") {
+			c158++
+		} else if strings.HasPrefix(ip, "162.159.") {
+			c159++
+		}
+	}
+	// 权重比 0.30 : 0.05 = 6:1
+	if c158 < c159*4 {
+		t.Fatalf("162.158/16 应显著多于管理段 162.159/16：158=%d, 159=%d", c158, c159)
+	}
+
+	// 小 Count（小于非零段数 11）：后排 104.16/13、104.24/14、172.64/13 不应被饿死
+	small := SampleCandidates(SampleOptions{Count: 5, Seed: 11})
+	if len(small) != 5 {
+		t.Fatalf("Count=5 应返回 5 个，实际 %d", len(small))
+	}
+	highWeightHits := 0
+	for _, ip := range small {
+		if strings.HasPrefix(ip, "104.") || strings.HasPrefix(ip, "172.") {
+			highWeightHits++
+		}
+	}
+	if highWeightHits < 4 {
+		t.Fatalf("小 Count 时高权重尾部网段不应被饿死，实际结果：%v", small)
+	}
+}

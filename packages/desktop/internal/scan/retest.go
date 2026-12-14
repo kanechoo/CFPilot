@@ -20,6 +20,7 @@ package scan
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 )
@@ -129,10 +130,18 @@ func TestIP(ctx context.Context, t TestTarget, opt TestOptions) IPTestResult {
 	res.PongVerified = ws.PongVerified
 	res.OK = true
 
-	// 阶段二点五：真实隧道校验（给了凭据才跑；不改 OK 语义，只记证据）
-	if opt.UUID != "" || opt.TrojanPassword != "" {
+	// 阶段二点五：真实隧道校验（给了凭据且有真实 WS 路径才跑；不改 OK 语义，只记证据）。
+	// 必须排除 /__edge_probe 探针端点：它只收 PING/PONG，发 VLESS/Trojan 头会恒返 close 1000（假阴性）。
+	realWsPath := strings.TrimSpace(opt.WSPath)
+	if realWsPath != "" && !strings.HasPrefix(realWsPath, "/") {
+		realWsPath = "/" + realWsPath
+	}
+	if realWsPath == ProbeDefaultPath {
+		realWsPath = ""
+	}
+	if (opt.UUID != "" || opt.TrojanPassword != "") && realWsPath != "" {
 		tunnel := VerifyTunnel(ipCtx, TunnelVerifyOptions{
-			IP: t.IP, Port: t.Port, Host: opt.Host, WSPath: opt.WSPath,
+			IP: t.IP, Port: t.Port, Host: opt.Host, WSPath: realWsPath,
 			UUID: opt.UUID, TrojanPassword: opt.TrojanPassword,
 			TargetHost: opt.VerifyTargetHost, TargetPort: opt.VerifyTargetPort,
 			Timeout: 3000 * time.Millisecond,

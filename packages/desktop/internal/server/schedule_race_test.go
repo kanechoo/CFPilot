@@ -6,11 +6,19 @@ package server
 // 真实的 KV 读 / 面板登录 / 回填要外网，由真机验证。
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/xmwengxing/cfpilot/packages/desktop/internal/config"
+	"github.com/xmwengxing/cfpilot/packages/desktop/internal/deploy"
+	"github.com/xmwengxing/cfpilot/packages/desktop/internal/scan"
 	"github.com/xmwengxing/cfpilot/packages/desktop/internal/schedule"
+	"github.com/xmwengxing/cfpilot/packages/desktop/internal/store"
 )
 
 // 面板池里的 IP 必须排在采样候选之前，且已有的不重复计入。
@@ -193,4 +201,149 @@ func taskByID(t *testing.T, s *Server, id string) schedule.Task {
 	}
 	t.Fatalf("找不到任务 %s", id)
 	return schedule.Task{}
+}
+
+// H-41：定时扫描必须抢占 s.scan 锁，与手动/一键优选互斥；已有扫描运行时应跳过且不标记已运行。
+func TestScheduledTaskSkipsWhenScanRunning(t *testing.T) {
+	s := newScheduleTestServer(t)
+	all := s.scheduleStore().Tasks()
+	task := all[0]
+
+	s.scan.mu.Lock()
+	s.scan.running = true
+	s.scan.mu.Unlock()
+	defer func() {
+		s.scan.mu.Lock()
+		s.scan.running = false
+		s.scan.mu.Unlock()
+	}()
+
+	s.runScheduledTask(context.Background(), task)
+
+	after := taskByID(t, s, task.ID)
+	if after.LastRunAt != 0 || after.LastStatus != "" {
+		t.Fatalf("已有扫描在执行时定时任务应跳过而非标记已运行：%+v", after)
+	}
+}
+
+// H-41：定时扫描执行期间必须持有 s.scan.running，并在结束后落盘自适应观测与历史档案字段。
+func TestScheduledTaskHoldsScanLockAndSavesAdaptive(t *testing.T) {
+	s := newScheduleTestServer(t)
+	// 开启自适应采样
+	s.mu.Lock()
+	s.settings.Experimental = config.ExperimentalSettings{
+		AdaptiveSampling: true,
+		ExploreRatio:     0.2,
+		ISP:              "ct",
+		Region:           "福建",
+		Access:           "fixed",
+	}
+	s.mu.Unlock()
+
+	// 给账号补齐 Token / KV 配置，并用假 CF API 拦截 KV 读请求
+	profile, err := s.store.Active()
+	if err != nil || profile == nil {
+		t.Fatal("缺少测试账号")
+	}
+	tok, accID, kvID := "test-token", "acc-1", "kv-1"
+	_, err = s.store.Update(profile.ID, store.Patch{
+		CfToken:       &tok,
+		AccountID:     &accID,
+		KVNamespaceID: &kvID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seenScanRunning := make(chan bool, 1)
+	cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 在定时任务进入 executeScheduledTask 读 KV 期间检查 s.scan.running 已被持锁置位
+		select {
+		case seenScanRunning <- func() bool {
+			s.scan.mu.Lock()
+			defer s.scan.mu.Unlock()
+			return s.scan.running
+		}():
+		default:
+		}
+		if r.URL.Path == "/accounts/acc-1/storage/kv/namespaces/kv-1/values/"+deploy.ManifestKey {
+			m := deploy.Manifest{DataCustomDomain: "sched.example.com"}
+			_ = json.NewEncoder(w).Encode(m)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer cfSrv.Close()
+	s.SetCFAPIBase(cfSrv.URL)
+
+	// 造一条最小定时任务（会因目标地址不可达而很快结束阶段一 TCP，产生真实 TCP 失败观测并落盘）
+	task := schedule.Task{
+		ID:           "sched_lock_test",
+		Name:         "锁与自适应测试",
+		ProfileID:    profile.ID,
+		Enabled:      true,
+		IntervalDays: 2,
+		RunAt:        "03:00",
+		Scan: schedule.ScanParams{
+			Family:    "v4",
+			Sample:    2,
+			Top:       2,
+			SpeedMode: "off",
+		},
+	}
+	_ = s.scheduleStore().UpdateTasks(func(tasks []schedule.Task) []schedule.Task {
+		return append(tasks, task)
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	s.runScheduledTask(ctx, task)
+
+	// 1) 执行期间必须持有 s.scan.running
+	select {
+	case running := <-seenScanRunning:
+		if !running {
+			t.Fatal("定时任务执行期间 s.scan.running 必须为 true，防止与手动/一键优选冲突")
+		}
+	default:
+		t.Fatal("未观察到定时任务访问假 CF API")
+	}
+	// 执行结束后必须释放 s.scan.running
+	s.scan.mu.Lock()
+	stillRunning := s.scan.running
+	s.scan.mu.Unlock()
+	if stillRunning {
+		t.Fatal("定时任务结束后必须释放 s.scan.running")
+	}
+
+	// 2) 自适应档案文件应已落盘并含本轮观测
+	st, err := scan.LoadProfileStore(s.profileStorePath())
+	if err != nil {
+		t.Fatalf("读取网络档案失败：%v", err)
+	}
+	pid := s.currentProfileID()
+	if obs := st.ForProfile(pid); len(obs) == 0 {
+		t.Fatalf("定时扫描收集的自适应观测未被持久化（profile=%s）", pid)
+	}
+
+	// 3) 确认定时扫描路径传入的自适应档案 ID 与启用态正确，且有可用节点时优选历史保留这两个字段
+	//    （本测试使用假域名 sched.example.com，阶段 1.5 TLS 必然 0 条可用节点，saveScanHistory 按约定不保存空轮次）
+	ad := s.prepareAdaptive()
+	if !ad.enabled {
+		t.Fatalf("开启自适应时 prepareAdaptive().enabled 应为 true")
+	}
+	if gotPID := s.scanHistoryProfileID(ad); gotPID != pid {
+		t.Fatalf("scanHistoryProfileID 应为 %q，实际 %q", pid, gotPID)
+	}
+	s.saveScanHistory("scheduled", "sched.example.com", "/ws", scan.ProbeDefaultPath,
+		true, []scan.Entry{{IP: "104.16.0.1", Port: 443, Latency: 20, Colo: "HKG", Family: "v4"}},
+		s.scanHistoryProfileID(ad), nil, ad.enabled, s.exploreRateOf())
+	hist, err := s.historyStore().Load()
+	if err != nil || len(hist) == 0 {
+		t.Fatalf("定时扫描未写入历史：%v", err)
+	}
+	if !hist[0].Adaptive || hist[0].NetworkProfileID != pid {
+		t.Fatalf("定时扫描历史应记录 Adaptive=true 与 NetworkProfileID=%s，实际 Adaptive=%v ProfileID=%q",
+			pid, hist[0].Adaptive, hist[0].NetworkProfileID)
+	}
 }

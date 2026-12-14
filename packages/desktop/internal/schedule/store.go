@@ -227,7 +227,7 @@ func (s *Store) loadPoolLocked() {
 	s.pool = f.Entries
 }
 
-// writeJSON 原子写：临时文件 + rename。
+// writeJSON 原子写：同目录唯一临时文件 + sync + rename，避免并发写争抢固定 .tmp。
 func (s *Store) writeJSON(path string, payload any) error {
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return fmt.Errorf("创建目录失败：%w", err)
@@ -237,13 +237,35 @@ func (s *Store) writeJSON(path string, payload any) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("创建临时文件失败：%w", err)
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("设置临时文件权限失败：%w", err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("写入临时文件失败：%w", err)
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("同步临时文件失败：%w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("关闭临时文件失败：%w", err)
+	}
 	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
 		return fmt.Errorf("替换文件失败：%w", err)
 	}
+	cleanup = false
 	return nil
 }
