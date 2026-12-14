@@ -95,8 +95,11 @@ type portMapManager struct {
 	failures uint64
 	lastErr  string
 
-	stop chan struct{}
-	done chan struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopOnce sync.Once
+	stop     chan struct{}
+	done     chan struct{}
 }
 
 func newPortMapManager(cfg portMapConfig) *portMapManager {
@@ -106,7 +109,14 @@ func newPortMapManager(cfg portMapConfig) *portMapManager {
 	if cfg.now == nil {
 		cfg.now = time.Now
 	}
-	return &portMapManager{cfg: cfg, stop: make(chan struct{}), done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &portMapManager{
+		cfg:    cfg,
+		ctx:    ctx,
+		cancel: cancel,
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
+	}
 }
 
 // Start 启动后台循环（非阻塞）。
@@ -114,9 +124,12 @@ func (p *portMapManager) Start() {
 	go p.run()
 }
 
-// Stop 停止后台循环并等待退出。
+// Stop 立即取消在途探测/映射并等待后台循环退出（M-24：不再阻塞最长 10s）。
 func (p *portMapManager) Stop() {
-	close(p.stop)
+	p.stopOnce.Do(func() {
+		p.cancel()
+		close(p.stop)
+	})
 	<-p.done
 }
 
@@ -150,7 +163,10 @@ func (p *portMapManager) Status() PortMapStatus {
 func (p *portMapManager) run() {
 	defer close(p.done)
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if p.ctx.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
 		p.refresh(ctx)
 		cancel()
 		if !sleepOrStop(p.stop, p.nextDelay()) {

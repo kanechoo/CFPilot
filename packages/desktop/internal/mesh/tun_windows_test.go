@@ -65,3 +65,19 @@ func TestWintunIOAfterCancellationAndClose(t *testing.T) {
 		t.Fatalf("关闭后写入返回 %v", err)
 	}
 }
+
+func TestWindowsTunMTUCommandsClampToMaxTunnelMTU(t *testing.T) {
+	args := windowsTunNetshMTUArgs("cfpilot0", 1500)
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "mtu=1384") {
+		t.Fatalf("netsh MTU 未钳到 MaxTunnelMTU(1384): %v", args)
+	}
+	argsDef := windowsTunNetshMTUArgs("cfpilot0", 0)
+	if !strings.Contains(strings.Join(argsDef, " "), "mtu=1380") {
+		t.Fatalf("netsh 默认 MTU 应为 DefaultMTU(1380): %v", argsDef)
+	}
+	ps := windowsTunMTUPowerShell(windowsTunAliasExpression("cfpilot0"), 1400)
+	if !strings.Contains(ps, "-NlMtuBytes 1384") {
+		t.Fatalf("PowerShell MTU 未钳到 1384: %s", ps)
+	}
+}

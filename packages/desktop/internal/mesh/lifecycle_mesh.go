@@ -5,7 +5,9 @@ package mesh
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"sort"
@@ -352,6 +354,19 @@ func (m *meshLifecycle) start(ctx context.Context, dialRoom func(context.Context
 	m.hardSymCursor = make(map[NodeID]uint32)
 	m.fsm = NewHandshakeFSM(m.cfg.NodeID, network, psk, tunnel)
 	m.fsm.SetWireVersions(m.wireVersions)
+	// C-7：响应方 onInit 必须校验发起方静态公钥与已知/已签名描述符一致，拒绝冒名与已拉黑节点。
+	m.fsm.SetPeerStaticLookup(func(id NodeID) ([]byte, bool) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.blockedLocked(id) {
+			return nil, false
+		}
+		pub := m.peerStatic[id]
+		if len(pub) != 32 {
+			return nil, false
+		}
+		return append([]byte(nil), pub...), true
+	})
 	m.fsm.SetOnEstablished(func(peer NodeID, sess *Session) {
 		m.hsOK.Add(1)
 		m.markOKRx(peer)
@@ -411,12 +426,19 @@ func (m *meshLifecycle) start(ctx context.Context, dialRoom func(context.Context
 	m.probes = NewProbeTracker(m.hub, m.cfg.NodeID)
 	m.probes.SetWireVersionProvider(m.wireVersionFor)
 	for _, p := range m.cfg.Peers {
+		// H-32：TCP 对端不参与 UDP 探针与 UDP→WSS 降级。
+		if p.TCP {
+			continue
+		}
 		m.probes.SetPeer(p.NodeID, seedAddrs[p.NodeID])
 	}
 	// 阶段 2：降级控制器（启用自动降级或盲中继房间时）
 	if m.cfg.EnableDegrade || m.cfg.RelayDomain != "" {
 		m.degrade = NewDegradeController(m.cfg.NodeID, m.probes, m.cfg.RelayDomain, m.cfg.RelayRoom, m.cfg.RelayConnectIP, nil, m.cfg.Verbose)
 		for _, p := range m.cfg.Peers {
+			if p.TCP {
+				continue
+			}
 			m.degrade.AddPeer(p.NodeID, p.Addr)
 		}
 		m.degrade.SetSharedWssRoomRequired(m.cfg.RelayDomain != "")
@@ -427,7 +449,18 @@ func (m *meshLifecycle) start(ctx context.Context, dialRoom func(context.Context
 				m.mu.Unlock()
 				return
 			}
+			oldLink := m.links[peer]
+			// H-32：不要用 WSS 覆盖健康的 TCP 直连链路。
 			if kind == TransportWSS {
+				if _, isTCP := oldLink.(*TcpLink); isTCP {
+					m.mu.Unlock()
+					if link != nil {
+						if _, isRoom := link.(*WssRoomPeer); !isRoom {
+							_ = link.Close()
+						}
+					}
+					return
+				}
 				if shared, ok := link.(*WssRoomPeer); ok && shared.room != m.room {
 					m.mu.Unlock()
 					return
@@ -441,13 +474,24 @@ func (m *meshLifecycle) start(ctx context.Context, dialRoom func(context.Context
 				}
 			}
 			active := m.links[peer]
+			preservedUDP := m.udpLinks[peer]
 			m.mu.Unlock()
+			if kind == TransportWSS && m.probes != nil {
+				// H-31：降级到 WSS 时清空陈旧 lastPongAddr，防止旧记录把链路拽回死 UDP 并锁死。
+				m.probes.ClearPongSource(peer)
+			}
 			if active == nil {
 				return
 			}
 			// ⚠️ 关键：切换链路后必须**重启该 peer 的接收循环**，否则旧循环还绑在
 			// 原来的 UDP link 上，WSS 上收到的握手帧永远没人读（handshakeOK 恒 0）。
 			m.syncRecvLoops(runCtx)
+			// 关闭被替换掉的独立旧链路（保留共享房间的 WssRoomPeer 与用于回切的原始 udpLink）。
+			if oldLink != nil && oldLink != active && oldLink != preservedUDP {
+				if _, isRoom := oldLink.(*WssRoomPeer); !isRoom {
+					_ = oldLink.Close()
+				}
+			}
 			// 新链路上重发 Init（打洞/中继建立后双方都需要重新握手）。
 			if _, ok := m.fsm.Session(peer); !ok {
 				if pub := m.peerStaticKey(peer); len(pub) == 32 {
@@ -466,20 +510,28 @@ func (m *meshLifecycle) start(ctx context.Context, dialRoom func(context.Context
 		})
 	}
 
-	// onIncoming：新 peer 自动建 link
+	// onIncoming：新 peer 自动建 link（同时支持直连与 UDP 中继首包发现，H-34）
 	m.hub.setIncomingHandler(func(id NodeID, addr *net.UDPAddr) {
 		m.mu.Lock()
-		if runCtx.Err() != nil || m.isVirtualMeshIP(addr.IP) {
+		if runCtx.Err() != nil || m.blockedLocked(id) || m.isVirtualMeshIP(addr.IP) {
 			m.mu.Unlock()
 			return
 		}
+		isRelay := m.hub.isRelayAddr(addr)
 		isNew := false
+		var replaced PeerLink
+		preservedUDP := m.udpLinks[id]
 		if cur, ok := m.links[id]; !ok {
-			m.links[id] = m.hub.LinkTo(addr)
+			if isRelay {
+				m.links[id] = m.hub.RelayLinkTo(addr, id)
+			} else {
+				m.links[id] = m.hub.LinkTo(addr)
+			}
 			isNew = true
-		} else if cur.IsRelayed() {
-			// 收到来自该对端**新地址**的帧，证明直连可达（打洞/NAT 重绑定）：
-			// 把中继腿换成这个 hubLink，recv 循环会随 m.links 自动重建。
+		} else if cur.IsRelayed() && !isRelay {
+			// 收到来自该对端**真实直连新地址**的帧，证明直连可达（打洞/NAT 重绑定）：
+			// 把中继腿换成这个 hubLink，recv 循环会随 syncRecvLoops 重建。
+			replaced = cur
 			m.links[id] = m.hub.LinkTo(addr)
 			isNew = true
 			if m.degrade != nil {
@@ -491,12 +543,20 @@ func (m *meshLifecycle) start(ctx context.Context, dialRoom func(context.Context
 		}
 		link := m.links[id]
 		m.mu.Unlock()
-		// 新链路建立后立即发一次本地描述符（不等 5s tick），加速双向发现
-		if isNew && m.gossip != nil {
-			go func() {
-				m.refreshNeighbors()
-				m.sendGossipFrames(runCtx, link, m.wireVersionFor(id))
-			}()
+		if isNew {
+			m.syncRecvLoops(runCtx)
+			if replaced != nil && replaced != link && replaced != preservedUDP {
+				if _, isRoom := replaced.(*WssRoomPeer); !isRoom {
+					_ = replaced.Close()
+				}
+			}
+			// 新链路建立后立即发一次本地描述符（不等 5s tick），加速双向发现
+			if m.gossip != nil {
+				go func() {
+					m.refreshNeighbors()
+					m.sendGossipFrames(runCtx, link, m.wireVersionFor(id))
+				}()
+			}
 		}
 	})
 
@@ -560,30 +620,23 @@ func (m *meshLifecycle) start(ctx context.Context, dialRoom func(context.Context
 			return
 		}
 		parsed, derr := Decode(frame)
-		if derr == nil {
-			m.learnWireVersion(parsed.Src, parsed.Version)
-		}
-		_, _ = m.probes.onProbeFrameFrom(runCtx, remote, frame)
-		if derr != nil {
+		_, freshPongFrom, _ := m.probes.onProbeFrameFromWithPong(runCtx, remote, frame)
+		if derr != nil || freshPongFrom == nil {
 			return
 		}
-		// Pong 从对端真实地址回来 ⇒ 该地址 UDP 双向可达，直接升级为中继替代腿。
-		// 打洞打不通时这是唯一能让链路脱离中继的证据（见 upgradeFromProbe）。
-		if src := m.probes.PongSource(parsed.Src); src != nil {
-			m.upgradeFromProbe(parsed.Src, src)
-		}
+		// H-23 / H-31：仅在本次 UDP 数据报确实是匹配 nonce 的新鲜 Pong 时，才学习线速版本并触发直连升级。
+		m.learnWireVersion(parsed.Src, parsed.Version)
+		m.upgradeFromProbe(parsed.Src, freshPongFrom)
 	})
 
 	// 控制帧（HolePunch / RelayMgmt）的独立入站观察通道：在 demux 分流前按真实源地址处理，
 	// 与活跃链路无关（MobiHop hub.rs:386-393 / CROSS_PROJECT_SYNC §11.5）。
-	// 这是打洞探测与中继注册应答能被处理的关键 —— 之前塞在活跃 link 的 recv 队列里，
-	// 切 WSS 后 UDP 探测就没人读了。
+	// H-23：不在此处提前学习线速版本，交给各处理器在认证/校验通过后再学习。
 	m.hub.SetControlHandler(func(remote *net.UDPAddr, frame []byte) {
 		parsed, derr := Decode(frame)
 		if derr != nil {
 			return
 		}
-		m.learnWireVersion(parsed.Src, parsed.Version)
 		switch parsed.Type {
 		case MsgHolePunch:
 			m.handlePunch(parsed.Src, parsed, remote)
@@ -680,9 +733,7 @@ func (m *meshLifecycle) start(ctx context.Context, dialRoom func(context.Context
 			}
 		}()
 	}
-	// 握手降级兜底（ADR-0016 / session.rs:1452）：
-	// 发出 Init 后 5 s 仍**从未收到该对端任何帧** → 用同一份 Init 载荷以 v1 重发，
-	// 并把该对端置 v1。没有这条兜底，v1 对端会永远解不开我们的 v2 Init。
+	// 握手降级兜底、重握手（NeedsRekey）与失活会话重置（Reset）（M-25）。
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
@@ -694,6 +745,22 @@ func (m *meshLifecycle) start(ctx context.Context, dialRoom func(context.Context
 				return
 			case <-ticker.C:
 				m.fsm.RetryPending(time.Now(), 5*time.Second)
+				for id, sess := range m.fsm.AllSessions() {
+					if m.isBlocked(id) {
+						continue
+					}
+					pub := m.peerStaticKey(id)
+					if len(pub) != 32 {
+						continue
+					}
+					if sess.NeedsRekey() {
+						_ = m.fsm.StartRekey(id, pub)
+					} else if m.sinceTxData(id) < 15*time.Second && m.sinceOKRx(id) > 30*time.Second {
+						// 持续发数据但超过 30s 没有任何有效回包（例如对端已重启丢失旧会话）：重置并强制重握。
+						m.fsm.Reset(id)
+						_ = m.fsm.StartOutboundForce(id, pub)
+					}
+				}
 			}
 		}
 	}()
@@ -773,11 +840,17 @@ func (m *meshLifecycle) installWssRoomLocked(ctx context.Context, room *WssRoom)
 			continue
 		}
 		current := m.links[id]
+		if _, isTCP := current.(*TcpLink); isTCP {
+			continue
+		}
 		if current != nil && !current.IsRelayed() && m.fsm.HasSession(id) {
 			continue
 		}
 		m.links[id] = room.Link(id)
 		relayed = append(relayed, id)
+		if m.probes != nil {
+			m.probes.ClearPongSource(id)
+		}
 		if m.degrade != nil {
 			m.degrade.AddPeerWithoutUDP(id, TransportWSS)
 		}
@@ -957,25 +1030,34 @@ func (m *meshLifecycle) tunToPeersLoop(ctx context.Context) {
 		if !hasSession {
 			// 多跳：peerID 只要在转发表里可达（不必直连）就先发起握手。
 			if len(m.forwardHops(peerID, nil)) == 0 {
+				m.txDropped.Add(1)
 				m.drops.noRoute.Add(1)
 				continue
 			}
 			peerStatic := m.peerStaticKey(peerID)
 			if len(peerStatic) != 32 {
+				m.txDropped.Add(1)
 				m.drops.noRoute.Add(1)
 				continue
 			}
 			// 需要发数据但还没有会话 ⇒ 强制发起（忽略破对称角色）：
 			// 对端可能持有我们重启前的旧会话，它不会主动重来，只能由我们发 Init 触发重建。
 			if err := m.fsm.StartOutboundForce(peerID, peerStatic); err != nil {
+				m.txDropped.Add(1)
 				m.drops.noRoute.Add(1)
 				continue
 			}
 			// 握手异步进行；首个包丢弃（对齐 MobiHop：queued 可缓存，最小集简化为丢弃）
 			continue
 		}
+		if sess.NeedsRekey() {
+			if peerStatic := m.peerStaticKey(peerID); len(peerStatic) == 32 {
+				_ = m.fsm.StartRekey(peerID, peerStatic)
+			}
+		}
 		frameBytes, err := Encapsulate(packet, m.cfg.NodeID, peerID, sess, m.wireVersionFor(peerID))
 		if err != nil {
+			m.txDropped.Add(1)
 			m.drops.encode.Add(1)
 			continue
 		}
@@ -987,6 +1069,7 @@ func (m *meshLifecycle) tunToPeersLoop(ctx context.Context) {
 		}
 		m.txFrames.Add(1)
 		m.countTX(link)
+		m.markTxData(peerID)
 	}
 }
 
@@ -1165,6 +1248,22 @@ func (m *meshLifecycle) registerDiscoveredPeer(d NodeDescriptor) {
 	}
 }
 
+func (m *meshLifecycle) detachDeadLink(id NodeID, link PeerLink) {
+	m.mu.Lock()
+	if m.links != nil && m.links[id] == link {
+		delete(m.links, id)
+	}
+	if m.recvLoops != nil {
+		if loop := m.recvLoops[id]; loop != nil && loop.link == link {
+			delete(m.recvLoops, id)
+		}
+	}
+	m.mu.Unlock()
+	if _, isRoom := link.(*WssRoomPeer); !isRoom {
+		_ = link.Close()
+	}
+}
+
 func (m *meshLifecycle) recvFromPeer(loopCtx context.Context, id NodeID, link PeerLink) {
 	for {
 		select {
@@ -1176,44 +1275,51 @@ func (m *meshLifecycle) recvFromPeer(loopCtx context.Context, id NodeID, link Pe
 		if loopCtx.Err() != nil {
 			return
 		}
-		if err != nil || len(frame) == 0 {
-			if err != nil && loopCtx.Err() == nil {
+		if err != nil {
+			// C-12：底层链路已关闭（FIN/RST/EOF/ErrLinkClosed）时立即摘除死链并退出循环，
+			// 避免每 10ms 空转 EOF 并解除入站/出站重连阻塞。
+			if errors.Is(err, ErrLinkClosed) || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, errWsFailed) {
+				m.detachDeadLink(id, link)
+				return
+			}
+			if loopCtx.Err() == nil {
 				time.Sleep(10 * time.Millisecond)
 			}
 			continue
 		}
+		if len(frame) == 0 {
+			continue
+		}
 		if m.isBlocked(id) {
+			m.rxDropped.Add(1)
 			continue
 		}
 		parsed, err := Decode(frame)
 		if err != nil {
+			m.rxDropped.Add(1)
 			continue
 		}
 		if m.isBlocked(parsed.Src) {
+			m.rxDropped.Add(1)
 			continue
 		}
 		m.rxFrames.Add(1)
 		// 按**链路**分账（K24 §6.1）：中继投递的帧绝不记进直连收。
 		m.countRX(link)
-		// 任何从该 peer 链路成功解出的帧都是「链路活着」的证据 —— 不能只在
-		// Decapsulate 成功后才 markOKRx：经中继的链路在没有业务数据时只有周期
-		// Gossip，面板会一直显示「已断开（无响应）」而实际 ping 全通（真机）。
+		// 任何从该 peer 链路成功解出的帧都是「链路活着」的证据。
 		// 只认本循环所属的 peer（不用帧头 src，避免同房间冒名改写别人状态）。
 		m.markOKRx(id)
-		// 解码成功才学习版本（v1 已过 buf[5]==0 校验）；伪造帧最多让本机降级。
-		m.learnWireVersion(parsed.Src, parsed.Version)
-		// 节点转发（W2）：目标既不是本机也不是广播的**单播**帧，按转发表转发；
-		// 转发不成就丢弃，绝不落进下面的握手/数据面分支（那些分支都假设帧是发给本机的）。
-		// 广播帧只本地处理：Gossip 走「全量 LSDB 反熵」，每个节点自己向直连对端交换，
-		// 不需要泛洪（泛洪会让每轮 5s 的 Gossip 变成 O(n²) 消息 + 去重难题）。
+		// 节点转发（W2 / M-23）：只转发允许 E2E 路由的单播帧；逐跳帧（Gossip/Ping/UdpProbe）直接丢弃。
 		if parsed.Dst != m.cfg.NodeID && parsed.Dst != broadcastNodeID() {
-			m.forwardTo(parsed, link)
+			if parsed.Type.IsE2ERouted() {
+				m.forwardTo(parsed, link)
+			} else {
+				m.rxDropped.Add(1)
+			}
 			continue
 		}
 		// HolePunch 在 UDP 上由 UdpHub 的独立观察通道处理；但在 WSS 房间里
-		// 没有 UDP 源地址，必须在链路 recv 循环里处理 PunchReq/PunchReply，
-		// 否则「经 WSS 的中继会话」永远无法发起打洞（真机症状：一直中继）。
-		// 探测类帧（PunchProbe/Ack）仍要求真实 UDP 源地址，handlePunch 会忽略 nil remote。
+		// 没有 UDP 源地址，必须在链路 recv 循环里处理 PunchReq/PunchReply。
 		if parsed.Type == MsgHolePunch {
 			m.handlePunch(parsed.Src, parsed, nil)
 			continue
@@ -1233,8 +1339,11 @@ func (m *meshLifecycle) recvFromPeer(loopCtx context.Context, id NodeID, link Pe
 				if gerr != nil && m.cfg.Verbose {
 					log.Printf("[mesh] Gossip 处理失败: %v", gerr)
 				}
-				// 动态登记发现的对端虚拟 IP（一次链接双向自动发现的核心）
+				// 动态登记发现的对端虚拟 IP，并仅在描述符通过 Ed25519 验签后学习源节点的线速版本（H-23）。
 				for _, d := range added {
+					if d.NodeID == parsed.Src {
+						m.learnWireVersion(parsed.Src, parsed.Version)
+					}
 					m.registerDiscoveredPeer(d)
 					if m.cfg.Verbose {
 						log.Printf("[mesh] 发现对端 %s → %s", d.NodeID.Hex(), d.VirtualIPv4)
@@ -1247,28 +1356,36 @@ func (m *meshLifecycle) recvFromPeer(loopCtx context.Context, id NodeID, link Pe
 			if m.probes == nil {
 				continue
 			}
-			// 这条路径的帧来自已建立的链路（读循环），源地址由 link 提供：
-			// WSS / 中继腿的 PeerAddr 不是对端真实地址，因此这里**不做**直连升级，
-			// 只交给直连来源的 demux 回调（见 SetProbeHandler 注册处）。
 			_, _ = m.probes.OnProbeFrame(loopCtx, frame)
 			continue
 		}
-		var sess *Session
+		var packet []byte
+		var decErr error
+		var matchedSess bool
 		for _, pid := range []NodeID{parsed.Src, id} {
-			if s, ok := m.fsm.Session(pid); ok {
-				sess = s
+			sessions := m.fsm.DecryptSessions(pid)
+			for _, s := range sessions {
+				matchedSess = true
+				packet, decErr = Decapsulate(frame, m.cfg.NodeID, s)
+				if decErr == nil {
+					break
+				}
+			}
+			if decErr == nil && len(packet) > 0 {
 				break
 			}
 		}
-		if sess == nil {
+		if !matchedSess || decErr != nil {
+			m.rxDropped.Add(1)
 			continue
 		}
-		packet, err := Decapsulate(frame, m.cfg.NodeID, sess)
-		if err != nil {
-			continue
-		}
+		// H-23 / M-25：AEAD 解密通过后再学习线速版本，并停止该对端的 KeyMaterial 重传。
+		m.learnWireVersion(parsed.Src, parsed.Version)
+		m.fsm.ConfirmKeyMaterial(parsed.Src)
 		m.markOKRx(parsed.Src)
-		_ = m.tun.Send(loopCtx, packet)
+		if err := m.tun.Send(loopCtx, packet); err != nil {
+			m.rxDropped.Add(1)
+		}
 	}
 }
 
@@ -1283,6 +1400,22 @@ func (m *meshLifecycle) Stop() error {
 	tun, hub, degrade := m.tun, m.hub, m.degrade
 	room := m.room
 	tcpLn := m.tcpListen
+	// M-21：收集所有活跃链路与接收循环取消句柄，避免 Stop() 泄漏入站 TcpLink / punchedLink / WssLink。
+	var activeLinks []PeerLink
+	seenLink := make(map[PeerLink]struct{}, len(m.links))
+	for _, l := range m.links {
+		if l != nil {
+			if _, ok := seenLink[l]; !ok {
+				seenLink[l] = struct{}{}
+				activeLinks = append(activeLinks, l)
+			}
+		}
+	}
+	for _, loop := range m.recvLoops {
+		if loop != nil && loop.cancel != nil {
+			loop.cancel()
+		}
+	}
 	m.cancel()
 	m.mu.Unlock()
 
@@ -1299,7 +1432,11 @@ func (m *meshLifecycle) Stop() error {
 		pm.Stop()
 	}
 
-	// 关闭传输以唤醒尚在读写的任务，再等待退出，期间不持状态锁。
+	// 关闭所有活跃点对点链路以立即唤醒 Recv/Send，不持状态锁。
+	for _, l := range activeLinks {
+		_ = l.Close()
+	}
+	// 关闭共享传输以唤醒尚在读写的任务，再等待退出，期间不持状态锁。
 	if room != nil {
 		_ = room.Close()
 	}
@@ -1320,6 +1457,7 @@ func (m *meshLifecycle) Stop() error {
 	m.hub = nil
 	m.room = nil
 	m.links = nil
+	m.udpLinks = nil
 	m.recvLoops = nil
 	m.degrade = nil
 	m.tcpListen = nil

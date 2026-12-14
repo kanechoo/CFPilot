@@ -50,7 +50,7 @@ func fakeNATPMP(t *testing.T, respond func(req []byte) []byte) *natpmpClient {
 // TestNATPMPMapRequestBytes 锁死请求字节：版本/操作码/端口/寿命任何一个错，
 // 路由器都只是静默不回，现场只能靠这里发现。
 func TestNATPMPMapRequestBytes(t *testing.T) {
-	var seen []byte
+	seenCh := make(chan []byte, 4)
 	c := fakeNATPMP(t, func(req []byte) []byte {
 		if len(req) == 2 {
 			// Map 成功后会补发一次 GetExternalAddress（NAT-PMP 的 MAP 响应不含 IP）。
@@ -59,9 +59,9 @@ func TestNATPMPMapRequestBytes(t *testing.T) {
 			copy(resp[8:12], []byte{203, 0, 113, 7})
 			return resp
 		}
-		seen = append([]byte(nil), req...)
+		seenCh <- append([]byte(nil), req...)
 		resp := make([]byte, 16)
-		resp[0], resp[1] = 0, 128
+		resp[0], resp[1] = 0, 129 // RFC 6886: UDP Map 响应操作码 = 128 + 1 = 129
 		binary.BigEndian.PutUint16(resp[8:10], 51820)  // 内部端口
 		binary.BigEndian.PutUint16(resp[10:12], 51000) // 外部端口
 		binary.BigEndian.PutUint32(resp[12:16], 3600)
@@ -79,7 +79,9 @@ func TestNATPMPMapRequestBytes(t *testing.T) {
 	if m.Protocol != "nat-pmp" || m.InternalPort != 51820 {
 		t.Fatalf("映射元信息不符: %+v", m)
 	}
-	want := []byte{0, 0, 0, 0, 0xca, 0x6c, 0xca, 0x6c, 0x00, 0x00, 0x0e, 0x10}
+	seen := <-seenCh
+	// RFC 6886 §3.3: version=0, opcode=1 (MAP UDP), reserved=0x0000
+	want := []byte{0, 1, 0, 0, 0xca, 0x6c, 0xca, 0x6c, 0x00, 0x00, 0x0e, 0x10}
 	if !equalBytes(seen, want) {
 		t.Fatalf("请求字节不符:\n got=% x\nwant=% x", seen, want)
 	}
@@ -101,7 +103,7 @@ func TestNATPMPGatewayProbeAndRejection(t *testing.T) {
 	// 结果码 2（未授权）必须报错，不能当成映射成功。
 	c2 := fakeNATPMP(t, func([]byte) []byte {
 		resp := make([]byte, 16)
-		resp[0], resp[1] = 0, 128
+		resp[0], resp[1] = 0, 129
 		binary.BigEndian.PutUint16(resp[2:4], 2)
 		return resp
 	})
@@ -109,6 +111,16 @@ func TestNATPMPGatewayProbeAndRejection(t *testing.T) {
 		t.Fatal("结果码 2 应被当成失败")
 	} else if !strings.Contains(err.Error(), "未授权") {
 		t.Fatalf("错误信息应含原因: %v", err)
+	}
+
+	// 响应操作码不是 129（例如误回 128）必须拒绝。
+	c3 := fakeNATPMP(t, func([]byte) []byte {
+		resp := make([]byte, 16)
+		resp[0], resp[1] = 0, 128
+		return resp
+	})
+	if _, err := c3.Map(context.Background(), portMapRequest{InternalPort: 51820, Lifetime: time.Hour}); err == nil {
+		t.Fatal("错误响应操作码 128 应被拒绝")
 	}
 }
 
@@ -118,17 +130,21 @@ func TestPCPMapAndNonceCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pc.Close()
-	var req []byte
+	reqCh := make(chan []byte, 1)
 	go func() {
 		buf := make([]byte, 128)
 		n, addr, err := pc.ReadFromUDP(buf)
 		if err != nil {
 			return
 		}
-		req = append([]byte(nil), buf[:n]...)
+		req := append([]byte(nil), buf[:n]...)
+		reqCh <- req
 		resp := make([]byte, 60)
 		resp[0], resp[1] = pcpVersion, 0x80|pcpOpMap
+		resp[3] = 0 // RFC 6885: Result Code 在 offset 3
 		binary.BigEndian.PutUint32(resp[4:8], 1800)
+		// 模拟路由器运行 >194 天：Epoch Time (offset 8..11) 最高字节非 0，不能被误当成结果码。
+		binary.BigEndian.PutUint32(resp[8:12], 0x42000001)
 		copy(resp[24:36], req[24:36]) // nonce 必须原样回显
 		binary.BigEndian.PutUint16(resp[40:42], binary.BigEndian.Uint16(req[40:42]))
 		binary.BigEndian.PutUint16(resp[42:44], 40000)
@@ -148,12 +164,131 @@ func TestPCPMapAndNonceCheck(t *testing.T) {
 	if !m.ExternalIP.Equal(net.IPv4(203, 0, 113, 8)) {
 		t.Fatalf("PCP 外部地址不符: %v", m.ExternalIP)
 	}
+	req := <-reqCh
 	// 请求布局核对：版本 2、MAP、UDP、内部端口。
 	if req[0] != 2 || req[1] != 1 || req[36] != 17 {
 		t.Fatalf("PCP 请求头不符: % x", req[:40])
 	}
 	if binary.BigEndian.Uint16(req[40:42]) != 51820 || len(req) != 60 {
 		t.Fatalf("PCP 请求长度/端口不符: len=%d", len(req))
+	}
+}
+
+func TestPCPResultCodeAtOffset3(t *testing.T) {
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 128)
+		n, addr, err := pc.ReadFromUDP(buf)
+		if err != nil || n < 36 {
+			return
+		}
+		resp := make([]byte, 60)
+		resp[0], resp[1] = pcpVersion, 0x80|pcpOpMap
+		resp[3] = 2 // NOT_AUTHORIZED (offset 3)
+		resp[8] = 0 // Epoch Time 为 0，确保不是靠 resp[8] 判错
+		copy(resp[24:36], buf[24:36])
+		_, _ = pc.WriteToUDP(resp, addr)
+	}()
+	c := &pcpClient{server: pc.LocalAddr().String(), timeout: 500 * time.Millisecond}
+	if _, err := c.Map(context.Background(), portMapRequest{
+		InternalIP: net.IPv4(192, 168, 1, 5), InternalPort: 51820, Lifetime: time.Hour,
+	}); err == nil {
+		t.Fatal("PCP resp[3]=2 必须报错")
+	} else if !strings.Contains(err.Error(), "未授权") {
+		t.Fatalf("错误信息应包含未授权原因: %v", err)
+	}
+}
+
+func TestUPnPRecursiveDeviceListAndNilInternalIP(t *testing.T) {
+	// 标准 3 层 IGD:1 与 IGD:2 XML 结构（device -> deviceList -> WANDevice -> deviceList -> WANConnectionDevice）
+	for _, tc := range []struct {
+		name        string
+		serviceType string
+		controlURL  string
+	}{
+		{"IGD1-WANIP", "urn:schemas-upnp-org:service:WANIPConnection:1", "/ctl/igd1"},
+		{"IGD2-WANIP", "urn:schemas-upnp-org:service:WANIPConnection:2", "/ctl/igd2"},
+		{"IGD1-WANPPP", "urn:schemas-upnp-org:service:WANPPPConnection:1", "/ctl/ppp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotClient string
+			mux := http.NewServeMux()
+			mux.HandleFunc("/desc.xml", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0"><device>
+  <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
+  <deviceList><device>
+    <deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType>
+    <deviceList><device>
+      <deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:1</deviceType>
+      <serviceList><service>
+        <serviceType>%s</serviceType>
+        <controlURL>%s</controlURL>
+      </service></serviceList>
+    </device></deviceList>
+  </device></deviceList>
+</device></root>`, tc.serviceType, tc.controlURL)
+			})
+			mux.HandleFunc(tc.controlURL, func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+				soap := r.Header.Get("SOAPACTION")
+				if strings.Contains(soap, "AddPortMapping") {
+					gotClient = between(string(raw), "<NewInternalClient>", "</NewInternalClient>")
+					fmt.Fprintf(w, `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:AddPortMappingResponse xmlns:u="%s"/></s:Body></s:Envelope>`, tc.serviceType)
+					return
+				}
+				fmt.Fprintf(w, `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetExternalIPAddressResponse xmlns:u="%s"><NewExternalIPAddress>203.0.113.11</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>`, tc.serviceType)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			c, err := newUPnPClientFromDescription(context.Background(), srv.URL+"/desc.xml", srv.Client())
+			if err != nil {
+				t.Fatalf("多层嵌套 IGD 描述解析失败: %v", err)
+			}
+			if c.serviceType != tc.serviceType || c.controlURL != srv.URL+tc.controlURL {
+				t.Fatalf("解析结果不符: serviceType=%q controlURL=%q", c.serviceType, c.controlURL)
+			}
+			// InternalIP 为 nil 时不应发出字面 "<nil>"（自动解析或报错）。
+			m, err := c.Map(context.Background(), portMapRequest{
+				InternalIP: nil, InternalPort: 51820, Lifetime: time.Hour,
+			})
+			if err != nil {
+				if strings.Contains(gotClient, "<nil>") {
+					t.Fatalf("发出非法 NewInternalClient=%q", gotClient)
+				}
+			} else {
+				if gotClient == "" || strings.Contains(gotClient, "<nil>") || net.ParseIP(gotClient) == nil {
+					t.Fatalf("NewInternalClient 非法: %q", gotClient)
+				}
+				if !m.ExternalIP.Equal(net.IPv4(203, 0, 113, 11)) {
+					t.Fatalf("外部 IP 不符: %v", m.ExternalIP)
+				}
+			}
+		})
+	}
+}
+
+func TestPortMapManagerStopCancelsInFlightRefresh(t *testing.T) {
+	started := make(chan struct{})
+	pm := newPortMapManager(portMapConfig{
+		InternalPort: 51820,
+		build: func(ctx context.Context) []portMapClient {
+			close(started)
+			<-ctx.Done()
+			return nil
+		},
+	})
+	pm.Start()
+	<-started
+	t0 := time.Now()
+	pm.Stop()
+	if d := time.Since(t0); d > time.Second {
+		t.Fatalf("Stop() 阻塞在在途 refresh 上，耗时 %s", d)
 	}
 }
 

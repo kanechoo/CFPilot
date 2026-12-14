@@ -110,6 +110,7 @@ func (m *meshLifecycle) handleRelayMgmt(parsed *Frame, remote *net.UDPAddr) {
 		m.relayMu.Unlock()
 		return
 	}
+	m.learnWireVersion(parsed.Src, parsed.Version)
 	var accept *RelayAuthAccept
 	switch {
 	case msg.AuthAccept != nil && msg.AuthAccept.NodeID == m.cfg.NodeID:

@@ -48,33 +48,51 @@ func (m *meshLifecycle) forwardTo(parsed *Frame, from PeerLink) bool {
 			return true
 		}
 	}
+	m.txDropped.Add(1)
 	m.forwardDropped.Add(1)
 	m.drops.sendFail.Add(1)
 	return true
 }
 
-// forwardHops 给出按优先级排列的下一跳：直连目的地优先，其次转发表。
+// forwardHops 给出按优先级排列的下一跳：优先遵循 Dijkstra 质量路由（主 → 备），
+// 最后再追加直连 dst 作为兜底（LSDB 尚未收敛、无 gossip 或质量路由全部发送失败时仍可达）。
 func (m *meshLifecycle) forwardHops(dst NodeID, from PeerLink) []NodeID {
 	if m.isBlocked(dst) {
 		return nil
 	}
-	if link := m.linkForPeer(dst); link != nil && link != from {
-		return []NodeID{dst}
-	}
-	tbl := m.routeTable()
-	if tbl == nil {
-		return nil
-	}
-	out := make([]NodeID, 0, 2)
-	for _, hop := range tbl.NextHops(dst, NodeID{}) {
-		if m.isBlocked(hop) {
-			continue
+	var fromID NodeID
+	if from != nil {
+		m.mu.Lock()
+		for id, l := range m.links {
+			if l == from {
+				fromID = id
+				break
+			}
 		}
-		if link := m.linkForPeer(hop); link == nil || link == from {
-			continue
+		m.mu.Unlock()
+	}
+	out := make([]NodeID, 0, 3)
+	seen := make(map[NodeID]struct{}, 3)
+	addHop := func(hop NodeID) {
+		if hop == (NodeID{}) || m.isBlocked(hop) {
+			return
 		}
+		if _, dup := seen[hop]; dup {
+			return
+		}
+		link := m.linkForPeer(hop)
+		if link == nil || link == from {
+			return
+		}
+		seen[hop] = struct{}{}
 		out = append(out, hop)
 	}
+	if tbl := m.routeTable(); tbl != nil {
+		for _, hop := range tbl.NextHops(dst, fromID) {
+			addHop(hop)
+		}
+	}
+	addHop(dst)
 	return out
 }
 

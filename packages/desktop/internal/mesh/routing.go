@@ -1,6 +1,9 @@
 package mesh
 
-import "sort"
+import (
+	"math"
+	"sort"
+)
 
 // 转发表（W2）：LSDB → Dijkstra → 到每个可达节点的「主/备下一跳」。
 //
@@ -47,7 +50,7 @@ func (t *RouteTable) Decision(dst NodeID) (RouteDecision, bool) {
 }
 
 // NextHops 返回按优先级排列的下一跳列表（主 → 备），过滤 from 与重复项。
-// from 是帧的来源链路：不把帧原路打回去。
+// from 是帧的来源链路：遵循水平分割，绝不把帧原路打回去（即使没有备跳）。
 func (t *RouteTable) NextHops(dst, from NodeID) []NodeID {
 	d, ok := t.Decision(dst)
 	if !ok {
@@ -58,8 +61,8 @@ func (t *RouteTable) NextHops(dst, from NodeID) []NodeID {
 		if hop == (NodeID{}) {
 			continue
 		}
-		if hop == from && d.HasBackup {
-			continue // 让备用有机会被选中
+		if from != (NodeID{}) && hop == from {
+			continue // 水平分割：不得把帧原路打回来源节点
 		}
 		dup := false
 		for _, h := range out {
@@ -76,7 +79,7 @@ func (t *RouteTable) NextHops(dst, from NodeID) []NodeID {
 }
 
 // edgeCostMS 把一条邻居声明折算成边权（毫秒当量，与 PathCandidate.Score 同式）。
-// 缺质量样本时退化为 rtt + loss*500 + 15/跳。
+// 缺质量样本时退化为 rtt + loss*500 + 15/跳；LossRate 经 NaN/Inf/[0,1] 清洗并保证结果严格为正有限值。
 func edgeCostMS(e NeighborEntry) float64 {
 	rtt := float64(e.RTTMS)
 	if rtt <= 0 {
@@ -97,8 +100,18 @@ func edgeCostMS(e NeighborEntry) float64 {
 	if e.JitterMS != nil {
 		jitter = float64(*e.JitterMS)
 	}
-	return WRttMin*rttMin + WRttVar*variance + WJitter*jitter +
-		e.LossRate*LossWeight + RelayPenaltyMS
+	loss := e.LossRate
+	if math.IsNaN(loss) || math.IsInf(loss, -1) || loss < 0 {
+		loss = 0
+	} else if math.IsInf(loss, 1) || loss > 1 {
+		loss = 1
+	}
+	cost := WRttMin*rttMin + WRttVar*variance + WJitter*jitter +
+		loss*LossWeight + RelayPenaltyMS
+	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost <= 0 {
+		cost = float64(UnknownNeighborRTTMS) + RelayPenaltyMS
+	}
+	return cost
 }
 
 // buildGraph 把 LSDB 展开成有向邻接表。
@@ -151,7 +164,16 @@ func runDijkstra(self NodeID, adj map[NodeID]map[NodeID]float64, banned map[Node
 			if _, ban := banned[v]; ban {
 				continue
 			}
+			if _, settled := done[v]; settled {
+				continue
+			}
+			if math.IsNaN(w) || math.IsInf(w, 0) || w <= 0 {
+				continue
+			}
 			nd := dist[u] + w
+			if math.IsNaN(nd) || math.IsInf(nd, 0) {
+				continue
+			}
 			if old, ok := dist[v]; ok && nd >= old {
 				continue
 			}
@@ -167,14 +189,18 @@ func runDijkstra(self NodeID, adj map[NodeID]map[NodeID]float64, banned map[Node
 	return dijkstraResult{dist: dist, prev: prev, first: first}
 }
 
-// pathTo 还原 self → dst 的路径（不含 self），不可达返回 nil。
+// pathTo 还原 self → dst 的路径（不含 self），不可达或检测到环返回 nil。
 func pathTo(self, dst NodeID, r dijkstraResult) []NodeID {
 	if _, ok := r.dist[dst]; !ok || dst == self {
 		return nil
 	}
 	var rev []NodeID
 	cur := dst
+	limit := len(r.dist)
 	for cur != self {
+		if len(rev) >= limit {
+			return nil
+		}
 		rev = append(rev, cur)
 		p, ok := r.prev[cur]
 		if !ok {

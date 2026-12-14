@@ -61,10 +61,8 @@ func startTCPListener(addr string) (*tcpTransport, error) {
 	return &tcpTransport{ln: ln, addr: ln.Addr()}, nil
 }
 
-// Accept 接受一个连接并按首帧识别来源。
-//
-// 返回的 link 已经把首帧放回缓冲，调用方直接交给接收循环即可。
-func (t *tcpTransport) Accept(ctx context.Context) (NodeID, *TcpLink, error) {
+// acceptConn 仅接受底层 TCP 连接，不读首帧（供并发 adopt 避免队头阻塞，M-22）。
+func (t *tcpTransport) acceptConn(ctx context.Context) (net.Conn, error) {
 	type res struct {
 		conn net.Conn
 		err  error
@@ -84,13 +82,21 @@ func (t *tcpTransport) Accept(ctx context.Context) (NodeID, *TcpLink, error) {
 		if r.conn != nil {
 			_ = r.conn.Close()
 		}
-		return NodeID{}, nil, ctx.Err()
+		return nil, ctx.Err()
 	case r := <-ch:
-		if r.err != nil {
-			return NodeID{}, nil, r.err
-		}
-		return t.adopt(ctx, r.conn)
+		return r.conn, r.err
 	}
+}
+
+// Accept 接受一个连接并按首帧识别来源。
+//
+// 返回的 link 已经把首帧放回缓冲，调用方直接交给接收循环即可。
+func (t *tcpTransport) Accept(ctx context.Context) (NodeID, *TcpLink, error) {
+	conn, err := t.acceptConn(ctx)
+	if err != nil {
+		return NodeID{}, nil, err
+	}
+	return t.adopt(ctx, conn)
 }
 
 // adopt 读首帧认人，并把该帧放回链路缓冲。
@@ -144,44 +150,83 @@ const (
 
 // runTCPPeerLoop 为单个对端维护 TCP 直连，链路建立后交给 onLink 挂载。
 //
+// onLink 返回 true 表示链路已被采纳，false 表示因已有健康直连等原因被拒绝（需退避，避免 0ms 重连风暴，H-29）。
 // 链路断开后自动重连；ctx 结束时返回。
-func (m *meshLifecycle) runTCPPeerLoop(ctx context.Context, peer PeerConfig, onLink func(NodeID, PeerLink)) {
+func (m *meshLifecycle) runTCPPeerLoop(ctx context.Context, peer PeerConfig, onLink func(NodeID, PeerLink) bool) {
 	dialAddr, err := net.ResolveTCPAddr("tcp", peer.Addr)
 	if err != nil {
 		log.Printf("[mesh] 对端 %s 的 TCP 地址 %q 无法解析: %v", shortNodeID(peer.NodeID), peer.Addr, err)
 		return
 	}
 	backoff := tcpBackoffMin
+	sleepBackoff := func() bool {
+		timer := time.NewTimer(backoff)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+		}
+		if backoff *= 2; backoff > tcpBackoffMax {
+			backoff = tcpBackoffMax
+		}
+		return true
+	}
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+		// 已有活跃直连（如入站 TCP 或已打通的 UDP 直连）时不重复拨号，避免连接风暴（H-29）。
+		if cur := m.linkForPeer(peer.NodeID); cur != nil && !cur.IsRelayed() {
+			if tcpCur, ok := cur.(*TcpLink); ok {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tcpCur.Done():
+				}
+				backoff = tcpBackoffMin
+				continue
+			}
+			if !sleepBackoff() {
+				return
+			}
+			continue
 		}
 		link, err := DialTCPLinkTimeout(dialAddr, tcpDialTimeout)
 		if err != nil {
 			if m.cfg.Verbose {
 				log.Printf("[mesh] 对端 %s TCP 连接失败（%s 后重试）: %v", shortNodeID(peer.NodeID), backoff, err)
 			}
-			select {
-			case <-ctx.Done():
+			if !sleepBackoff() {
 				return
-			case <-time.After(backoff):
-			}
-			if backoff *= 2; backoff > tcpBackoffMax {
-				backoff = tcpBackoffMax
 			}
 			continue
 		}
-		backoff = tcpBackoffMin
 		if m.cfg.Verbose {
 			log.Printf("[mesh] 对端 %s 已建立 TCP 直连 %s", shortNodeID(peer.NodeID), dialAddr)
 		}
-		onLink(peer.NodeID, link)
+		if !onLink(peer.NodeID, link) {
+			// 被拒（例如并发刚接入直连）：不重置退避，等待后重试。
+			_ = link.Close()
+			if !sleepBackoff() {
+				return
+			}
+			continue
+		}
+		connectedAt := time.Now()
 		// 挂载后等它断开再重连。用 Done() 等待，绝不靠读探测（会吃掉真实帧）。
 		select {
 		case <-ctx.Done():
 			_ = link.Close()
 			return
 		case <-link.Done():
+		}
+		// 若连接存活超过最小退避期则重置退避；若瞬断则走指数退避防止 0ms 风暴。
+		if time.Since(connectedAt) >= tcpBackoffMin {
+			backoff = tcpBackoffMin
+		}
+		if !sleepBackoff() {
+			return
 		}
 	}
 }

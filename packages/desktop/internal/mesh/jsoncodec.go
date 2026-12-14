@@ -51,6 +51,9 @@ func (n *NodeID) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("mesh json: nodeId 数组长度应为 8，实际 %d", len(arr))
 	}
 	for i, v := range arr {
+		if v < 0 || v > 255 {
+			return fmt.Errorf("mesh json: nodeId 字节[%d] 超出 [0,255]: %d", i, v)
+		}
 		n[i] = byte(v)
 	}
 	return nil

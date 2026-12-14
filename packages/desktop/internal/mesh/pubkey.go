@@ -29,6 +29,9 @@ func (p *PubKey) UnmarshalMsgpack(b []byte) error {
 		return &badPubKeyLenError{got: len(arr)}
 	}
 	for i, v := range arr {
+		if v < 0 || v > 255 {
+			return fmt.Errorf("mesh: 公钥字节[%d] 超出 [0,255]: %d", i, v)
+		}
 		p[i] = byte(v)
 	}
 	return nil

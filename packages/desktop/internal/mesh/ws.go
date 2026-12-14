@@ -194,15 +194,39 @@ func (c *WsConn) SendFrame(ctx context.Context, data []byte) error {
 
 // RecvFrame 接收一帧（契约 §6.3）。
 // Text 视为协议错误；Ping/Pong 由 gorilla 自动处理；Close/EOF 报错。
+// 响应 ctx 取消，避免 Stop() 或链路切换时挂满 60s（M-21）。
 func (c *WsConn) RecvFrame(ctx context.Context) ([]byte, error) {
 	if c.failed.Load() || c.conn == nil {
 		return nil, errWsFailed
 	}
-	_ = c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = c.conn.SetReadDeadline(deadline)
+
+	stop := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-ctx.Done():
+			_ = c.conn.SetReadDeadline(time.Unix(1, 0))
+		case <-stop:
+		}
+	}()
 	typ, data, err := c.conn.ReadMessage()
+	close(stop)
+	<-cancelDone
 	if err != nil {
 		// 永久失败：gorilla 不允许在失败连接上再次 ReadMessage（会 panic）。
 		c.failed.Store(true)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("mesh ws: 接收失败: %w", err)
 	}
 	if typ != websocket.BinaryMessage {
@@ -217,7 +241,13 @@ func (c *WsConn) RecvFrame(ctx context.Context) ([]byte, error) {
 }
 
 // Close 关闭连接。
-func (c *WsConn) Close() error { return c.conn.Close() }
+func (c *WsConn) Close() error {
+	c.failed.Store(true)
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
 
 // RelayRoomURL 构造盲中继房间 URL（契约 §1.5 / edge README）。
 // networkHash: 8-64 位小写 hex；peerID: 16 位小写 hex。

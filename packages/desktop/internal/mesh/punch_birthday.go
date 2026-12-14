@@ -118,7 +118,7 @@ func (m *meshLifecycle) startBirthdayPunch(peer NodeID, cands []Candidate, nonce
 		return punchFrameMatchesNonce(payload, nonce)
 	}
 	pool.Run(ctx, matcher, hits)
-	go m.birthdayProbeLoop(ctx, pool, targets, frame, hits)
+	m.wg.Go(func() { m.birthdayProbeLoop(ctx, pool, targets, frame, hits) })
 }
 
 // punchedLink 是一条独占池中获胜 socket 的专用直连链路。
@@ -251,45 +251,51 @@ func punchFrameMatchesNonce(frame []byte, nonce uint64) bool {
 	return false
 }
 
-// adoptPunchedSocket 把获胜 socket 升级为专用直连链路。
+// adoptPunchedSocket 把获胜 socket 升级为专用直连链路；返回是否已被采纳。
 //
 // 与 upgradeToDirect 的区别：那条走共享 UdpHub socket；这条是池里独立 socket，
 // 后续收发都经它，因此需要一条自己的 PeerLink 实现（见 punchedLink）。
-func (m *meshLifecycle) adoptPunchedSocket(ctx context.Context, hit PunchedSocket) {
+func (m *meshLifecycle) adoptPunchedSocket(ctx context.Context, hit PunchedSocket) bool {
 	if hit.Socket == nil || hit.RemoteAddr == nil {
-		return
+		return false
 	}
 	if m.isVirtualMeshIP(hit.RemoteAddr.IP) {
-		return // 隧道自环，不是真实直连
+		return false // 隧道自环，不是真实直连
 	}
 	parsed, err := Decode(hit.Payload)
 	if err != nil {
-		return
+		return false
 	}
 	if m.cfg.Verbose {
 		log.Printf("[mesh] 打洞池命中：%s（本地 %s）", hit.RemoteAddr, hit.LocalAddr)
 	}
-	m.adoptPunchedLink(ctx, parsed.Src, hit)
+	return m.adoptPunchedLink(ctx, parsed.Src, hit)
 }
 
-// adoptPunchedLink 把获胜 socket 接入路由层，替换该对端的中继腿。
+// adoptPunchedLink 把获胜 socket 接入路由层，替换该对端的中继腿；返回是否采纳。
 //
 // 只在「当前是中继腿」时替换：直连已可用时不做无谓切换（与 upgradeToDirect 同口径）。
-func (m *meshLifecycle) adoptPunchedLink(ctx context.Context, peer NodeID, hit PunchedSocket) {
+func (m *meshLifecycle) adoptPunchedLink(ctx context.Context, peer NodeID, hit PunchedSocket) bool {
 	link := newPunchedLink(hit.Socket, hit.RemoteAddr)
 	m.mu.Lock()
 	current := m.links[peer]
-	if current == nil || !current.IsRelayed() || ctx.Err() != nil {
+	if current == nil || !current.IsRelayed() || ctx.Err() != nil || m.blockedLocked(peer) {
 		m.mu.Unlock()
 		_ = link.Close()
-		return
+		return false
 	}
 	m.links[peer] = link
 	if m.degrade != nil {
 		m.degrade.LockDirect(peer)
 	}
+	preservedUDP := m.udpLinks[peer]
 	m.mu.Unlock()
-	// 旧中继腿由收尾流程统一关闭；这里只登记结果。
+	m.syncRecvLoops(ctx)
+	if current != link && current != preservedUDP {
+		if _, isRoom := current.(*WssRoomPeer); !isRoom {
+			_ = current.Close()
+		}
+	}
 	m.punchMu.Lock()
 	run := m.ensurePunchRunLocked(peer)
 	run.result, run.probeKind = "direct", punchAddrKind(hit.RemoteAddr)
@@ -297,13 +303,19 @@ func (m *meshLifecycle) adoptPunchedLink(ctx context.Context, peer NodeID, hit P
 	if m.cfg.Verbose {
 		log.Printf("[mesh] 打洞成功：%x 经池内 socket 升级为直连 %s", peer[:4], hit.RemoteAddr)
 	}
+	return true
 }
-// birthdayProbeLoop 向对端目标反复发探测，并在命中或超时后收池。
+
+// birthdayProbeLoop 向对端目标反复发探测，并在命中或超时后收池（保留获胜 socket，C-9）。
 func (m *meshLifecycle) birthdayProbeLoop(ctx context.Context, pool *UdpSocketPool, targets []*net.UDPAddr, frame []byte, hits <-chan PunchedSocket) {
-	deadline := time.Now().Add(punchReplyTimeout)
+	deadlineTimer := time.NewTimer(punchReplyTimeout)
+	defer deadlineTimer.Stop()
 	ticker := time.NewTicker(poolProbeInterval)
 	defer ticker.Stop()
-	defer pool.Close()
+	var winner *net.UDPConn
+	defer func() {
+		_ = pool.CloseExcept(winner)
+	}()
 	for {
 		// 每个 socket 都向每个目标发一份：K 个 socket ⇒ NAT 表上 K 个映射同时在线。
 		for _, conn := range pool.Sockets() {
@@ -313,18 +325,17 @@ func (m *meshLifecycle) birthdayProbeLoop(ctx context.Context, pool *UdpSocketPo
 		}
 		select {
 		case hit := <-hits:
-			// 获胜 socket 已脱离收包循环，读权交给专用链路。
-			m.adoptPunchedSocket(ctx, hit)
-			// 其余 socket 由 defer pool.Close() 关闭。
+			// 获胜 socket 已脱离收包循环；先从池摘除再移交给专用链路，避免 defer 关闭它（C-9）。
+			if m.adoptPunchedSocket(ctx, hit) {
+				pool.Detach(hit.Socket)
+				winner = hit.Socket
+			}
 			return
 		case <-ctx.Done():
 			return
-		case <-time.After(time.Until(deadline)):
+		case <-deadlineTimer.C:
 			return
 		case <-ticker.C:
-		}
-		if time.Now().After(deadline) {
-			return
 		}
 	}
 }

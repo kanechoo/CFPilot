@@ -112,7 +112,7 @@ func NodeIDFromIdentityPub(pub []byte) NodeID {
 	return id
 }
 
-// loadOrCreateSeed 读 32 字节种子，不存在则随机生成并写 0600。
+// loadOrCreateSeed 读 32 字节种子，不存在则随机生成并原子写入 0600。
 func loadOrCreateSeed(path string) ([32]byte, error) {
 	var seed [32]byte
 	raw, err := os.ReadFile(path)
@@ -129,10 +129,46 @@ func loadOrCreateSeed(path string) ([32]byte, error) {
 	if _, err := rand.Read(seed[:]); err != nil {
 		return seed, err
 	}
-	if err := os.WriteFile(path, seed[:], 0600); err != nil {
+	if err := writeFileAtomic(path, seed[:], 0600); err != nil {
 		return seed, err
 	}
 	return seed, nil
+}
+
+// writeFileAtomic 先写同目录临时文件再 Sync + Rename，避免崩溃/断电留下半截密钥。
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".seed-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // ParseNodeIDHex 解析 16 hex 字符串为 NodeID（兼容旧配置的手动 ID）。

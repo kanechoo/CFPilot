@@ -23,8 +23,13 @@ const (
 	WireVersionDefault byte = WireVersionV2
 
 	HeaderLen  = 32   // lib.rs:33
-	MaxPayload = 1400 // lib.rs:35，单帧载荷上限 = 隧道 MTU
+	MaxPayload = 1400 // lib.rs:35，单帧密文载荷上限（含 16B AEAD Tag）
 	MaxFrame   = 1432 // HeaderLen + MaxPayload，ws.rs:55
+	// MaxTunnelMTU 是单帧数据面可承载的最大明文 IP 包长度（MaxPayload - TagLen = 1384）。
+	// 超过此值的 IP 包加 16B AEAD Tag 后会超出 MaxPayload 被 Frame.Encode 丢弃。
+	MaxTunnelMTU = MaxPayload - TagLen
+	// DefaultMTU 是默认 TUN MTU（≤ MaxTunnelMTU，兼顾 IPv6 最小 1280 与 AEAD 封装余量）。
+	DefaultMTU      = 1380
 	DefaultTTL byte = 16 // lib.rs:37
 	MaxTTL     byte = 64 // lib.rs:39
 )

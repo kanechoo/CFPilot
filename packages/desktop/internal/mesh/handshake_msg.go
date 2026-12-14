@@ -188,12 +188,20 @@ func (r *mpReader) byteAt() (byte, bool) {
 }
 
 func (r *mpReader) take(n int) ([]byte, bool) {
-	if n < 0 || r.i+n > len(r.b) {
+	if n < 0 || r.i < 0 || r.i > len(r.b) || n > len(r.b)-r.i {
 		return nil, false
 	}
 	v := r.b[r.i : r.i+n]
 	r.i += n
 	return v, true
+}
+
+func (r *mpReader) takeUintN(sizeBytes int) (int, bool) {
+	v, ok := r.uintN(sizeBytes)
+	if !ok || v > uint64(len(r.b)-r.i) {
+		return 0, false
+	}
+	return int(v), true
 }
 
 func (r *mpReader) uintN(n int) (uint64, bool) {
@@ -239,11 +247,9 @@ func (r *mpReader) mapLen() (int, bool) {
 	case c&0xf0 == mpFixMap:
 		return int(c & 0x0f), true
 	case c == mpMap16:
-		v, ok := r.uintN(2)
-		return int(v), ok
+		return r.takeUintN(2)
 	case c == mpMap32:
-		v, ok := r.uintN(4)
-		return int(v), ok
+		return r.takeUintN(4)
 	default:
 		return 0, false
 	}
@@ -259,23 +265,20 @@ func (r *mpReader) mpStr() (string, bool) {
 	case c&0xe0 == mpFixStr:
 		n = int(c & 0x1f)
 	case c == mpStr8:
-		v, ok := r.uintN(1)
+		n, ok = r.takeUintN(1)
 		if !ok {
 			return "", false
 		}
-		n = int(v)
 	case c == mpStr16:
-		v, ok := r.uintN(2)
+		n, ok = r.takeUintN(2)
 		if !ok {
 			return "", false
 		}
-		n = int(v)
 	case c == mpStr32:
-		v, ok := r.uintN(4)
+		n, ok = r.takeUintN(4)
 		if !ok {
 			return "", false
 		}
-		n = int(v)
 	default:
 		return "", false
 	}
@@ -295,40 +298,38 @@ func (r *mpReader) mpBytes() ([]byte, bool) {
 	}
 	switch {
 	case c == mpBin8:
-		v, ok := r.uintN(1)
+		n, ok := r.takeUintN(1)
 		if !ok {
 			return nil, false
 		}
-		return r.take(int(v))
+		return r.take(n)
 	case c == mpBin16:
-		v, ok := r.uintN(2)
+		n, ok := r.takeUintN(2)
 		if !ok {
 			return nil, false
 		}
-		return r.take(int(v))
+		return r.take(n)
 	case c == mpBin32:
-		v, ok := r.uintN(4)
+		n, ok := r.takeUintN(4)
 		if !ok {
 			return nil, false
 		}
-		return r.take(int(v))
+		return r.take(n)
 	}
 	var n int
 	switch {
 	case c&0xf0 == mpFixArr:
 		n = int(c & 0x0f)
 	case c == mpArray16:
-		v, ok := r.uintN(2)
+		n, ok = r.takeUintN(2)
 		if !ok {
 			return nil, false
 		}
-		n = int(v)
 	case c == mpArray32:
-		v, ok := r.uintN(4)
+		n, ok = r.takeUintN(4)
 		if !ok {
 			return nil, false
 		}
-		n = int(v)
 	default:
 		return nil, false
 	}

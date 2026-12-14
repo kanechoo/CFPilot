@@ -90,6 +90,15 @@ func (t *ProbeTracker) PongSource(id NodeID) *net.UDPAddr {
 	return nil
 }
 
+// ClearPongSource 清除陈旧的 Pong 来源地址（降级到 WSS 时调用，防止旧地址把链路拽回死 UDP）。
+func (t *ProbeTracker) ClearPongSource(id NodeID) {
+	t.mu.Lock()
+	if p := t.peers[id]; p != nil {
+		p.lastPongAddr = nil
+	}
+	t.mu.Unlock()
+}
+
 func NewProbeTracker(hub *UdpHub, selfID NodeID) *ProbeTracker {
 	return &ProbeTracker{
 		peers:  make(map[NodeID]*peerProbe),
@@ -107,10 +116,13 @@ func (t *ProbeTracker) SetWireVersionProvider(fn func(NodeID) byte) {
 
 // versionFor 返回发给该对端的版本（未注入或未知时用默认 v2）。
 func (t *ProbeTracker) versionFor(id NodeID) byte {
-	if t.wireVersion == nil {
+	t.mu.Lock()
+	fn := t.wireVersion
+	t.mu.Unlock()
+	if fn == nil {
 		return WireVersionDefault
 	}
-	if v := t.wireVersion(id); v == WireVersionV1 || v == WireVersionV2 {
+	if v := fn(id); v == WireVersionV1 || v == WireVersionV2 {
 		return v
 	}
 	return WireVersionDefault
@@ -136,9 +148,8 @@ func (t *ProbeTracker) SendProbe(ctx context.Context, id NodeID) (uint64, error)
 		t.mu.Unlock()
 		return 0, fmt.Errorf("mesh probe: peer %x 无 UDP 地址", id[:4])
 	}
-	// nonce 必须**单调唯一**：两个发送源（探针循环与降级控制器）可能在同一纳秒
-	// 对同一 peer 各发一次，用 UnixNano 会产出相同 nonce —— 第二个 Pong 会在窗口里
-	// 匹配到「已应答」的那条，被当成迟到应答丢弃（stale），表现成精确的 50% 丢包。
+	// 在持锁期间快照对端地址，避免解锁后与并发 SetPeer 竞争 p.addr。
+	dst := p.addr
 	// nonce 必须**单调唯一**：两个发送源（探针循环与降级控制器）可能在同一纳秒
 	// 对同一 peer 各发一次，用 UnixNano 会产出相同 nonce —— 第二个 Pong 会在窗口里
 	// 匹配到「已应答」的那条，被当成迟到应答丢弃（stale），表现成精确的 50% 丢包。
@@ -171,7 +182,7 @@ func (t *ProbeTracker) SendProbe(ctx context.Context, id NodeID) (uint64, error)
 	if err != nil {
 		return 0, err
 	}
-	if err := t.hub.SendProbeTo(ctx, p.addr, frame); err != nil {
+	if err := t.hub.SendProbeTo(ctx, dst, frame); err != nil {
 		return 0, err
 	}
 	return nonce, nil
@@ -190,28 +201,36 @@ func (t *ProbeTracker) OnProbeFrame(ctx context.Context, frameBytes []byte) (boo
 // Pong 携带的源地址是「对端到本机 UDP 可达」的实测证据。只在这里记录，
 // 是否据此升级链路由调用方决定（探针跟踪器不持有链路表）。
 func (t *ProbeTracker) onProbeFrameFrom(ctx context.Context, remote *net.UDPAddr, frameBytes []byte) (bool, error) {
+	consumed, _, err := t.onProbeFrameFromWithPong(ctx, remote, frameBytes)
+	return consumed, err
+}
+
+// onProbeFrameFromWithPong 处理探针帧；仅当收到**新鲜且匹配 nonce 的 Pong** 且携带
+// 真实 UDP remote 时返回非 nil 的 pongSrc，供调用方做直连升级（避免陈旧 lastPongAddr 或 Ping 误触发）。
+func (t *ProbeTracker) onProbeFrameFromWithPong(ctx context.Context, remote *net.UDPAddr, frameBytes []byte) (bool, *net.UDPAddr, error) {
 	f, err := Decode(frameBytes)
 	if err != nil || f.Type != MsgUdpProbe {
-		return false, err
+		return false, nil, err
 	}
 	if len(f.Payload) == 0 {
-		return true, nil
+		return true, nil, nil
 	}
 	// 用 ACK_REQ flag 区分：带 = Ping（请求，回 Pong）；不带 = Pong（应答，计 RTT）。
 	// 对齐 MobiHop router.rs:1120-1145（Ping 带 ACK_REQ，Pong 不带）。
 	isPing := f.Flags&FlagAckReq != 0
 	msg, err := DecodePong(f.Payload)
 	if err != nil {
-		return true, err
+		return true, nil, err
 	}
 	if !isPing {
 		// Pong（K24 §5）：只在该帧**来源 peer** 的待应答窗口里按 nonce 匹配。
-		//
-		// 旧实现遍历所有 peer：任何 peer 的回包都能点亮别人的探针。链路上一旦出现
-		// 迟到 / 重复回包，它会被配给「最新未完成」的请求 —— 该请求得到 ~0ms 的假样本
-		// （拉低 min、制造双峰），真实回包又因「已配对」被丢弃、记成一次假丢包。
 		t.mu.Lock()
 		p := t.peers[f.Src]
+		if p == nil {
+			t.staleReplies++
+			t.mu.Unlock()
+			return true, nil, nil
+		}
 		for i, n := range p.probeNonces {
 			if n == 0 || n != msg.Nonce {
 				continue
@@ -223,9 +242,11 @@ func (t *ProbeTracker) onProbeFrameFrom(ctx context.Context, remote *net.UDPAddr
 			p.probeResults[i] = true
 			p.pongTotal++
 			p.lastPongAt = time.Now()
+			var freshPongAddr *net.UDPAddr
 			// 记下这条 Pong 的真实来源：调用方据此判断能否升级直连。
 			if remote != nil {
-				p.lastPongAddr = canonicalAddr(remote)
+				freshPongAddr = canonicalAddr(remote)
+				p.lastPongAddr = freshPongAddr
 			}
 			// RTT 只在发送侧算：单调当前 - 对端原样回显的单调值。
 			// 用有符号判断，避免校时/时钟重置后下溢成巨大值。
@@ -236,11 +257,11 @@ func (t *ProbeTracker) onProbeFrameFrom(ctx context.Context, remote *net.UDPAddr
 				}
 			}
 			t.mu.Unlock()
-			return true, nil
+			return true, freshPongAddr, nil
 		}
 		t.staleReplies++
 		t.mu.Unlock()
-		return true, nil
+		return true, nil, nil
 	}
 	// Ping：回 Pong（不带 ACK_REQ）
 	ping := msg
@@ -252,13 +273,9 @@ func (t *ProbeTracker) onProbeFrameFrom(ctx context.Context, remote *net.UDPAddr
 		Payload: payload, Src: t.selfID, Dst: f.Src, Counter: f.Counter,
 	}).Encode()
 	if err != nil {
-		return true, err
+		return true, nil, err
 	}
 	if t.hub != nil {
-		// 原路回显：优先用**这次 Ping 的真实源地址**回 Pong。
-		// 用静态 p.addr 回会把应答发到配置里的地址，而不是对端实际发包的地址：
-		// 对端从中继腿或另一张网卡发来的 Ping，Pong 就回到别处去了，
-		// 对端按 nonce 收不到应答 → 精确的 50% 丢包（两端互相探测时尤其明显）。
 		dst := remote
 		if dst == nil {
 			t.mu.Lock()
@@ -271,7 +288,7 @@ func (t *ProbeTracker) onProbeFrameFrom(ctx context.Context, remote *net.UDPAddr
 			_ = t.hub.SendProbeTo(ctx, dst, reply)
 		}
 	}
-	return true, nil
+	return true, nil, nil
 }
 
 // StaleReplies 返回迟到 / 重复的 Pong 数（K24 §5 口径，诊断用）。

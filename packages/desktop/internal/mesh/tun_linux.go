@@ -5,8 +5,10 @@ package mesh
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -47,10 +49,13 @@ func CreateTunDevice(name string, ipv4 string, mtu int) (TunDevice, error) {
 		name: ifr.Name(),
 		file: os.NewFile(uintptr(fd), tunDevicePath),
 	}
-	if mtu > 0 {
-		// MTU 设置 best-effort：失败不影响运行（默认 1500 能承载 1432 帧），
-		// 且不同内核 Ifreq union 布局有差异，不让它阻塞组网。
-		_ = t.setMTU(mtu)
+	if mtu <= 0 {
+		mtu = DefaultMTU
+	} else if mtu > MaxTunnelMTU {
+		mtu = MaxTunnelMTU
+	}
+	if err := t.setMTU(mtu); err != nil {
+		log.Printf("[mesh tun] 设置 %s MTU=%d 失败: %v", t.name, mtu, err)
 	}
 	// 配置虚拟 IP + /24（对齐 MobiHop platform::configure；需 root/CAP_NET_ADMIN）
 	if ipv4 != "" {
@@ -82,13 +87,32 @@ type linuxTun struct {
 func (t *linuxTun) Name() string { return t.name }
 
 func (t *linuxTun) setMTU(mtu int) error {
+	if mtu <= 0 {
+		mtu = DefaultMTU
+	} else if mtu > MaxTunnelMTU {
+		mtu = MaxTunnelMTU
+	}
 	ifr, err := unix.NewIfreq(t.name)
 	if err != nil {
 		return err
 	}
 	ifr.SetUint32(uint32(mtu))
-	if err := ioctlPtr(t.fd, unix.SIOCSIFMTU, ifr); err != nil {
-		return fmt.Errorf("mesh tun: 设置 MTU 失败（需要 root）: %w", err)
+	// SIOCSIFMTU 必须作用于网络控制 socket（AF_INET SOCK_DGRAM），
+	// 不能直接调在 /dev/net/tun 字符设备 fd 上（内核会返回 ENOTTY/EINVAL）。
+	sock, sockErr := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if sockErr == nil {
+		defer unix.Close(sock)
+		if err := ioctlPtr(sock, unix.SIOCSIFMTU, ifr); err == nil {
+			return nil
+		} else {
+			sockErr = err
+		}
+	}
+	// ioctl 失败时回退到 ip link set dev <name> mtu <mtu>。
+	out, cmdErr := exec.Command("ip", "link", "set", "dev", t.name, "mtu", strconv.Itoa(mtu)).CombinedOutput()
+	if cmdErr != nil {
+		return fmt.Errorf("mesh tun: 设置 MTU=%d 失败（ioctl: %v; ip link: %v: %s）",
+			mtu, sockErr, cmdErr, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

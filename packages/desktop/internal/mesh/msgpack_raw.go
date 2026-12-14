@@ -17,10 +17,19 @@ const (
 	msgpackKeySignature     = "signature"
 	msgpackKeyRawSigned     = "raw_signed_bytes"
 	msgpackSignaturePadding = 64
+	msgpackMaxDepth         = 64
+	msgpackMaxInt           = uint64(^uint(0) >> 1)
 )
 
 // skipMsgpackValue 返回 `b[pos]` 起一个完整 MessagePack 值之后的偏移。
 func skipMsgpackValue(b []byte, pos int) (int, error) {
+	return skipMsgpackValueDepth(b, pos, 0)
+}
+
+func skipMsgpackValueDepth(b []byte, pos, depth int) (int, error) {
+	if depth > msgpackMaxDepth {
+		return 0, fmt.Errorf("msgpack: 嵌套层级过深 (%d)", depth)
+	}
 	if pos < 0 || pos >= len(b) {
 		return 0, fmt.Errorf("msgpack: 偏移越界 %d", pos)
 	}
@@ -31,9 +40,9 @@ func skipMsgpackValue(b []byte, pos int) (int, error) {
 	case m >= 0xe0: // negative fixint
 		return pos + 1, nil
 	case m >= 0x80 && m <= 0x8f: // fixmap
-		return skipMapBody(b, pos+1, int(m&0x0f))
+		return skipMapBody(b, pos+1, int(m&0x0f), depth+1)
 	case m >= 0x90 && m <= 0x9f: // fixarray
-		return skipArrayBody(b, pos+1, int(m&0x0f))
+		return skipArrayBody(b, pos+1, int(m&0x0f), depth+1)
 	case m >= 0xa0 && m <= 0xbf: // fixstr
 		return skipBytes(b, pos+1, int(m&0x1f))
 	case m >= 0xc0:
@@ -53,35 +62,35 @@ func skipMsgpackValue(b []byte, pos int) (int, error) {
 		case 0xc9: // ext32
 			return skipExt(b, pos, 4)
 		case 0xca: // float32
-			return pos + 5, nil
+			return skipBytes(b, pos, 5)
 		case 0xcb: // float64
-			return pos + 9, nil
+			return skipBytes(b, pos, 9)
 		case 0xcc, 0xd0: // uint8 / int8
-			return pos + 2, nil
+			return skipBytes(b, pos, 2)
 		case 0xcd, 0xd1: // uint16 / int16
-			return pos + 3, nil
+			return skipBytes(b, pos, 3)
 		case 0xce, 0xd2: // uint32 / int32
-			return pos + 5, nil
+			return skipBytes(b, pos, 5)
 		case 0xcf, 0xd3: // uint64 / int64
-			return pos + 9, nil
+			return skipBytes(b, pos, 9)
 		case 0xd4: // fixext1
-			return pos + 3, nil
+			return skipBytes(b, pos, 3)
 		case 0xd5: // fixext2
-			return pos + 4, nil
+			return skipBytes(b, pos, 4)
 		case 0xd6: // fixext4
-			return pos + 6, nil
+			return skipBytes(b, pos, 6)
 		case 0xd7: // fixext8
-			return pos + 10, nil
+			return skipBytes(b, pos, 10)
 		case 0xd8: // fixext16
-			return pos + 18, nil
+			return skipBytes(b, pos, 18)
 		case 0xdc: // array16
-			return skipArrayN(b, pos, 2)
+			return skipArrayN(b, pos, 2, depth+1)
 		case 0xdd: // array32
-			return skipArrayN(b, pos, 4)
+			return skipArrayN(b, pos, 4, depth+1)
 		case 0xde: // map16
-			return skipMapN(b, pos, 2)
+			return skipMapN(b, pos, 2, depth+1)
 		case 0xdf: // map32
-			return skipMapN(b, pos, 4)
+			return skipMapN(b, pos, 4, depth+1)
 		default:
 			return 0, fmt.Errorf("msgpack: 未知标记 %#x @%d", m, pos)
 		}
@@ -91,14 +100,17 @@ func skipMsgpackValue(b []byte, pos int) (int, error) {
 }
 
 func readBE(b []byte, n int) (int, error) {
-	if len(b) < n {
+	if n < 0 || len(b) < n {
 		return 0, fmt.Errorf("msgpack: 长度字段截断")
 	}
-	v := 0
+	var v uint64
 	for i := 0; i < n; i++ {
-		v = v<<8 | int(b[i])
+		v = v<<8 | uint64(b[i])
 	}
-	return v, nil
+	if v > msgpackMaxInt {
+		return 0, fmt.Errorf("msgpack: 长度字段溢出 (%d)", v)
+	}
+	return int(v), nil
 }
 
 func skipSized(b []byte, pos, sizeBytes int) (int, error) {
@@ -121,15 +133,18 @@ func skipExt(b []byte, pos, sizeBytes int) (int, error) {
 }
 
 func skipBytes(b []byte, pos, n int) (int, error) {
-	if n < 0 || pos+n > len(b) {
+	if pos < 0 || n < 0 || pos > len(b) || n > len(b)-pos {
 		return 0, fmt.Errorf("msgpack: 数据截断 (pos=%d n=%d len=%d)", pos, n, len(b))
 	}
 	return pos + n, nil
 }
 
-func skipArrayBody(b []byte, pos, count int) (int, error) {
+func skipArrayBody(b []byte, pos, count, depth int) (int, error) {
+	if pos < 0 || count < 0 || pos > len(b) || count > len(b)-pos {
+		return 0, fmt.Errorf("msgpack: array 项数超出载荷 (%d)", count)
+	}
 	for i := 0; i < count; i++ {
-		next, err := skipMsgpackValue(b, pos)
+		next, err := skipMsgpackValueDepth(b, pos, depth)
 		if err != nil {
 			return 0, err
 		}
@@ -138,14 +153,17 @@ func skipArrayBody(b []byte, pos, count int) (int, error) {
 	return pos, nil
 }
 
-func skipMapBody(b []byte, pos, pairs int) (int, error) {
+func skipMapBody(b []byte, pos, pairs, depth int) (int, error) {
+	if pos < 0 || pairs < 0 || pos > len(b) || pairs > (len(b)-pos)/2 {
+		return 0, fmt.Errorf("msgpack: map 项数超出载荷 (%d)", pairs)
+	}
 	for i := 0; i < pairs; i++ {
-		next, err := skipMsgpackValue(b, pos) // key
+		next, err := skipMsgpackValueDepth(b, pos, depth) // key
 		if err != nil {
 			return 0, err
 		}
 		pos = next
-		next, err = skipMsgpackValue(b, pos) // value
+		next, err = skipMsgpackValueDepth(b, pos, depth) // value
 		if err != nil {
 			return 0, err
 		}
@@ -154,20 +172,20 @@ func skipMapBody(b []byte, pos, pairs int) (int, error) {
 	return pos, nil
 }
 
-func skipArrayN(b []byte, pos, sizeBytes int) (int, error) {
+func skipArrayN(b []byte, pos, sizeBytes, depth int) (int, error) {
 	n, err := readBE(b[pos+1:], sizeBytes)
 	if err != nil {
 		return 0, err
 	}
-	return skipArrayBody(b, pos+1+sizeBytes, n)
+	return skipArrayBody(b, pos+1+sizeBytes, n, depth)
 }
 
-func skipMapN(b []byte, pos, sizeBytes int) (int, error) {
+func skipMapN(b []byte, pos, sizeBytes, depth int) (int, error) {
 	n, err := readBE(b[pos+1:], sizeBytes)
 	if err != nil {
 		return 0, err
 	}
-	return skipMapBody(b, pos+1+sizeBytes, n)
+	return skipMapBody(b, pos+1+sizeBytes, n, depth)
 }
 
 // readMsgpackString 读取一个字符串键（只接受 str 族；其它类型视为非法键）。
@@ -228,8 +246,15 @@ func StripSignedKeys(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if pairs < 0 || off > len(raw) || pairs > (len(raw)-off)/2 {
+		return nil, fmt.Errorf("msgpack: map 项数超出载荷 (%d)", pairs)
+	}
 	type kv struct{ raw []byte }
-	kept := make([]kv, 0, pairs)
+	initCap := pairs
+	if initCap > 64 {
+		initCap = 64
+	}
+	kept := make([]kv, 0, initCap)
 	pos := off
 	for i := 0; i < pairs; i++ {
 		pairStart := pos

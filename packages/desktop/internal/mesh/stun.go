@@ -589,13 +589,16 @@ func DiscoverNatFamily(ctx context.Context, hub *UdpHub, servers []string, timeo
 	select {
 	case <-done:
 	case <-soft:
+		cancel()
 	}
+	rmu.Lock()
 	results := make([]StunMapping, 0, len(servers))
 	for _, m := range perServer {
 		if m != nil {
 			results = append(results, *m)
 		}
 	}
+	rmu.Unlock()
 	return classifyMappings(results, family)
 }
 

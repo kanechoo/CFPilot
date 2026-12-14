@@ -4,6 +4,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/flynn/noise"
@@ -27,11 +28,12 @@ const (
 	RoleResponder
 )
 
-// Session 是端到端加密会话。
+// Session 是并发安全的端到端加密会话。
 type Session struct {
 	epochID       uint32
 	sendAEAD      cipher.AEAD
 	recvAEAD      cipher.AEAD
+	sendMu        sync.Mutex
 	sendCounter   uint64
 	recvWindow    *ReplayWindow
 	establishedAt time.Time
@@ -112,12 +114,38 @@ func ResponderFromKeyMaterial(noiseRecv *noise.CipherState, wire []byte) (*Sessi
 func (s *Session) EpochID() uint32 { return s.epochID }
 
 // SendCounter 返回下一个发送 counter（供调用方填 32B 头）。
-func (s *Session) SendCounter() uint64 { return s.sendCounter }
+func (s *Session) SendCounter() uint64 {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	return s.sendCounter
+}
 
 // Encrypt 加密载荷，返回 (counter, ciphertext‖tag)。
 // 调用方应把 counter 填入帧头，并用该头的 AADBytes() 作为 aad 传入。
+// 达到 RekeyCounterThreshold（2^32）时拒绝继续加密，杜绝 nonce 复用。
 func (s *Session) Encrypt(aad, plaintext []byte) (uint64, []byte, error) {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.sendCounter >= RekeyCounterThreshold {
+		return 0, nil, fmt.Errorf("mesh session: 发送计数器已达上限 (%d)，需重握手", RekeyCounterThreshold)
+	}
 	counter := s.sendCounter
+	nonce := BuildNonce(s.epochID, counter)
+	ct := Seal(s.sendAEAD, nonce, aad, plaintext)
+	s.sendCounter++
+	return counter, ct, nil
+}
+
+// SealWithAAD 原子地分配发送 counter、由调用方构造对应 AAD 并加密，
+// 防止并发调用 Encapsulate 时 counter 与 AAD 错配或复用 nonce。
+func (s *Session) SealWithAAD(plaintext []byte, buildAAD func(counter uint64) []byte) (uint64, []byte, error) {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.sendCounter >= RekeyCounterThreshold {
+		return 0, nil, fmt.Errorf("mesh session: 发送计数器已达上限 (%d)，需重握手", RekeyCounterThreshold)
+	}
+	counter := s.sendCounter
+	aad := buildAAD(counter)
 	nonce := BuildNonce(s.epochID, counter)
 	ct := Seal(s.sendAEAD, nonce, aad, plaintext)
 	s.sendCounter++
@@ -139,7 +167,10 @@ func (s *Session) Decrypt(counter uint64, aad, ciphertext []byte) ([]byte, error
 
 // NeedsRekey 是否触发重握手（session.rs:233-236：min(2^32 包, 600s)）。
 func (s *Session) NeedsRekey() bool {
-	return s.sendCounter >= RekeyCounterThreshold || time.Since(s.establishedAt) >= RekeyAgeSec*time.Second
+	s.sendMu.Lock()
+	c := s.sendCounter
+	s.sendMu.Unlock()
+	return c >= RekeyCounterThreshold || time.Since(s.establishedAt) >= RekeyAgeSec*time.Second
 }
 
 // ReplayHighest 返回已接受的最高 counter（诊断用）。

@@ -24,6 +24,7 @@ const (
 type LossWindow struct {
 	answered []bool // 是否收到应答
 	lastSent uint64 // 上次记录的 sent_total（record_if_sent 门控）
+	lastPong uint64 // 上次记录的 pong_total（按增量判断本轮是否有新应答）
 }
 
 func NewLossWindow() *LossWindow { return &LossWindow{} }
@@ -37,13 +38,15 @@ func (w *LossWindow) Record(answered bool) {
 }
 
 // RecordIfSent 仅在 sentTotal 变化时记录一个样本（router.rs:152-159）。
-// 返回是否真的记了样本。
+// 按 pongTotal 增量判断本轮是否收到应答；返回是否真的记了样本。
 func (w *LossWindow) RecordIfSent(sentTotal, pongTotal uint64) bool {
 	if sentTotal == w.lastSent {
 		return false
 	}
+	answered := pongTotal > w.lastPong
 	w.lastSent = sentTotal
-	w.Record(pongTotal > 0)
+	w.lastPong = pongTotal
+	w.Record(answered)
 	return true
 }
 

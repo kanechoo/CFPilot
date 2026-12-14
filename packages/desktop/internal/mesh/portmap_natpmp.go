@@ -35,13 +35,22 @@ func (c *natpmpClient) deadline() time.Duration {
 }
 
 func (c *natpmpClient) roundTrip(ctx context.Context, req []byte, minLen int) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	d := net.Dialer{Timeout: c.deadline()}
 	conn, err := d.DialContext(ctx, "udp4", c.server)
 	if err != nil {
 		return nil, fmt.Errorf("连接网关失败: %w", err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(c.deadline()))
+	dl := time.Now().Add(c.deadline())
+	if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
+		dl = cdl
+	}
+	_ = conn.SetDeadline(dl)
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+	defer stopCancel()
 	if _, err := conn.Write(req); err != nil {
 		return nil, fmt.Errorf("发送请求失败: %w", err)
 	}
@@ -78,8 +87,8 @@ func (c *natpmpClient) externalAddress(ctx context.Context) (net.IP, error) {
 func (c *natpmpClient) Map(ctx context.Context, req portMapRequest) (*portMapping, error) {
 	life := uint32(req.Lifetime / time.Second)
 	pkt := make([]byte, 12)
-	pkt[0] = 0 // 版本
-	pkt[1] = 0 // opcode 0 = UDP
+	pkt[0] = 0 // 版本（RFC 6886）
+	pkt[1] = 1 // opcode 1 = Map UDP（opcode 0 是 GetExternalAddress，H-24）
 	// [2:4] 保留
 	binary.BigEndian.PutUint16(pkt[4:6], req.InternalPort)
 	binary.BigEndian.PutUint16(pkt[6:8], req.InternalPort) // 建议外部端口 = 内部端口
@@ -88,7 +97,7 @@ func (c *natpmpClient) Map(ctx context.Context, req portMapRequest) (*portMappin
 	if err != nil {
 		return nil, err
 	}
-	if resp[0] != 0 || resp[1] != 128 {
+	if resp[0] != 0 || resp[1] != 129 {
 		return nil, fmt.Errorf("响应头不符 % x", resp[:2])
 	}
 	if res := binary.BigEndian.Uint16(resp[2:4]); res != 0 {
@@ -181,13 +190,22 @@ func (c *pcpClient) Map(ctx context.Context, req portMapRequest) (*portMapping, 
 	binary.BigEndian.PutUint16(pkt[42:44], req.InternalPort)
 	copy(pkt[44:60], v16)
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	d := net.Dialer{Timeout: c.deadline()}
 	conn, err := d.DialContext(ctx, "udp4", c.server)
 	if err != nil {
 		return nil, fmt.Errorf("连接网关失败: %w", err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(c.deadline()))
+	dl := time.Now().Add(c.deadline())
+	if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
+		dl = cdl
+	}
+	_ = conn.SetDeadline(dl)
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+	defer stopCancel()
 	if _, err := conn.Write(pkt); err != nil {
 		return nil, fmt.Errorf("发送请求失败: %w", err)
 	}
@@ -203,7 +221,8 @@ func (c *pcpClient) Map(ctx context.Context, req portMapRequest) (*portMapping, 
 	if resp[0] != pcpVersion || resp[1] != 0x80|pcpOpMap {
 		return nil, fmt.Errorf("响应头不符 % x", resp[:2])
 	}
-	if code := resp[8]; code != 0 {
+	// RFC 6885 §7.2：公共响应头第 3 字节（resp[3]）是 Result Code，resp[8:12] 是 Epoch Time（H-25）。
+	if code := resp[3]; code != 0 {
 		return nil, fmt.Errorf("网关拒绝: %s", pcpResultText(code))
 	}
 	if !equalBytes(resp[24:36], nonce[:]) {

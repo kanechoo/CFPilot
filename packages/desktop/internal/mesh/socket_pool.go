@@ -89,17 +89,44 @@ func bindPoolV4(count int) (*UdpSocketPool, error) {
 }
 
 // Len 返回池中 socket 数量。
-func (p *UdpSocketPool) Len() int { return len(p.sockets) }
+func (p *UdpSocketPool) Len() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.sockets)
+}
 
-// Sockets 返回池中全部 socket（用于向每个 socket 发探测）。
-func (p *UdpSocketPool) Sockets() []*net.UDPConn { return p.sockets }
+// Sockets 返回池中全部 socket 的快照（用于向每个 socket 发探测）。
+func (p *UdpSocketPool) Sockets() []*net.UDPConn {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]*net.UDPConn(nil), p.sockets...)
+}
+
+// Detach 把获胜 socket 从池中摘除，避免后续 Close 关闭已移交专用链路的 socket（C-9）。
+func (p *UdpSocketPool) Detach(winner *net.UDPConn) bool {
+	if winner == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i, c := range p.sockets {
+		if c == winner {
+			next := make([]*net.UDPConn, 0, len(p.sockets)-1)
+			next = append(next, p.sockets[:i]...)
+			next = append(next, p.sockets[i+1:]...)
+			p.sockets = next
+			return true
+		}
+	}
+	return false
+}
 
 // Run 并发监听所有 socket，并把首个满足 match 的数据报投递到 hits。
 //
 // 命中后该 socket 退出收包循环（不再读），读权完整交给获胜链路；
 // 未命中的 socket 在池关闭时被中止。hits 有缓冲，不会阻塞收包。
 func (p *UdpSocketPool) Run(ctx context.Context, match func(src *net.UDPAddr, payload []byte) bool, hits chan<- PunchedSocket) {
-	for _, conn := range p.sockets {
+	for _, conn := range p.Sockets() {
 		go p.serveOne(ctx, conn, match, hits)
 	}
 }
@@ -140,20 +167,28 @@ func (p *UdpSocketPool) serveOne(ctx context.Context, conn *net.UDPConn, match f
 	}
 }
 
-// Close 关闭池中所有 socket（含已被移交给获胜链路的那个）。
-//
-// 池的生命周期与获胜链路一致：调用方应在专用链路关闭时一并调用。
+// Close 关闭池中所有尚未摘除的 socket。
 func (p *UdpSocketPool) Close() error {
+	return p.CloseExcept(nil)
+}
+
+// CloseExcept 停止后台收包并关闭池中除 keep 之外的全部 socket（C-9）。
+func (p *UdpSocketPool) CloseExcept(keep *net.UDPConn) error {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil
 	}
 	p.closed = true
+	socks := append([]*net.UDPConn(nil), p.sockets...)
+	p.sockets = nil
 	p.mu.Unlock()
 	close(p.closing)
 	var first error
-	for _, conn := range p.sockets {
+	for _, conn := range socks {
+		if conn == nil || conn == keep {
+			continue
+		}
 		if err := conn.Close(); err != nil && first == nil {
 			first = err
 		}

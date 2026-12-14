@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,17 @@ func (s HandshakeState) String() string {
 	}
 }
 
+const (
+	// maxPendingHandshakes 限制进行中握手条目上限，防止未认证或恶意包撑爆 pending 表。
+	maxPendingHandshakes = 256
+	// pendingHandshakeTTL 是响应方等待 KeyMaterial 的超时上限。
+	pendingHandshakeTTL = 30 * time.Second
+	// maxTrackedPeers 限制 framing / confirm / keyMat 等 per-peer 映射上限。
+	maxTrackedPeers = 1024
+	// maxKeyMatRetries 是发起方对丢失 KeyMaterial 的最大重发次数（含首次）。
+	maxKeyMatRetries = 3
+)
+
 // pending 是进行中的握手（对齐 Pending 枚举，session.rs:556-572）。
 type pending struct {
 	state    HandshakeState
@@ -58,6 +70,17 @@ type pending struct {
 	sentAt time.Time
 	// downgraded 表示已经因「从未收到该对端帧」把版本降到 v1（只降一次）。
 	downgraded bool
+	// forced 表示通过 StartOutboundForce/StartRekey 强制发起，收到 Reply 时不应被破对称丢弃。
+	forced bool
+}
+
+// keyMaterialRetry 缓存已发出但尚未收到业务帧确认的 KeyMaterial，供 RetryPending 重传。
+type keyMaterialRetry struct {
+	wire     []byte
+	confirm  [32]byte
+	framing  hsFraming
+	sentAt   time.Time
+	attempts int
 }
 
 // peerSession 是已建立的会话（对齐 PeerSession：current + draining，session.rs:551-554）。
@@ -76,6 +99,12 @@ type HandshakeFSM struct {
 	pending  map[NodeID]*pending
 	sessions map[NodeID]*peerSession
 
+	// peerStaticFn 查询某 NodeID 已知/已签名描述符的 X25519 静态公钥（C-7）。
+	// 注入后 onInit 必须核对 hs.PeerStatic() 与之完全一致，未知或不一致一律拒绝。
+	peerStaticFn func(NodeID) ([]byte, bool)
+	// peerStatics 允许独立调用方按 NodeID 登记预期静态公钥。
+	peerStatics map[NodeID][]byte
+
 	// wireVersions 与生命周期共享：控制帧按对端版本编码，学到 v1 后立刻降级。
 	wireVersions *PeerWireVersions
 	// now 可注入（测试用）；nil 时用 time.Now。
@@ -85,11 +114,15 @@ type HandshakeFSM struct {
 	onEstablished func(peer NodeID, sess *Session)
 
 	// framing 记录每个对端的握手载荷封装形态（W4）。默认 MessagePack（与
-	// MobiHop 一致），收到旧版 CFPilot 的裸 Noise 载荷后降到 raw —— 之后
-	// 回帧也用 raw，否则旧对端解不开。见 handshake_msg.go。
-	framing map[NodeID]hsFraming
+	// MobiHop 一致），仅在 Noise 认证通过后记录，避免单包未认证垃圾锁定 raw。
+	framing      map[NodeID]hsFraming
+	framingOrder []NodeID
 	// confirm 是「响应方已建会话、等 Reply2 校验」的期望标签（H2-2）。
-	confirm map[NodeID][32]byte
+	confirm      map[NodeID][32]byte
+	confirmOrder []NodeID
+	// keyMat 缓存发起方待重传的 KeyMaterial（防 UDP 丢包致单边建链）。
+	keyMat      map[NodeID]*keyMaterialRetry
+	keyMatOrder []NodeID
 	// 密钥确认结果（对外暴露给 Status / metrics；不参与握手流程控制）。
 	keyConfirmed atomic.Uint64
 	keyMismatch  atomic.Uint64
@@ -111,10 +144,32 @@ func NewHandshakeFSM(selfID NodeID, network, psk [32]byte, static noise.DHKey) *
 		static:       static,
 		pending:      make(map[NodeID]*pending),
 		sessions:     make(map[NodeID]*peerSession),
+		peerStatics:  make(map[NodeID][]byte),
 		framing:      make(map[NodeID]hsFraming),
 		confirm:      make(map[NodeID][32]byte),
+		keyMat:       make(map[NodeID]*keyMaterialRetry),
 		wireVersions: NewPeerWireVersions(),
 	}
+}
+
+// SetPeerStaticLookup 注入对端静态公钥查询回调（用于响应方 onInit 校验发起方身份）。
+func (f *HandshakeFSM) SetPeerStaticLookup(fn func(NodeID) ([]byte, bool)) {
+	f.mu.Lock()
+	f.peerStaticFn = fn
+	f.mu.Unlock()
+}
+
+// SetPeerStatic 登记某对端的预期 X25519 静态公钥（32 字节）。
+func (f *HandshakeFSM) SetPeerStatic(peer NodeID, pub []byte) {
+	if len(pub) != 32 {
+		return
+	}
+	f.mu.Lock()
+	if f.peerStatics == nil {
+		f.peerStatics = make(map[NodeID][]byte)
+	}
+	f.peerStatics[peer] = append([]byte(nil), pub...)
+	f.mu.Unlock()
 }
 
 // WireVersions 返回共享的对端版本登记表（生命周期用它做学习与编码）。
@@ -137,8 +192,17 @@ func (f *HandshakeFSM) clock() time.Time {
 	return time.Now()
 }
 
-func (f *HandshakeFSM) SetSendFn(fn func(NodeID, []byte) error)    { f.sendFn = fn }
-func (f *HandshakeFSM) SetOnEstablished(fn func(NodeID, *Session)) { f.onEstablished = fn }
+func (f *HandshakeFSM) SetSendFn(fn func(NodeID, []byte) error) {
+	f.mu.Lock()
+	f.sendFn = fn
+	f.mu.Unlock()
+}
+
+func (f *HandshakeFSM) SetOnEstablished(fn func(NodeID, *Session)) {
+	f.mu.Lock()
+	f.onEstablished = fn
+	f.mu.Unlock()
+}
 
 // IsInitiator 破对称：小 NodeId 保留发起方（session.rs:927）。
 func (f *HandshakeFSM) IsInitiator(peer NodeID) bool { return lessNodeID(f.selfID, peer) }
@@ -160,7 +224,7 @@ func EncodeHandshakeFrame(src, dst NodeID, msg []byte, wireVersion ...byte) ([]b
 
 // StartOutbound 首个出站包触发握手（session.rs:679-703）。
 func (f *HandshakeFSM) StartOutbound(peer NodeID, peerStatic []byte) error {
-	return f.startOutbound(peer, peerStatic, false)
+	return f.startOutbound(peer, peerStatic, false, false)
 }
 
 // StartOutboundForce 忽略「只有小 NodeId 才发起」的破对称规则，强制发起握手。
@@ -169,69 +233,114 @@ func (f *HandshakeFSM) StartOutbound(peer NodeID, peerStatic []byte) error {
 // 此时由需要发数据的一方强制发 Init；对端若已有旧会话，会在 KeyMaterial 到达时
 // 用新会话替换（旧会话在新会话装好前保持可用，避免被伪造 Init 直接打掉）。
 func (f *HandshakeFSM) StartOutboundForce(peer NodeID, peerStatic []byte) error {
-	return f.startOutbound(peer, peerStatic, true)
+	return f.startOutbound(peer, peerStatic, true, false)
 }
 
-func (f *HandshakeFSM) startOutbound(peer NodeID, peerStatic []byte, force bool) error {
+// StartRekey 在当前会话满足 NeedsRekey 时发起重握手，旧会话保持可用直到新会话装好。
+func (f *HandshakeFSM) StartRekey(peer NodeID, peerStatic []byte) error {
+	return f.startOutbound(peer, peerStatic, false, true)
+}
+
+func (f *HandshakeFSM) startOutbound(peer NodeID, peerStatic []byte, force, rekey bool) error {
 	f.mu.Lock()
-	if _, ok := f.sessions[peer]; ok {
-		f.mu.Unlock()
-		return nil
+	now := f.clock()
+	f.prunePendingLocked(now)
+	if !rekey {
+		if _, ok := f.sessions[peer]; ok {
+			f.mu.Unlock()
+			return nil
+		}
+	} else {
+		ps := f.sessions[peer]
+		if ps == nil || ps.current == nil || !ps.current.NeedsRekey() {
+			f.mu.Unlock()
+			return nil
+		}
+		// 发起方优先重握手；若本端非发起方但已超宽限（+30s）或计数触顶，则强制发起。
+		if !f.IsInitiator(peer) {
+			if ps.current.SendCounter() >= RekeyCounterThreshold || time.Since(ps.current.establishedAt) >= (RekeyAgeSec+30)*time.Second {
+				force = true
+			} else {
+				f.mu.Unlock()
+				return nil
+			}
+		}
 	}
 	if _, ok := f.pending[peer]; ok {
 		f.mu.Unlock()
 		return nil
 	}
-	if !force && !f.IsInitiator(peer) {
+	if !force && !rekey && !f.IsInitiator(peer) {
 		f.mu.Unlock()
 		return nil // 非发起方：等对端 Init（除非调用方要求强制重建）
 	}
-	hs, err := NewInitiatorHandshake(f.psk, f.network[:], f.static, noise.DHKey{Public: peerStatic})
-	if err != nil {
+	if len(f.pending) >= maxPendingHandshakes {
 		f.mu.Unlock()
-		return fmt.Errorf("handshake fsm: 构造发起方失败: %w", err)
+		return fmt.Errorf("handshake fsm: 进行中握手数已达上限")
 	}
-	f.pending[peer] = &pending{state: HSWaitMsg2, hs: hs, started: time.Now(), attempts: 1}
 	f.mu.Unlock()
 
+	hs, err := NewInitiatorHandshake(f.psk, f.network[:], f.static, noise.DHKey{Public: peerStatic})
+	if err != nil {
+		return fmt.Errorf("handshake fsm: 构造发起方失败: %w", err)
+	}
 	msg1, err := hs.WriteMessage(nil)
 	if err != nil {
 		return fmt.Errorf("handshake fsm: 生成 msg1 失败: %w", err)
 	}
-	// 记录**裸 Noise 字节**与时刻：ADR-0016 的 5s 降级兜底要用同一份 msg1 重发，
-	// 而封装形态（msgpack / raw）按对端当前的 framing 现算，见 buildPayload。
+	// 仅在 msg1 已构造就绪后再发布 pending，避免 WriteMessage 失败泄漏半状态。
 	f.mu.Lock()
-	if p, ok := f.pending[peer]; ok {
-		p.lastMsg = append([]byte(nil), msg1...)
-		p.sentAt = f.clock()
+	now = f.clock()
+	f.prunePendingLocked(now)
+	if !rekey {
+		if _, ok := f.sessions[peer]; ok {
+			f.mu.Unlock()
+			return nil
+		}
+	}
+	if _, ok := f.pending[peer]; ok {
+		f.mu.Unlock()
+		return nil
+	}
+	if len(f.pending) >= maxPendingHandshakes {
+		f.mu.Unlock()
+		return fmt.Errorf("handshake fsm: 进行中握手数已达上限")
+	}
+	f.pending[peer] = &pending{
+		state:    HSWaitMsg2,
+		hs:       hs,
+		started:  now,
+		attempts: 1,
+		lastMsg:  append([]byte(nil), msg1...),
+		sentAt:   now,
+		forced:   force || rekey,
 	}
 	f.mu.Unlock()
 	return f.sendFrame(peer, hsMessage{Kind: hsKindInit, Body: msg1})
 }
 
-// RetryPending 处理「发出 Init 后一直没收到该对端任何帧」的降级兜底。
+// RetryPending 维护发起方的 Init 与未确认 KeyMaterial：**周期性重发**，
+// 并在「从未收到该对端任何帧」时降级到 v1 重发（ADR-0016 / session.rs:1452）。
 //
-// 对齐 ADR-0016 / session.rs:1452：首次重试（5 s）时若从未收到过该对端任何帧，
-// 就把该对端置 LEGACY_VERSION 并**用同一份 Init 载荷**重发。
-// v2 对端也接受 0x01，所以降级是安全的；学到 v1 后该对端的所有帧都按 v1 发。
-//
-// 返回本次真正重发的 peer 数（诊断/测试用）。
-// RetryPending 维护发起方的 Init：**周期性重发**，并在「从未收到该对端任何帧」时
-// 降级到 v1 重发（ADR-0016 / session.rs:1452）。
-//
-// 为什么必须周期重发：UDP 是无连接的，B 先启动、A 还没起来时首个 Init 直接丢失；
-// 早前只在失败后降级一次、之后再不重发，于是「谁先启动谁永远连不上」。
-//
-// 返回本次真正重发的 peer 数（诊断/测试用）。
+// 返回本次真正重发的条目数（诊断/测试用）。
 func (f *HandshakeFSM) RetryPending(now time.Time, after time.Duration) int {
-	type resend struct {
+	type resendInit struct {
 		peer    NodeID
 		msg     []byte
 		version byte
 	}
-	var todo []resend
+	type resendKM struct {
+		peer    NodeID
+		wire    []byte
+		confirm [32]byte
+		framing hsFraming
+		version byte
+	}
+	var initTodo []resendInit
+	var kmTodo []resendKM
 
 	f.mu.Lock()
+	f.prunePendingLocked(now)
 	for peer, p := range f.pending {
 		if p.state != HSWaitMsg2 || len(p.lastMsg) == 0 {
 			continue // 只重发「发起方等 msg2」的 Init
@@ -248,26 +357,65 @@ func (f *HandshakeFSM) RetryPending(now time.Time, after time.Duration) int {
 		}
 		p.sentAt = now
 		p.attempts++
-		todo = append(todo, resend{peer: peer, msg: p.lastMsg, version: version})
+		initTodo = append(initTodo, resendInit{peer: peer, msg: append([]byte(nil), p.lastMsg...), version: version})
 	}
-	f.mu.Unlock()
-
-	for _, r := range todo {
-		payload := f.buildPayload(r.peer, hsMessage{Kind: hsKindInit, Body: r.msg})
-		frame, err := EncodeHandshakeFrame(f.selfID, r.peer, payload, r.version)
-		if err != nil || f.sendFn == nil {
+	for peer, km := range f.keyMat {
+		if now.Sub(km.sentAt) < after {
 			continue
 		}
-		_ = f.sendFn(r.peer, frame)
+		km.sentAt = now
+		km.attempts++
+		version := f.wireVersions.VersionFor(peer)
+		kmTodo = append(kmTodo, resendKM{
+			peer:    peer,
+			wire:    append([]byte(nil), km.wire...),
+			confirm: km.confirm,
+			framing: km.framing,
+			version: version,
+		})
+		if km.attempts >= maxKeyMatRetries {
+			delete(f.keyMat, peer)
+		}
 	}
-	return len(todo)
+	sendFn := f.sendFn
+	f.mu.Unlock()
+
+	for _, r := range initTodo {
+		payload := f.buildPayload(r.peer, hsMessage{Kind: hsKindInit, Body: r.msg})
+		frame, err := EncodeHandshakeFrame(f.selfID, r.peer, payload, r.version)
+		if err != nil || sendFn == nil {
+			continue
+		}
+		_ = sendFn(r.peer, frame)
+	}
+	for _, r := range kmTodo {
+		if sendFn == nil {
+			continue
+		}
+		kmPayload := f.buildPayloadWithFraming(r.framing, hsMessage{Kind: hsKindKeyMaterial, Body: r.wire})
+		if frame, err := EncodeHandshakeFrame(f.selfID, r.peer, kmPayload, r.version); err == nil {
+			_ = sendFn(r.peer, frame)
+		}
+		if r.framing == hsFramingMsgpack {
+			r2Payload := encodeHandshakeMsg(hsMessage{Kind: hsKindReply2, Confirm: r.confirm})
+			if frame, err := EncodeHandshakeFrame(f.selfID, r.peer, r2Payload, r.version); err == nil {
+				_ = sendFn(r.peer, frame)
+			}
+		}
+	}
+	return len(initTodo) + len(kmTodo)
+}
+
+// ConfirmKeyMaterial 在收到对端成功解密的数据帧后停止重传该对端的 KeyMaterial。
+func (f *HandshakeFSM) ConfirmKeyMaterial(peer NodeID) {
+	f.mu.Lock()
+	delete(f.keyMat, peer)
+	f.mu.Unlock()
 }
 
 // OnFrame 处理入站 Handshake 帧。返回 (consumed, error)。
-// 按 pending 状态明确分派，不用长度启发式：
-//   - 无 pending → msg1（作为响应方）
-//   - HSWaitMsg2 → msg2（发起方完成握手，随后发 KeyMaterial）
-//   - HSWaitKeyMaterial → KeyMaterial 帧（响应方建会话）
+// 注意：不在此处提前写入 framing 或 wireVersion，仅在密码学校验通过后才提交，
+// 防止单包未认证垃圾降级帧格式或毒化版本表。
 func (f *HandshakeFSM) OnFrame(frame []byte) (bool, error) {
 	parsed, err := Decode(frame)
 	if err != nil {
@@ -278,37 +426,21 @@ func (f *HandshakeFSM) OnFrame(frame []byte) (bool, error) {
 	}
 
 	// 先试 MessagePack（MobiHop / 新版本对端），失败再按裸 Noise 兼容旧版。
-	// 学到哪种形态就之后回哪种，见 buildPayload。
 	if msg, ok := decodeHandshakeMsg(parsed.Payload); ok {
-		f.setFraming(parsed.Src, hsFramingMsgpack)
-		return true, f.onHandshakeMsg(parsed.Src, msg)
+		return true, f.onHandshakeMsg(parsed.Src, parsed.Version, msg)
 	}
-	f.setFraming(parsed.Src, hsFramingRaw)
 	return true, f.onRawHandshake(parsed)
 }
 
 // onHandshakeMsg 按载荷里自带的变体名分派（有显式类型，不再靠 pending 状态猜）。
-func (f *HandshakeFSM) onHandshakeMsg(src NodeID, msg hsMessage) error {
+func (f *HandshakeFSM) onHandshakeMsg(src NodeID, version byte, msg hsMessage) error {
 	switch msg.Kind {
 	case hsKindInit:
-		return f.onInit(src, msg.Body)
+		return f.onInit(src, version, hsFramingMsgpack, msg.Body)
 	case hsKindReply:
-		p := f.pendingFor(src)
-		if p == nil || p.state != HSWaitMsg2 {
-			return nil // 迟到 / 重放的 msg2：本端没有对应的发起，忽略
-		}
-		if !f.IsInitiator(src) {
-			// 双向同时发起时的破对称：大的一侧放弃自己的 pending（对端会重发 Init）。
-			f.dropPending(src)
-			return nil
-		}
-		return f.onMsg2(src, p, msg.Body)
+		return f.onMsg2(src, version, hsFramingMsgpack, msg.Body)
 	case hsKindKeyMaterial:
-		p := f.pendingFor(src)
-		if p == nil || p.state != HSWaitKeyMaterial {
-			return nil // 没有对应的响应方握手：旧会话 / 重放，忽略
-		}
-		return f.onKeyMaterial(src, p, msg.Body)
+		return f.onKeyMaterial(src, version, hsFramingMsgpack, msg.Body)
 	case hsKindReply2:
 		f.onReply2(src, msg.Confirm)
 		return nil
@@ -319,47 +451,85 @@ func (f *HandshakeFSM) onHandshakeMsg(src NodeID, msg hsMessage) error {
 // onRawHandshake 是旧版（裸 Noise）对端的兼容路径：载荷没有类型信息，
 // 只能按 pending 状态判断这是 msg1 / msg2 / KeyMaterial。
 func (f *HandshakeFSM) onRawHandshake(parsed *Frame) error {
-	p := f.pendingFor(parsed.Src)
-	if p == nil {
-		return f.onInit(parsed.Src, parsed.Payload)
+	f.mu.Lock()
+	p := f.pending[parsed.Src]
+	var state HandshakeState
+	var forced bool
+	if p != nil {
+		state, forced = p.state, p.forced
 	}
-	switch p.state {
+	f.mu.Unlock()
+
+	if p == nil {
+		return f.onInit(parsed.Src, parsed.Version, hsFramingRaw, parsed.Payload)
+	}
+	switch state {
 	case HSWaitMsg2:
-		// 双向同时发起（真机：中继 AuthAccept 后两端都会 StartOutboundForce）：
-		// 大 NodeId 一侧收到小 NodeId 的 msg1 时，它的 pending 正是「等 msg2」，
-		// 若直接当 msg2 解，就会 chacha20poly1305: message authentication failed，
-		// 双方永远卡在握手中。破对称规则：**小 NodeId 保持发起方**，大的一侧放弃
-		// 自己的 pending 改当响应方（与 onInit 里忽略对端 Init 的规则对称）。
+		// 双向同时发起时大 NodeId 放弃自己的 pending 改当响应方；
+		// 若是 StartOutboundForce 发起且收到 48B 左右的 msg2，则走 onMsg2。
 		if !f.IsInitiator(parsed.Src) {
-			f.dropPending(parsed.Src)
-			return f.onInit(parsed.Src, parsed.Payload)
+			if forced && len(parsed.Payload) < 96 {
+				return f.onMsg2(parsed.Src, parsed.Version, hsFramingRaw, parsed.Payload)
+			}
+			// 先验 msg1（不提前删 pending，避免未认证垃圾帧破坏有效 pending）。
+			return f.onInit(parsed.Src, parsed.Version, hsFramingRaw, parsed.Payload)
 		}
-		return f.onMsg2(parsed.Src, p, parsed.Payload)
+		return f.onMsg2(parsed.Src, parsed.Version, hsFramingRaw, parsed.Payload)
 	case HSWaitKeyMaterial:
-		return f.onKeyMaterial(parsed.Src, p, parsed.Payload)
+		return f.onKeyMaterial(parsed.Src, parsed.Version, hsFramingRaw, parsed.Payload)
 	default:
-		return fmt.Errorf("handshake fsm: 来自 %x 的握手帧状态异常 %s", parsed.Src[:4], p.state)
+		return fmt.Errorf("handshake fsm: 来自 %x 的握手帧状态异常 %s", parsed.Src[:4], state)
 	}
 }
 
-// onInit 响应方收 msg1 → 发 msg2 → 等 KeyMaterial（session.rs:925-958）。
-func (f *HandshakeFSM) onInit(src NodeID, noiseMsg []byte) error {
-	// 破对称：本端更小、且已有该对端的 pending ⇒ 忽略对端 Init（避免双向同时发起）。
-	// 但**没有 pending 时仍接受**：对端可能刚重启（会话失效），它主动发 Init 是唯一
-	// 的恢复通路；旧会话保持到 KeyMaterial 装好为止，伪造 Init 无法直接打掉它。
+// verifyPeerStatic 校验 Noise IK 解出的对端静态公钥与 src 绑定一致（C-7）。
+func (f *HandshakeFSM) verifyPeerStatic(src NodeID, got []byte) error {
+	if len(got) != 32 {
+		return fmt.Errorf("发起方静态公钥长度非法 %d", len(got))
+	}
+	f.mu.Lock()
+	lookup := f.peerStaticFn
+	pinned := f.peerStatics[src]
+	f.mu.Unlock()
+
+	if lookup != nil {
+		expected, ok := lookup(src)
+		if !ok || len(expected) != 32 {
+			return fmt.Errorf("未知对端 %x，拒绝未登记静态公钥的握手", src[:4])
+		}
+		if subtle.ConstantTimeCompare(got, expected) != 1 {
+			return fmt.Errorf("对端 %x 静态公钥与已登记 TunnelPub 不匹配", src[:4])
+		}
+		return nil
+	}
+	if len(pinned) == 32 && subtle.ConstantTimeCompare(got, pinned) != 1 {
+		return fmt.Errorf("对端 %x 静态公钥与已登记 TunnelPub 不匹配", src[:4])
+	}
+	return nil
+}
+
+// onInit 响应方收 msg1 → 校验静态公钥 → 发 msg2 → 等 KeyMaterial（session.rs:925-958）。
+func (f *HandshakeFSM) onInit(src NodeID, version byte, fr hsFraming, noiseMsg []byte) error {
+	f.mu.Lock()
+	now := f.clock()
+	f.prunePendingLocked(now)
+	// 破对称：本端更小、且已有该对端的发起 pending ⇒ 忽略对端 Init（避免双向同时发起）。
+	// 没有 pending 时仍接受：对端可能刚重启，它主动发 Init 是唯一恢复通路。
 	if f.IsInitiator(src) {
-		if f.pendingFor(src) != nil {
+		if cur := f.pending[src]; cur != nil && cur.state == HSWaitMsg2 {
+			f.mu.Unlock()
 			return nil
 		}
 	}
-	// 响应方去重：发起方会周期性重发**同一份** Init（UDP 无连接，5s 一次）。
-	// 每收到一次就重建 responder 握手，会让后续 KeyMaterial 对不上刚生成的那份
-	// msg2 —— 真机症状：`恢复 KeyMaterial 失败` 每 5s 刷一次，永远握不上。
-	f.mu.Lock()
+	// 响应方去重：发起方会周期性重发同一份 Init（UDP 无连接，5s 一次）。
 	if cur, ok := f.pending[src]; ok && cur.state == HSWaitKeyMaterial &&
-		time.Since(cur.started) < 5*time.Second {
+		now.Sub(cur.started) < 5*time.Second {
 		f.mu.Unlock()
 		return nil
+	}
+	if _, exists := f.pending[src]; !exists && len(f.pending) >= maxPendingHandshakes {
+		f.mu.Unlock()
+		return fmt.Errorf("handshake fsm: 进行中握手数已达上限")
 	}
 	f.mu.Unlock()
 
@@ -370,54 +540,126 @@ func (f *HandshakeFSM) onInit(src NodeID, noiseMsg []byte) error {
 	if _, err := hs.ReadMessage(noiseMsg); err != nil {
 		return fmt.Errorf("handshake fsm: 读 msg1 失败: %w", err)
 	}
-	f.mu.Lock()
-	f.pending[src] = &pending{state: HSWaitKeyMaterial, hs: hs, started: time.Now()}
-	f.mu.Unlock()
+	if err := f.verifyPeerStatic(src, hs.PeerStatic()); err != nil {
+		return fmt.Errorf("handshake fsm: 静态公钥校验失败: %w", err)
+	}
+	// 先完成 WriteMessage 使 RecvState()/SendState() 就绪，再发布 pending（修复 H-19 空指针 panic）。
 	msg2, err := hs.WriteMessage(nil)
 	if err != nil {
 		return fmt.Errorf("handshake fsm: 生成 msg2 失败: %w", err)
 	}
+
+	f.mu.Lock()
+	now = f.clock()
+	f.prunePendingLocked(now)
+	if f.IsInitiator(src) {
+		if cur := f.pending[src]; cur != nil && cur.state == HSWaitMsg2 {
+			f.mu.Unlock()
+			return nil
+		}
+	}
+	if cur, ok := f.pending[src]; ok && cur.state == HSWaitKeyMaterial &&
+		now.Sub(cur.started) < 5*time.Second {
+		f.mu.Unlock()
+		return nil
+	}
+	if _, exists := f.pending[src]; !exists && len(f.pending) >= maxPendingHandshakes {
+		f.mu.Unlock()
+		return fmt.Errorf("handshake fsm: 进行中握手数已达上限")
+	}
+	f.setFramingLocked(src, fr)
+	f.wireVersions.Learn(src, version)
+	f.pending[src] = &pending{
+		state:   HSWaitKeyMaterial,
+		hs:      hs,
+		started: now,
+		lastMsg: append([]byte(nil), msg2...),
+		sentAt:  now,
+	}
+	f.mu.Unlock()
+
 	return f.sendFrame(src, hsMessage{Kind: hsKindReply, Body: msg2})
 }
 
 // onMsg2 发起方收 msg2 → 完成握手 → 生成 KeyMaterial 并发送（session.rs:970-1002）。
-func (f *HandshakeFSM) onMsg2(src NodeID, p *pending, msg2 []byte) error {
-	payload, err := p.hs.Complete(msg2)
-	if err != nil {
+func (f *HandshakeFSM) onMsg2(src NodeID, version byte, fr hsFraming, msg2 []byte) error {
+	f.mu.Lock()
+	p := f.pending[src]
+	if p == nil || p.state != HSWaitMsg2 || p.hs == nil {
+		f.mu.Unlock()
+		return nil // 迟到 / 重放的 msg2：本端没有对应的发起，忽略
+	}
+	if !f.IsInitiator(src) && !p.forced {
+		// 非强制的双向同时发起破对称：大的一侧放弃自己的 pending。
+		delete(f.pending, src)
+		f.mu.Unlock()
+		return nil
+	}
+	if _, err := p.hs.Complete(msg2); err != nil {
+		f.mu.Unlock()
 		return fmt.Errorf("handshake fsm: 读 msg2 失败: %w", err)
 	}
-	_ = payload // 响应方 payload 通常为空
-	// 生成 data_key + 本端 session + KeyMaterial wire
 	wire, sess, err := InitiatorKeyMaterial(p.hs.SendState())
 	if err != nil {
+		f.mu.Unlock()
 		return fmt.Errorf("handshake fsm: 生成 KeyMaterial 失败: %w", err)
 	}
-	f.mu.Lock()
+	f.setFramingLocked(src, fr)
+	f.wireVersions.Learn(src, version)
 	f.installSessionLocked(src, sess)
+	effectiveFraming := f.framingForLocked(src)
+	f.setKeyMatLocked(src, &keyMaterialRetry{
+		wire:     append([]byte(nil), wire...),
+		confirm:  sess.KeyConfirmation(),
+		framing:  effectiveFraming,
+		sentAt:   f.clock(),
+		attempts: 1,
+	})
+	onEst := f.onEstablished
 	f.mu.Unlock()
+
 	if err := f.sendFrame(src, hsMessage{Kind: hsKindKeyMaterial, Body: wire}); err != nil {
+		if onEst != nil {
+			onEst(src, sess)
+		}
 		return err
 	}
 	// H2-2（ADR-0016）：KeyMaterial 之后紧跟一条密钥确认。旧版（raw 封装）
-	// 对端没有这个变体，只对 MessagePack 对端发 —— 否则它会把一坨 msgpack
-	// 当成 Noise 字节读进握手，反而把已经建好的会话搞坏。
-	if f.framingFor(src) == hsFramingMsgpack {
-		return f.sendFrame(src, hsMessage{Kind: hsKindReply2, Confirm: sess.KeyConfirmation()})
+	// 对端没有这个变体，只对 MessagePack 对端发。
+	var reply2Err error
+	if effectiveFraming == hsFramingMsgpack {
+		reply2Err = f.sendFrame(src, hsMessage{Kind: hsKindReply2, Confirm: sess.KeyConfirmation()})
 	}
-	return nil
+	if onEst != nil {
+		onEst(src, sess)
+	}
+	return reply2Err
 }
 
 // onKeyMaterial 响应方收 KeyMaterial → 建立 session（session.rs:1005-1041）。
-func (f *HandshakeFSM) onKeyMaterial(src NodeID, p *pending, wire []byte) error {
+func (f *HandshakeFSM) onKeyMaterial(src NodeID, version byte, fr hsFraming, wire []byte) error {
+	f.mu.Lock()
+	p := f.pending[src]
+	if p == nil || p.state != HSWaitKeyMaterial || p.hs == nil || p.hs.RecvState() == nil {
+		f.mu.Unlock()
+		return nil // 没有对应的响应方握手：旧会话 / 重放，忽略
+	}
 	sess, err := ResponderFromKeyMaterial(p.hs.RecvState(), wire)
 	if err != nil {
+		f.mu.Unlock()
 		return fmt.Errorf("handshake fsm: 恢复 KeyMaterial 失败: %w", err)
 	}
-	f.mu.Lock()
+	f.setFramingLocked(src, fr)
+	f.wireVersions.Learn(src, version)
 	f.installSessionLocked(src, sess)
 	// 记下本端算出的期望标签，等对端的 Reply2 到来时比对（H2-2）。
-	f.confirm[src] = sess.KeyConfirmation()
+	f.setConfirmLocked(src, sess.KeyConfirmation())
+	onEst := f.onEstablished
 	f.mu.Unlock()
+
+	if onEst != nil {
+		onEst(src, sess)
+	}
 	return nil
 }
 
@@ -435,7 +677,7 @@ func (f *HandshakeFSM) onReply2(src NodeID, confirm [32]byte) {
 		f.keyMismatch.Add(1)
 		return
 	}
-	if expected != confirm {
+	if subtle.ConstantTimeCompare(expected[:], confirm[:]) != 1 {
 		f.keyMismatch.Add(1)
 		return
 	}
@@ -449,18 +691,22 @@ func (f *HandshakeFSM) sendFrame(dst NodeID, m hsMessage) error {
 	if err != nil {
 		return err
 	}
-	if f.sendFn == nil {
+	f.mu.Lock()
+	sendFn := f.sendFn
+	f.mu.Unlock()
+	if sendFn == nil {
 		return fmt.Errorf("handshake fsm: sendFn 未设置")
 	}
-	return f.sendFn(dst, frame)
+	return sendFn(dst, frame)
 }
 
 // buildPayload 按对端已学到的封装形态生成载荷。
-//
-// 默认 MessagePack（MobiHop 的形态）；一旦收到过该对端的裸 Noise 握手，
-// 就锁定 raw —— 混发两种形态会让对端把 msgpack 当 Noise 读，握手直接坏掉。
 func (f *HandshakeFSM) buildPayload(peer NodeID, m hsMessage) []byte {
-	if f.framingFor(peer) == hsFramingRaw {
+	return f.buildPayloadWithFraming(f.framingFor(peer), m)
+}
+
+func (f *HandshakeFSM) buildPayloadWithFraming(fr hsFraming, m hsMessage) []byte {
+	if fr == hsFramingRaw {
 		return append([]byte(nil), m.Body...)
 	}
 	return encodeHandshakeMsg(m)
@@ -470,20 +716,74 @@ func (f *HandshakeFSM) buildPayload(peer NodeID, m hsMessage) []byte {
 func (f *HandshakeFSM) framingFor(peer NodeID) hsFraming {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.framingForLocked(peer)
+}
+
+func (f *HandshakeFSM) framingForLocked(peer NodeID) hsFraming {
 	if fr, ok := f.framing[peer]; ok {
 		return fr
 	}
 	return hsFramingMsgpack
 }
 
-// setFraming 记录对端的封装形态。
+// setFraming 记录对端的封装形态（带容量上限）。
 func (f *HandshakeFSM) setFraming(peer NodeID, fr hsFraming) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.setFramingLocked(peer, fr)
+	f.mu.Unlock()
+}
+
+func (f *HandshakeFSM) setFramingLocked(peer NodeID, fr hsFraming) {
 	if f.framing == nil {
 		f.framing = make(map[NodeID]hsFraming)
 	}
+	if _, exists := f.framing[peer]; !exists {
+		for len(f.framing) >= maxTrackedPeers && len(f.framingOrder) > 0 {
+			oldest := f.framingOrder[0]
+			f.framingOrder = f.framingOrder[1:]
+			delete(f.framing, oldest)
+		}
+		f.framingOrder = append(f.framingOrder, peer)
+	}
 	f.framing[peer] = fr
+}
+
+func (f *HandshakeFSM) setConfirmLocked(peer NodeID, tag [32]byte) {
+	if f.confirm == nil {
+		f.confirm = make(map[NodeID][32]byte)
+	}
+	if _, exists := f.confirm[peer]; !exists {
+		for len(f.confirm) >= maxTrackedPeers && len(f.confirmOrder) > 0 {
+			oldest := f.confirmOrder[0]
+			f.confirmOrder = f.confirmOrder[1:]
+			delete(f.confirm, oldest)
+		}
+		f.confirmOrder = append(f.confirmOrder, peer)
+	}
+	f.confirm[peer] = tag
+}
+
+func (f *HandshakeFSM) setKeyMatLocked(peer NodeID, km *keyMaterialRetry) {
+	if f.keyMat == nil {
+		f.keyMat = make(map[NodeID]*keyMaterialRetry)
+	}
+	if _, exists := f.keyMat[peer]; !exists {
+		for len(f.keyMat) >= maxTrackedPeers && len(f.keyMatOrder) > 0 {
+			oldest := f.keyMatOrder[0]
+			f.keyMatOrder = f.keyMatOrder[1:]
+			delete(f.keyMat, oldest)
+		}
+		f.keyMatOrder = append(f.keyMatOrder, peer)
+	}
+	f.keyMat[peer] = km
+}
+
+func (f *HandshakeFSM) prunePendingLocked(now time.Time) {
+	for id, p := range f.pending {
+		if p.state == HSWaitKeyMaterial && now.Sub(p.started) > pendingHandshakeTTL {
+			delete(f.pending, id)
+		}
+	}
 }
 
 func (f *HandshakeFSM) pendingFor(peer NodeID) *pending {
@@ -504,15 +804,12 @@ func (f *HandshakeFSM) KeyConfirmCounters() (uint64, uint64) {
 }
 
 // Reset 丢弃某对端的会话与进行中的握手，允许重新握手。
-//
-// 真机场景：一端重启后，另一端仍持有**已失效的会话**（密钥是旧的），
-// 它会用旧密钥继续发帧，对方解不开、也不会主动重发 Init ⇒ 双方永远连不上。
-// 由生命周期按「长时间没有成功解密」判定后调用。
 func (f *HandshakeFSM) Reset(peer NodeID) {
 	f.mu.Lock()
 	delete(f.sessions, peer)
 	delete(f.pending, peer)
 	delete(f.confirm, peer)
+	delete(f.keyMat, peer)
 	f.mu.Unlock()
 }
 
@@ -524,12 +821,51 @@ func (f *HandshakeFSM) HasSession(peer NodeID) bool {
 	return ok
 }
 
-func (f *HandshakeFSM) installSessionLocked(peer NodeID, sess *Session) {
-	f.sessions[peer] = &peerSession{current: sess}
-	delete(f.pending, peer)
-	if f.onEstablished != nil {
-		f.onEstablished(peer, sess)
+// AllSessions 返回所有已建立会话的快照（供生命周期检查重握手与失活会话）。
+func (f *HandshakeFSM) AllSessions() map[NodeID]*Session {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[NodeID]*Session, len(f.sessions))
+	for id, ps := range f.sessions {
+		if ps != nil && ps.current != nil {
+			out[id] = ps.current
+		}
 	}
+	return out
+}
+
+// installSessionLocked 在持有 f.mu 时安装新会话（不在此处调用回调，避免持锁死锁）。
+func (f *HandshakeFSM) installSessionLocked(peer NodeID, sess *Session) {
+	var draining []*Session
+	if prev := f.sessions[peer]; prev != nil && prev.current != nil {
+		draining = append(draining, prev.current)
+		for _, old := range prev.draining {
+			if time.Since(old.establishedAt) < (RekeyAgeSec+DrainAgeSec)*time.Second {
+				draining = append(draining, old)
+			}
+		}
+		if len(draining) > 2 {
+			draining = draining[:2]
+		}
+	}
+	f.sessions[peer] = &peerSession{current: sess, draining: draining}
+	delete(f.pending, peer)
+}
+
+// DecryptSessions 返回可用于解密该对端数据帧的会话列表（当前会话优先，其次 draining 旧会话）。
+func (f *HandshakeFSM) DecryptSessions(peer NodeID) []*Session {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ps, ok := f.sessions[peer]
+	if !ok || ps == nil {
+		return nil
+	}
+	out := make([]*Session, 0, 1+len(ps.draining))
+	if ps.current != nil {
+		out = append(out, ps.current)
+	}
+	out = append(out, ps.draining...)
+	return out
 }
 
 // Session 返回到对端的已建立会话。

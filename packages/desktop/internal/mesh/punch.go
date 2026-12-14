@@ -41,6 +41,9 @@ func (n *NodeID) UnmarshalMsgpack(b []byte) error {
 		return err
 	}
 	for i, v := range arr {
+		if v < 0 || v > 255 {
+			return fmt.Errorf("mesh: NodeID 字节[%d] 超出 [0,255]: %d", i, v)
+		}
 		n[i] = byte(v)
 	}
 	return nil

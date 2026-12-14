@@ -273,6 +273,9 @@ func BuildInvite(p InvitePayload, ttlSeconds int64) (string, error) {
 	}
 	if ttlSeconds > 0 {
 		p.Exp = time.Now().Unix() + ttlSeconds
+	} else {
+		// ttlSeconds <= 0 表示永久链接：必须显式清零，避免复用载荷时残留旧 Exp。
+		p.Exp = 0
 	}
 	raw, err := json.Marshal(p)
 	if err != nil {
@@ -313,6 +316,9 @@ func ParseInvite(uri string) (*InvitePayload, error) {
 	}
 	if strings.TrimSpace(p.Network) == "" || p.PSK == "" {
 		return nil, fmt.Errorf("邀请链接缺少网络名或 PSK")
+	}
+	if p.Exp < 0 {
+		return nil, fmt.Errorf("邀请链接过期时间非法")
 	}
 	if p.Exp > 0 && time.Now().Unix() >= p.Exp {
 		return nil, fmt.Errorf("邀请链接已过期")

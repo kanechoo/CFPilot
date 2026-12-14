@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -114,6 +115,11 @@ func CreateTunDevice(name string, ipv4 string, mtu int) (TunDevice, error) {
 		_, _, _ = procCloseAdapter.Call(adapter)
 		return nil, fmt.Errorf("mesh wintun: WintunStartSession 失败: %v", callErr)
 	}
+	if mtu <= 0 {
+		mtu = DefaultMTU
+	} else if mtu > MaxTunnelMTU {
+		mtu = MaxTunnelMTU
+	}
 	// 配置虚拟 IP + /24 掩码（对齐 MobiHop platform::configure，需管理员）。
 	// netsh 是 Windows 自带的接口配置工具，避免手工调 IP Helper API。
 	if ipv4 != "" {
@@ -125,7 +131,12 @@ func CreateTunDevice(name string, ipv4 string, mtu int) (TunDevice, error) {
 			return nil, fmt.Errorf("mesh wintun: 配置 IP %s 失败: %w (%s)", ipv4, err, strings.TrimSpace(string(out)))
 		}
 	}
-	return &wintunTun{adapter: adapter, session: session, name: name}, nil
+	// 同步配置虚拟网卡 MTU，避免 Windows 默认 1500/65535 发送超过 MaxTunnelMTU(1384) 的大包被丢弃。
+	if out, err := runWindowsNetworkCommand(context.Background(), windowsTunConfigTimeout, "netsh.exe",
+		windowsTunNetshMTUArgs(name, mtu)...); err != nil {
+		log.Printf("[mesh wintun] 配置虚拟网卡 MTU=%d 失败: %v (%s)", mtu, err, strings.TrimSpace(string(out)))
+	}
+	return &wintunTun{adapter: adapter, session: session, name: name, mtu: mtu}, nil
 }
 
 // configureNetwork 随组网后台运行。系统网络配置耗时不影响建立隧道。
@@ -139,6 +150,7 @@ func (t *wintunTun) configureNetwork(ctx context.Context) {
 	}
 	alias := windowsTunAliasExpression(t.name)
 	steps := []struct{ name, script string }{
+		{"接口 MTU", windowsTunMTUPowerShell(alias, t.mtu)},
 		{"入站规则", meshFirewallRulePowerShell(alias)},
 		{"网络类别", fmt.Sprintf("Set-NetConnectionProfile -InterfaceAlias (%s) -NetworkCategory Private -ErrorAction Stop", alias)},
 	}
@@ -187,11 +199,30 @@ func windowsTunAliasExpression(name string) string {
 	return "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded + "'))"
 }
 
+func windowsTunNetshMTUArgs(name string, mtu int) []string {
+	if mtu <= 0 {
+		mtu = DefaultMTU
+	} else if mtu > MaxTunnelMTU {
+		mtu = MaxTunnelMTU
+	}
+	return []string{"interface", "ipv4", "set", "subinterface", name, "mtu=" + strconv.Itoa(mtu), "store=active"}
+}
+
+func windowsTunMTUPowerShell(aliasExpression string, mtu int) string {
+	if mtu <= 0 {
+		mtu = DefaultMTU
+	} else if mtu > MaxTunnelMTU {
+		mtu = MaxTunnelMTU
+	}
+	return fmt.Sprintf("Set-NetIPInterface -InterfaceAlias (%s) -NlMtuBytes %d -ErrorAction Stop", aliasExpression, mtu)
+}
+
 type wintunTun struct {
 	mu      sync.Mutex
 	adapter uintptr
 	session uintptr
 	name    string
+	mtu     int
 	closed  bool
 }
 

@@ -16,49 +16,94 @@ import (
 // 邻居声明（Neighbors）是本机对**直连对端**的实测质量（rtt/loss），
 // 由生命周期在每次广播前刷新（SetNeighbors），是 Dijkstra 的边权来源。
 type Gossip struct {
-	mu        sync.RWMutex
-	selfID    NodeID
-	localDesc NodeDescriptor
-	lsdb      map[NodeID]NodeDescriptor
-	seen      map[NodeID]time.Time
-	version   uint64
-	seq       uint64
-	neighbors []NeighborEntry
-	identSeed [32]byte
-	identPub  [32]byte
-	tunnelPub [32]byte
-	virtualIP string
+	mu             sync.RWMutex
+	selfID         NodeID
+	localDesc      NodeDescriptor
+	localUpdatedAt time.Time
+	lsdb           map[NodeID]NodeDescriptor
+	seen           map[NodeID]time.Time
+	version        uint64
+	seq            uint64
+	neighbors      []NeighborEntry
+	identSeed      [32]byte
+	identPub       [32]byte
+	tunnelPub      [32]byte
+	virtualIP      string
+	now            func() time.Time
 }
 
 const (
 	// DescriptorLease 是 LSDB 条目的保鲜期（gossip.rs 的 lease 语义近似）。
-	// 超过该时长没再收到刷新就丢弃：否则已下线节点会长期留在转发表里当黑洞。
+	// 超过该时长没再收到更新序号就丢弃：否则已下线节点会长期留在转发表里当黑洞。
 	DescriptorLease = 15 * time.Minute
+	// DescriptorRefreshInterval 是本机描述符的心跳重签周期：
+	// 在线节点即使邻居未变也会定期自增 seq 重签，由严格递增的 seq 续租；
+	// 节点离线后无人能签出更大 seq，反熵不再无限续租僵尸条目（H-27）。
+	DescriptorRefreshInterval = DescriptorLease / 3
 	// gossipMaxDescriptors 是单条 Gossip 消息携带的描述符数量上限（防御性）。
 	gossipMaxDescriptors = 64
 )
+
+func (g *Gossip) clock() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+func initialGossipSeq(now time.Time) uint64 {
+	// 以微秒级时间戳起步：节点重启后 seq 天然严格大于重启前旧值，
+	// 不会被其他节点的 LSDB 因「seq 从 1 重新起步」永久拒收（H-27）。
+	if us := now.UnixMicro(); us > 0 {
+		return uint64(us)
+	}
+	return 1
+}
 
 // NewGossip 用本机身份与虚拟 IP 构造 Gossip 引擎（本地描述符自动签名）。
 func NewGossip(ident *Identity, virtualIP string) (*Gossip, error) {
 	var pub, tun [32]byte
 	copy(pub[:], ident.IdentityPub)
 	copy(tun[:], ident.TunnelPub)
+	now := time.Now()
 	g := &Gossip{
-		selfID:    ident.NodeID,
-		lsdb:      make(map[NodeID]NodeDescriptor),
-		seen:      make(map[NodeID]time.Time),
-		seq:       1,
-		identSeed: ident.IdentitySeed,
-		identPub:  pub,
-		tunnelPub: tun,
-		virtualIP: virtualIP,
+		selfID:         ident.NodeID,
+		localUpdatedAt: now,
+		lsdb:           make(map[NodeID]NodeDescriptor),
+		seen:           make(map[NodeID]time.Time),
+		seq:            initialGossipSeq(now),
+		identSeed:      ident.IdentitySeed,
+		identPub:       pub,
+		tunnelPub:      tun,
+		virtualIP:      virtualIP,
 	}
 	if err := g.rebuildLocal(); err != nil {
 		return nil, err
 	}
 	g.lsdb[ident.NodeID] = g.localDesc
-	g.seen[ident.NodeID] = time.Now()
+	g.seen[ident.NodeID] = now
 	return g, nil
+}
+
+func (g *Gossip) nextSeqLocked(now time.Time) uint64 {
+	next := g.seq + 1
+	if us := initialGossipSeq(now); us > next {
+		next = us
+	}
+	g.seq = next
+	return next
+}
+
+// refreshLocalIfDueLocked 在线节点定期自增 seq 重签，以向全网证明存活。
+func (g *Gossip) refreshLocalIfDueLocked(now time.Time) {
+	if now.Sub(g.localUpdatedAt) < DescriptorRefreshInterval {
+		return
+	}
+	g.nextSeqLocked(now)
+	if err := g.rebuildLocal(); err == nil {
+		g.localUpdatedAt = now
+		g.seen[g.selfID] = now
+	}
 }
 
 // rebuildLocal 重建并签名本地描述符（虚拟 IP / 邻居 / seq 变化时调用）。
@@ -99,7 +144,9 @@ func (g *Gossip) SnapshotBytes(budget int) ([]byte, error) {
 		budget = MaxPayload
 	}
 	g.mu.Lock()
-	g.pruneLocked(time.Now())
+	now := g.clock()
+	g.refreshLocalIfDueLocked(now)
+	g.pruneLocked(now)
 	local := g.localDesc
 	known := make([]NodeDescriptor, 0, len(g.lsdb))
 	for id, d := range g.lsdb {
@@ -141,7 +188,9 @@ func (g *Gossip) SnapshotFrames(budget int) ([][]byte, error) {
 		budget = MaxPayload
 	}
 	g.mu.Lock()
-	g.pruneLocked(time.Now())
+	now := g.clock()
+	g.refreshLocalIfDueLocked(now)
+	g.pruneLocked(now)
 	local := g.localDesc
 	known := make([]NodeDescriptor, 0, len(g.lsdb))
 	for id, d := range g.lsdb {
@@ -207,7 +256,7 @@ func (g *Gossip) OnGossip(frameBytes []byte) ([]NodeDescriptor, error) {
 		return nil, err
 	}
 	var added []NodeDescriptor
-	now := time.Now()
+	now := g.clock()
 	for _, d := range msg.Descriptors {
 		if d.NodeID == g.selfID {
 			continue // 自己的描述符忽略
@@ -218,14 +267,13 @@ func (g *Gossip) OnGossip(frameBytes []byte) ([]NodeDescriptor, error) {
 		g.mu.Lock()
 		g.pruneLocked(now)
 		old, exists := g.lsdb[d.NodeID]
-		// Lamport 序号：只接受更新的描述符
+		// Lamport 序号：只接受更新的描述符，且仅在收到真正更新的签名描述符时续租。
+		// 对 d.Seq <= old.Seq 不刷新 g.seen：否则 ≥2 台在线节点互相反熵会把离线节点永久保活。
 		if !exists || d.Seq > old.Seq {
 			g.lsdb[d.NodeID] = d
 			g.seen[d.NodeID] = now
 			g.version++
 			added = append(added, d)
-		} else {
-			g.seen[d.NodeID] = now // 旧序号但确实刷新过：续租
 		}
 		g.mu.Unlock()
 	}
@@ -241,11 +289,14 @@ func (g *Gossip) SetNeighbors(entries []NeighborEntry) (bool, error) {
 	if sameNeighbors(g.neighbors, norm) {
 		return false, nil
 	}
+	now := g.clock()
 	g.neighbors = norm
-	g.seq++
+	g.nextSeqLocked(now)
 	if err := g.rebuildLocal(); err != nil {
 		return false, err
 	}
+	g.localUpdatedAt = now
+	g.seen[g.selfID] = now
 	g.version++
 	return true, nil
 }
@@ -304,10 +355,13 @@ func (g *Gossip) AllPeers() []NodeDescriptor {
 func (g *Gossip) BumpSeq() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.seq++
+	now := g.clock()
+	g.nextSeqLocked(now)
 	if err := g.rebuildLocal(); err != nil {
 		return err
 	}
+	g.localUpdatedAt = now
+	g.seen[g.selfID] = now
 	g.version++
 	return nil
 }

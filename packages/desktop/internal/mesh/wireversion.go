@@ -17,9 +17,13 @@ import "sync"
 //
 // v1 节点在头部版本校验处直接丢 0x02 帧。若全局固定只发 v2，混合集群里旧节点
 // 永远收不到任何控制帧（Gossip / Ping / RelayMgmt），拓扑也就永远收敛不了。
+// maxWireVersionEntries 限制对端版本表的容量上限，避免被伪造随机 Src 无限撑爆内存。
+const maxWireVersionEntries = 1024
+
 type PeerWireVersions struct {
-	mu sync.RWMutex
-	m  map[NodeID]byte
+	mu    sync.RWMutex
+	m     map[NodeID]byte
+	order []NodeID
 }
 
 func NewPeerWireVersions() *PeerWireVersions {
@@ -27,11 +31,20 @@ func NewPeerWireVersions() *PeerWireVersions {
 }
 
 // Learn 记录对端版本；只接受 v1/v2（其它值来自不可靠输入，忽略）。
+// 调用方应仅在帧通过认证/验签后调用，防止单包伪造把 v1 对端毒化成 v2。
 func (p *PeerWireVersions) Learn(src NodeID, version byte) {
 	if version != WireVersionV1 && version != WireVersionV2 {
 		return
 	}
 	p.mu.Lock()
+	if _, exists := p.m[src]; !exists {
+		for len(p.m) >= maxWireVersionEntries && len(p.order) > 0 {
+			oldest := p.order[0]
+			p.order = p.order[1:]
+			delete(p.m, oldest)
+		}
+		p.order = append(p.order, src)
+	}
 	p.m[src] = version
 	p.mu.Unlock()
 }

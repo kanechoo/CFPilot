@@ -3,6 +3,7 @@ package mesh
 import (
 	"crypto/ed25519"
 	"fmt"
+	"math"
 	"net"
 
 	"github.com/vmihailenco/msgpack/v5"
@@ -54,16 +55,15 @@ type NeighborEntry struct {
 	JitterMS *uint32 `msgpack:"jitter_ms,omitempty"`
 }
 
-// QuantizeLoss 把丢包率量化到 0.01（router.rs:123）。
+// QuantizeLoss 把丢包率量化到 0.01（router.rs:123），同时过滤 NaN/Inf。
 func QuantizeLoss(x float64) float64 {
-	if x < 0 {
-		x = 0
+	if math.IsNaN(x) || math.IsInf(x, -1) || x < 0 {
+		return 0
 	}
-	if x > 1 {
-		x = 1
+	if math.IsInf(x, 1) || x > 1 {
+		return 1
 	}
-	// 四舍五入到百分位；用 math.Round 语义
-	return float64(int64(x*100+0.5)) / 100
+	return math.Round(x*100) / 100
 }
 
 // signingBytesV1 生成 v1 签名基线（signature=64 零字节 + named MessagePack）。
@@ -132,6 +132,11 @@ func (d *NodeDescriptor) Verify() error {
 	}
 	if !ed25519.Verify(d.IdentityPub[:], signed, d.Signature) {
 		return fmt.Errorf("descriptor: 签名验证失败")
+	}
+	for _, e := range d.Neighbors {
+		if math.IsNaN(e.LossRate) || math.IsInf(e.LossRate, 0) || e.LossRate < 0 || e.LossRate > 1 {
+			return fmt.Errorf("descriptor: 邻居 %x 丢包率非法 (%v)", e.NodeID[:4], e.LossRate)
+		}
 	}
 	return nil
 }

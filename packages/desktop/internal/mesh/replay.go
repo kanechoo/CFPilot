@@ -1,5 +1,7 @@
 package mesh
 
+import "sync"
+
 // 2048 位滑动窗口防重放（契约 §3.2，对齐 MobiHop crates/mobihop-crypto/src/replay.rs）。
 //
 // 每会话每接收方向维护一个窗口：counter > highest ⇒ 接受并推进；
@@ -9,17 +11,24 @@ package mesh
 const replayWindowBits = ReplayWindowBits
 const replayWords = replayWindowBits / 64
 
-// ReplayWindow 是滑动窗口防重放判定器。
+// ReplayWindow 是并发安全的滑动窗口防重放判定器。
 type ReplayWindow struct {
+	mu      sync.Mutex
 	highest uint64
 	bitmap  [replayWords]uint64
 }
 
 func NewReplayWindow() *ReplayWindow { return &ReplayWindow{} }
 
-func (w *ReplayWindow) Highest() uint64 { return w.highest }
+func (w *ReplayWindow) Highest() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.highest
+}
 
 func (w *ReplayWindow) Reset() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.highest = 0
 	for i := range w.bitmap {
 		w.bitmap[i] = 0
@@ -28,6 +37,8 @@ func (w *ReplayWindow) Reset() {
 
 // CheckAndUpdate 判定 counter 是否可接受；可接受则记录返回 true。
 func (w *ReplayWindow) CheckAndUpdate(counter uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if counter > w.highest {
 		w.shift(counter - w.highest)
 		w.highest = counter
@@ -87,7 +98,7 @@ func (w *ReplayWindow) shift(n uint64) {
 			continue
 		}
 		v := w.bitmap[src] << bitShift
-		if src-1 >= 0 {
+		if bitShift > 0 && src-1 >= 0 {
 			v |= w.bitmap[src-1] >> (64 - bitShift)
 		}
 		w.bitmap[i] = v

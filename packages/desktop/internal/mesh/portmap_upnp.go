@@ -28,7 +28,9 @@ const (
 	// 只为在「路由器重启 / 映射被清」后能重新申请，不是协议要求。
 	upnpPermanentRenew = 24 * time.Hour
 	upnpServiceWANIP   = "urn:schemas-upnp-org:service:WANIPConnection:1"
+	upnpServiceWANIP2  = "urn:schemas-upnp-org:service:WANIPConnection:2"
 	upnpServiceWANPPP  = "urn:schemas-upnp-org:service:WANPPPConnection:1"
+	upnpMaxDeviceDepth = 8
 )
 
 // upnpClient 是一个已定位到 controlURL 的 IGD 服务。
@@ -51,6 +53,23 @@ func (c *upnpClient) client() *http.Client {
 }
 
 func (c *upnpClient) Map(ctx context.Context, req portMapRequest) (*portMapping, error) {
+	// M-24：req.InternalIP 为空时禁止向 SOAP 发字面 "<nil>"，先按控制端点/本机私网推导，仍无则报错。
+	internalIP := req.InternalIP
+	if internalIP == nil || internalIP.IsUnspecified() {
+		if u, uerr := parseURL(c.controlURL); uerr == nil && u != nil {
+			if gwIP := net.ParseIP(u.Hostname()); gwIP != nil {
+				internalIP = localIPv4For(gwIP)
+			}
+		}
+		if internalIP == nil {
+			internalIP = localIPv4For(nil)
+		}
+	}
+	if internalIP == nil || internalIP.IsUnspecified() {
+		return nil, fmt.Errorf("UPnP: 缺少可用的本机内部 IP")
+	}
+	clientIPStr := internalIP.String()
+
 	lease := upnpLeaseSeconds
 	if c.permanent {
 		lease = 0
@@ -64,7 +83,7 @@ func (c *upnpClient) Map(ctx context.Context, req portMapRequest) (*portMapping,
 			"<NewEnabled>1</NewEnabled>"+
 			"<NewPortMappingDescription>CFPilot</NewPortMappingDescription>"+
 			"<NewLeaseDuration>%d</NewLeaseDuration>",
-			req.InternalPort, req.InternalPort, req.InternalIP, l)
+			req.InternalPort, req.InternalPort, clientIPStr, l)
 	}
 	_, err := c.soap(ctx, "AddPortMapping", in(lease))
 	if err != nil {
@@ -189,10 +208,13 @@ func resolveURL(base, ref string) (string, error) {
 
 // ---------- 发现 ----------
 
-// discoverUPnPDevice 用 SSDP 找一台 IGD（先 WANIPConnection，再 WANPPPConnection）。
+// discoverUPnPDevice 用 SSDP 找一台 IGD（WANIPConnection:1 / :2 / WANPPPConnection:1）。
 func discoverUPnPDevice(ctx context.Context, localIP net.IP) (*upnpClient, error) {
 	var lastErr error = fmt.Errorf("SSDP 未发现 IGD")
-	for _, st := range []string{upnpServiceWANIP, upnpServiceWANPPP} {
+	for _, st := range []string{upnpServiceWANIP, upnpServiceWANIP2, upnpServiceWANPPP} {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		locations := ssdpSearch(ctx, st, localIP)
 		for _, loc := range locations {
 			c, err := newUPnPClientFromDescription(ctx, loc, nil)
@@ -206,13 +228,18 @@ func discoverUPnPDevice(ctx context.Context, localIP net.IP) (*upnpClient, error
 	return nil, lastErr
 }
 
-// ssdpSearch 发一次 M-SEARCH，收集 LOCATION（去重、保序）。
+// ssdpSearch 发一次 M-SEARCH，收集 LOCATION（去重、保序），响应 ctx 取消。
 func ssdpSearch(ctx context.Context, st string, localIP net.IP) []string {
+	if ctx.Err() != nil {
+		return nil
+	}
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: localIP, Port: 0})
 	if err != nil {
 		return nil
 	}
 	defer conn.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Unix(1, 0)) })
+	defer stopCancel()
 	msg := "M-SEARCH * HTTP/1.1\r\n" +
 		"HOST: 239.255.255.250:1900\r\n" +
 		`MAN: "ssdp:discover"` + "\r\n" +
@@ -258,21 +285,60 @@ func ssdpHeader(resp, name string) string {
 	return ""
 }
 
-// upnpDescription 只取本文件用到的字段。
-type upnpDescription struct {
-	XMLName xml.Name `xml:"root"`
-	URLBase string   `xml:"URLBase"`
-	Device  struct {
-		ServiceList struct {
-			Services []struct {
-				ServiceType string `xml:"serviceType"`
-				ControlURL  string `xml:"controlURL"`
-			} `xml:"service"`
-		} `xml:"serviceList"`
-	} `xml:"device"`
+type upnpService struct {
+	ServiceType string `xml:"serviceType"`
+	ControlURL  string `xml:"controlURL"`
 }
 
-// newUPnPClientFromDescription 拉取设备描述并挑出第一个可用的 WAN 连接服务。
+// upnpDevice 递归表示 UPnP IGD 描述里的 <device>（标准 IGD:1/IGD:2 为 3 层嵌套，H-26）。
+type upnpDevice struct {
+	ServiceList struct {
+		Services []upnpService `xml:"service"`
+	} `xml:"serviceList"`
+	DeviceList struct {
+		Devices []upnpDevice `xml:"device"`
+	} `xml:"deviceList"`
+}
+
+// upnpDescription 只取本文件用到的字段。
+type upnpDescription struct {
+	XMLName xml.Name   `xml:"root"`
+	URLBase string     `xml:"URLBase"`
+	Device  upnpDevice `xml:"device"`
+}
+
+func isUPnPWANService(st string) bool {
+	return st == upnpServiceWANIP || st == upnpServiceWANIP2 || st == upnpServiceWANPPP
+}
+
+func findUPnPWANService(dev upnpDevice, base, descURL string, hc *http.Client, depth int) *upnpClient {
+	if depth > upnpMaxDeviceDepth {
+		return nil
+	}
+	for _, svc := range dev.ServiceList.Services {
+		st := strings.TrimSpace(svc.ServiceType)
+		if !isUPnPWANService(st) {
+			continue
+		}
+		ctl := strings.TrimSpace(svc.ControlURL)
+		if ctl == "" {
+			continue
+		}
+		abs, err := resolveURL(base, ctl)
+		if err != nil {
+			continue
+		}
+		return &upnpClient{serviceType: st, controlURL: abs, description: descURL, http: hc}
+	}
+	for _, sub := range dev.DeviceList.Devices {
+		if found := findUPnPWANService(sub, base, descURL, hc, depth+1); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+// newUPnPClientFromDescription 拉取设备描述并递归挑出第一个可用的 WAN 连接服务（H-26）。
 func newUPnPClientFromDescription(ctx context.Context, descURL string, hc *http.Client) (*upnpClient, error) {
 	if hc == nil {
 		hc = &http.Client{Timeout: upnpHTTPTimeout}
@@ -301,20 +367,8 @@ func newUPnPClientFromDescription(ctx context.Context, descURL string, hc *http.
 	if strings.TrimSpace(doc.URLBase) != "" {
 		base = strings.TrimSpace(doc.URLBase)
 	}
-	for _, svc := range doc.Device.ServiceList.Services {
-		st := strings.TrimSpace(svc.ServiceType)
-		if st != upnpServiceWANIP && st != upnpServiceWANPPP {
-			continue
-		}
-		ctl := strings.TrimSpace(svc.ControlURL)
-		if ctl == "" {
-			continue
-		}
-		abs, err := resolveURL(base, ctl)
-		if err != nil {
-			continue
-		}
-		return &upnpClient{serviceType: st, controlURL: abs, description: descURL, http: hc}, nil
+	if c := findUPnPWANService(doc.Device, base, descURL, hc, 0); c != nil {
+		return c, nil
 	}
 	return nil, fmt.Errorf("UPnP 描述里没有 WAN 连接服务")
 }

@@ -122,9 +122,10 @@ func (s *InviteStore) Create(p InvitePayload, ttlSeconds int64, knownPeers []Nod
 		return InviteSession{}, "", err
 	}
 	now := s.now().UnixMilli()
+	selfID := normalizeNodeIDHex(p.NodeID)
 	known := make([]string, 0, len(knownPeers))
 	for _, id := range knownPeers {
-		if id == (NodeID{}) || id.Hex() == p.NodeID {
+		if id == (NodeID{}) || id.Hex() == selfID {
 			continue
 		}
 		known = append(known, id.Hex())
@@ -164,8 +165,16 @@ func (s *InviteStore) Attribute(network string, peers []Peer) []InviteSession {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now().UnixMilli()
+	// 只重置目标网络的 Online，避免跨网络误清空其它网络的在线状态；
+	// 同时记录旧值，便于判断 Online 是否真正发生变化以触发持久化。
+	type guestKey struct{ si, gi int }
+	prevOnline := make(map[guestKey]bool)
 	for i := range s.state.Sessions {
+		if s.state.Sessions[i].Network != network {
+			continue
+		}
 		for j := range s.state.Sessions[i].Guests {
+			prevOnline[guestKey{i, j}] = s.state.Sessions[i].Guests[j].Online
 			s.state.Sessions[i].Guests[j].Online = false
 		}
 	}
@@ -181,7 +190,8 @@ func (s *InviteStore) Attribute(network string, peers []Peer) []InviteSession {
 	}
 	changed := false
 	for _, peer := range peers {
-		if peer.NodeID == "" {
+		peerID := normalizeNodeIDHex(peer.NodeID)
+		if peerID == "" {
 			continue
 		}
 		attributed := false
@@ -192,34 +202,61 @@ func (s *InviteStore) Attribute(network string, peers []Peer) []InviteSession {
 			}
 			for j := range sess.Guests {
 				guest := &sess.Guests[j]
-				if guest.NodeID != peer.NodeID {
+				if normalizeNodeIDHex(guest.NodeID) != peerID {
 					continue
 				}
 				attributed = true
-				guest.Name = firstNonEmpty(peer.Name, guest.Name)
-				guest.VirtualIP = firstNonEmpty(peer.VirtualIP, guest.VirtualIP)
-				guest.LastSeenMS = now
+				if guest.NodeID != peerID {
+					guest.NodeID = peerID
+					changed = true
+				}
+				if newName := firstNonEmpty(peer.Name, guest.Name); newName != guest.Name {
+					guest.Name = newName
+					changed = true
+				}
+				if newVIP := firstNonEmpty(peer.VirtualIP, guest.VirtualIP); newVIP != guest.VirtualIP {
+					guest.VirtualIP = newVIP
+					changed = true
+				}
+				// 只有在线对端才刷新 LastSeenMS，避免离线对端反复被标成“刚刚活跃”。
+				if peer.Online && guest.LastSeenMS != now {
+					guest.LastSeenMS = now
+					changed = true
+				}
 				guest.Online = peer.Online
-				guest.Blocked = s.blockedLocked(peer.NodeID, network)
+				if newBlocked := s.blockedLocked(peerID, network); newBlocked != guest.Blocked {
+					guest.Blocked = newBlocked
+					changed = true
+				}
 			}
 		}
 		if !attributed && peer.Blocked {
 			// 手动对端被本机断开时不应被误记成邀请进来的设备。
 			continue
 		}
-		if attributed || latest == nil || sessionKnows(latest, peer.NodeID) {
+		if attributed || latest == nil || sessionKnows(latest, peerID) {
 			continue
 		}
+		lastSeen := int64(0)
+		if peer.Online {
+			lastSeen = now
+		}
 		latest.Guests = append(latest.Guests, InviteGuest{
-			NodeID:      peer.NodeID,
+			NodeID:      peerID,
 			Name:        peer.Name,
 			VirtualIP:   peer.VirtualIP,
 			FirstSeenMS: now,
-			LastSeenMS:  now,
+			LastSeenMS:  lastSeen,
 			Online:      peer.Online,
-			Blocked:     s.blockedLocked(peer.NodeID, network),
+			Blocked:     s.blockedLocked(peerID, network),
 		})
 		changed = true
+	}
+	for k, wasOnline := range prevOnline {
+		if s.state.Sessions[k.si].Guests[k.gi].Online != wasOnline {
+			changed = true
+			break
+		}
 	}
 	if changed {
 		_ = s.saveLocked()
@@ -267,9 +304,11 @@ func (s *InviteStore) DeleteNetwork(network string) error {
 
 // SetBlocked 把设备加入或移出断开名单。blocked=true 时同时标记会话里的该设备。
 func (s *InviteStore) SetBlocked(nodeID, network string, blocked bool) error {
-	if _, err := ParseNodeIDHex(nodeID); err != nil {
+	parsedID, err := ParseNodeIDHex(nodeID)
+	if err != nil {
 		return err
 	}
+	normID := parsedID.Hex()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now().UnixMilli()
@@ -279,19 +318,20 @@ func (s *InviteStore) SetBlocked(nodeID, network string, blocked bool) error {
 			continue
 		}
 		for j := range sess.Guests {
-			if sess.Guests[j].NodeID == nodeID {
+			if normalizeNodeIDHex(sess.Guests[j].NodeID) == normID {
+				sess.Guests[j].NodeID = normID
 				sess.Guests[j].Blocked = blocked
 			}
 		}
 	}
 	if blocked {
-		if !s.blockedLocked(nodeID, network) {
-			s.state.Blocked = append(s.state.Blocked, InviteBlock{NodeID: nodeID, Network: network, AtMS: now})
+		if !s.blockedLocked(normID, network) {
+			s.state.Blocked = append(s.state.Blocked, InviteBlock{NodeID: normID, Network: network, AtMS: now})
 		}
 	} else {
 		kept := s.state.Blocked[:0]
 		for _, b := range s.state.Blocked {
-			if b.NodeID == nodeID && (network == "" || b.Network == "" || b.Network == network) {
+			if normalizeNodeIDHex(b.NodeID) == normID && (network == "" || b.Network == "" || b.Network == network) {
 				continue
 			}
 			kept = append(kept, b)
@@ -373,8 +413,9 @@ func (s *InviteStore) listLocked(network string) []InviteSession {
 }
 
 func (s *InviteStore) blockedLocked(nodeID, network string) bool {
+	normID := normalizeNodeIDHex(nodeID)
 	for _, b := range s.state.Blocked {
-		if b.NodeID != nodeID {
+		if normalizeNodeIDHex(b.NodeID) != normID {
 			continue
 		}
 		if b.Network == "" || network == "" || b.Network == network {
@@ -475,9 +516,21 @@ func firstNonEmpty(a, b string) string {
 	return b
 }
 
+func normalizeNodeIDHex(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if id, err := ParseNodeIDHex(trimmed); err == nil {
+		return id.Hex()
+	}
+	return strings.ToLower(trimmed)
+}
+
 func sessionKnows(sess *InviteSession, nodeID string) bool {
+	normID := normalizeNodeIDHex(nodeID)
 	for _, known := range sess.KnownPeers {
-		if known == nodeID {
+		if normalizeNodeIDHex(known) == normID {
 			return true
 		}
 	}

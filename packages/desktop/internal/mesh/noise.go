@@ -97,3 +97,15 @@ func (h *Handshake) Complete(msg []byte) ([]byte, error) { return h.ReadMessage(
 func (h *Handshake) CipherStates() (*noise.CipherState, *noise.CipherState) {
 	return h.csSend, h.csRecv
 }
+
+// PeerStatic 返回对端静态公钥（IK 响应方在读完 msg1 后即可取得）。
+func (h *Handshake) PeerStatic() []byte {
+	if h == nil || h.state == nil {
+		return nil
+	}
+	ps := h.state.PeerStatic()
+	if len(ps) == 0 {
+		return nil
+	}
+	return append([]byte(nil), ps...)
+}

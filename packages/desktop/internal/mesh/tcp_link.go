@@ -62,6 +62,8 @@ const (
 	//
 	// 连接已建立却迟迟不发帧，多半是误连 / 探测；超时即断开，避免占满接受队列。
 	tcpPeekTimeout = 10 * time.Second
+	// tcpWriteTimeout 是单帧写超时上限，防止对端不读窗口打满时 Send 与 Stop 无限期阻塞。
+	tcpWriteTimeout = 10 * time.Second
 )
 
 // DialTCPLink 主动连接对端并构造链路（对齐 tcp.rs:47 的 connect_timeout）。
@@ -144,10 +146,49 @@ func (l *TcpLink) Send(ctx context.Context, frame []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	select {
+	case <-l.done:
+		return ErrLinkClosed
+	default:
+	}
 	l.sendMu.Lock()
 	defer l.sendMu.Unlock()
+	select {
+	case <-l.done:
+		return ErrLinkClosed
+	default:
+	}
+
+	deadline := time.Now().Add(tcpWriteTimeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = l.conn.SetWriteDeadline(deadline)
+
+	stop := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-ctx.Done():
+			_ = l.conn.SetWriteDeadline(time.Unix(1, 0))
+		case <-stop:
+		}
+	}()
 	// 一次 WriteAll：TCP 是字节流，拆成多次写只会增加小包数量。
-	if _, err := l.conn.Write(frame); err != nil {
+	_, err := l.conn.Write(frame)
+	close(stop)
+	<-cancelDone
+	_ = l.conn.SetWriteDeadline(time.Time{})
+	if err != nil {
+		// 写失败或半写超时会破坏 TCP 流分帧边界，立即关闭链路释放对端与重连循环（C-12 / M-21）。
+		_ = l.Close()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, net.ErrClosed) {
+			return ErrLinkClosed
+		}
 		return fmt.Errorf("mesh tcp: 发送失败: %w", err)
 	}
 	return nil
@@ -172,33 +213,58 @@ func (l *TcpLink) readFrame(ctx context.Context) ([]byte, error) {
 	l.recvMu.Lock()
 	defer l.recvMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case <-l.done:
+		return nil, ErrLinkClosed
+	default:
+	}
+
 	// ctx 到期要能中断阻塞读：用 SetReadDeadline 把 ctx 翻译成读超时，
 	// 并在 ctx 结束时立即把 deadline 拨到过去，唤醒正在等待的 Read。
+	// 返回前必须等待取消协程退出并重置 deadline，防止竞态污染后续读取（H-30）。
 	if dl, ok := ctx.Deadline(); ok {
 		_ = l.conn.SetReadDeadline(dl)
 	} else {
 		_ = l.conn.SetReadDeadline(time.Time{})
 	}
 	stop := make(chan struct{})
-	defer close(stop)
+	cancelDone := make(chan struct{})
 	go func() {
+		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
 			_ = l.conn.SetReadDeadline(time.Unix(1, 0))
 		case <-stop:
 		}
 	}()
+	defer func() {
+		close(stop)
+		<-cancelDone
+		_ = l.conn.SetReadDeadline(time.Time{})
+	}()
 
 	head := make([]byte, HeaderLen)
-	if _, err := io.ReadFull(l.conn, head); err != nil {
+	n, err := io.ReadFull(l.conn, head)
+	if err != nil {
+		if n == 0 && isTimeout(err) {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, context.DeadlineExceeded
+		}
+		// EOF / RST / 致命读错误或半帧头中断：流已终止或分帧失步，立即关闭链路（C-12 / H-30）。
+		_ = l.Close()
+		if n > 0 && isTimeout(err) && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, wrapTCPReadErr(err)
 	}
 	// 先校验头字段（magic / version / type / ttl / payload_len 越界）。
-	// 校验通过后 payload_len 才可信，再按它读满载荷。
-	//
-	// 注意不能直接用 Decode(head)：它按 payload_len 校验「缓冲是否够长」，
-	// 此刻载荷还没读，会被判 truncated。这里只需 headPayloadLen 的越界检查。
 	if err := validateTCPHeader(head); err != nil {
+		_ = l.Close()
 		return nil, err
 	}
 	payloadLen := headerPayloadLen(head)
@@ -208,6 +274,11 @@ func (l *TcpLink) readFrame(ctx context.Context) ([]byte, error) {
 	buf := make([]byte, HeaderLen+payloadLen)
 	copy(buf, head)
 	if _, err := io.ReadFull(l.conn, buf[HeaderLen:]); err != nil {
+		// 帧头已从字节流消费，载荷读取任何中断（含超时/取消）都会永久破坏流分帧，必须关连接（H-30）。
+		_ = l.Close()
+		if isTimeout(err) && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, wrapTCPReadErr(err)
 	}
 	return buf, nil
@@ -273,7 +344,8 @@ func wrapTCPReadErr(err error) error {
 	if errors.As(err, &ne) && ne.Timeout() {
 		return context.DeadlineExceeded
 	}
-	return fmt.Errorf("mesh tcp: 读取失败: %w", err)
+	// 其他致命读错误（如 RST / ECONNRESET）已触发 l.Close()，包装 ErrLinkClosed 让上层按断连收尾。
+	return fmt.Errorf("%w: %v", ErrLinkClosed, err)
 }
 
 // PeerAddr 返回对端传输层地址。

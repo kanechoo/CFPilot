@@ -103,10 +103,12 @@ func Encapsulate(packet []byte, srcID, dstID NodeID, sess *Session, wireVersion 
 		return nil, err
 	}
 	_ = dst // 目标已由调用方查表确定（dstID），这里只校验包合法
-	counter := sess.SendCounter()
-	// AAD 的 payload_len 字段 = 密文长度（含 tag）。加密前先用等长占位，
-	// 保证计算 AAD 时的 payload_len 与最终 Encode 的一致（否则认证失败）。
+	// AAD 的 payload_len 字段 = 密文长度（含 tag）。加密前先校验长度上限，
+	// 避免超 MTU 大包消耗一个发送 counter 后再被 Frame.Encode 丢弃。
 	ciphertextLen := len(packet) + TagLen
+	if ciphertextLen > MaxPayload {
+		return nil, fmt.Errorf("mesh dataplane: IP 包 %d 字节加密后 (%d) 超过 MaxPayload (%d)", len(packet), ciphertextLen, MaxPayload)
+	}
 	version := WireVersionDefault
 	if len(wireVersion) > 0 && wireVersion[0] != 0 {
 		version = wireVersion[0]
@@ -119,16 +121,15 @@ func Encapsulate(packet []byte, srcID, dstID NodeID, sess *Session, wireVersion 
 		Payload: make([]byte, ciphertextLen), // 占位：仅用于 AAD 的 payload_len
 		Src:     srcID,
 		Dst:     dstID,
-		Counter: counter,
 	}
-	aad := f.AADBytes() // counter + payload_len 均已确定
-	gotCounter, ct, err := sess.Encrypt(aad, packet)
+	gotCounter, ct, err := sess.SealWithAAD(packet, func(counter uint64) []byte {
+		f.Counter = counter
+		return f.AADBytes()
+	})
 	if err != nil {
 		return nil, fmt.Errorf("mesh dataplane: 加密失败: %w", err)
 	}
-	if gotCounter != counter {
-		return nil, fmt.Errorf("mesh dataplane: counter 不一致 %d != %d", gotCounter, counter)
-	}
+	f.Counter = gotCounter
 	f.Payload = ct
 	return f.Encode()
 }

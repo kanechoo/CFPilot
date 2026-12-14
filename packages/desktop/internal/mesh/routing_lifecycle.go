@@ -83,7 +83,7 @@ func (m *meshLifecycle) routeTable() *RouteTable {
 	return m.routes
 }
 
-// sendToPeer 把帧发给 dst：有直连链路就直接发，否则按转发表交给下一跳（多跳）。
+// sendToPeer 按转发表优先级把帧发给 dst（质量路由优先，主跳失败自动退到备跳/直连兜底）。
 //
 // 握手的 Init/Resp 与业务数据都走这里 —— 否则 A 与 C 不直连时，A 永远发不出
 // 给 C 的握手帧，多跳也就只能转控制帧、数据面依旧不通。
@@ -91,9 +91,7 @@ func (m *meshLifecycle) sendToPeer(ctx context.Context, dst NodeID, frameBytes [
 	if m.isBlocked(dst) {
 		return nil, fmt.Errorf("mesh: 对端已断开")
 	}
-	if link := m.linkForPeer(dst); link != nil {
-		return link, link.Send(ctx, frameBytes)
-	}
+	var lastErr error
 	for _, hop := range m.forwardHops(dst, nil) {
 		if m.isBlocked(hop) {
 			continue
@@ -104,7 +102,12 @@ func (m *meshLifecycle) sendToPeer(ctx context.Context, dst NodeID, frameBytes [
 		}
 		if err := link.Send(ctx, frameBytes); err == nil {
 			return link, nil
+		} else {
+			lastErr = err
 		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
 	}
 	return nil, fmt.Errorf("mesh: 到 %x 无可达下一跳", dst[:4])
 }

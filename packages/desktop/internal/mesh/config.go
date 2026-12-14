@@ -50,7 +50,7 @@ type Config struct {
 	// 留空 = 完全按 STUN/网卡推导。
 	PublicAddr string       `json:"publicAddr,omitempty"`
 	VirtualIP  string       `json:"virtualIp"`     // 本节点虚拟 IP，如 "10.93.0.1"
-	MTU        int          `json:"mtu,omitempty"` // TUN MTU，默认 1400
+	MTU        int          `json:"mtu,omitempty"` // TUN MTU，默认 DefaultMTU(1380)，上限 MaxTunnelMTU(1384)
 	Peers      []PeerConfig `json:"peers,omitempty"`
 	// BlockedPeers 是已断开/拉黑的节点；启动时从 meshd 的邀请账本注入。
 	// 只用于本机过滤，不影响其它节点对该设备的转发。
@@ -204,7 +204,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("mesh config: VirtualIP 非法: %s", c.VirtualIP)
 	}
 	if c.MTU <= 0 {
-		c.MTU = 1400
+		c.MTU = DefaultMTU
+	} else if c.MTU > MaxTunnelMTU {
+		c.MTU = MaxTunnelMTU
 	}
 	// public_addr：必须是「非回环 / 非私网 / 非链路本地 / 端口非 0」的 ip:port，
 	// 否则写进候选池只会制造假希望（MobiHop validate_public_addr 同款约束）。

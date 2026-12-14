@@ -443,14 +443,21 @@ func (h *UdpHub) dispatch(remote *net.UDPAddr, frame []byte) rxClass {
 	}
 	// 中继转发来的帧：源地址是中继，必须按帧头 Src 找对端链路。
 	if h.isRelayAddr(remote) {
+		// 中继地址发来的 RelayMgmt 是节点与中继间的控制应答（已交 onControl），
+		// 不是对端经中继转发的帧，不应为 parsed.Src 建立对端中继腿或触发 onIncoming。
+		if class == rxClassControl {
+			return class
+		}
 		parsed, err := Decode(frame)
 		if err != nil {
 			return rxClassMalformed
 		}
 		h.mu.Lock()
 		link := h.byNode[parsed.Src]
+		created := false
 		if link == nil {
-			// 还没收到过该对端的直连帧：先建一条中继腿，保证首帧（握手）不丢。
+			// 还没收到过该对端的直连帧：先建一条中继腿，保证首帧（握手）不丢，
+			// 并通知上层 onIncoming 挂载链路与接收循环，避免该中继腿成为孤儿队列。
 			link = &hubLink{
 				hub:     h,
 				addr:    remote,
@@ -459,9 +466,14 @@ func (h *UdpHub) dispatch(remote *net.UDPAddr, frame []byte) rxClass {
 				relayed: true,
 			}
 			h.byNode[parsed.Src] = link
+			created = true
 		}
+		onIncoming := h.onIncoming
 		h.mu.Unlock()
 		h.enqueue(link, frame)
+		if created && onIncoming != nil {
+			onIncoming(parsed.Src, remote)
+		}
 		if class == rxClassControl {
 			return class
 		}
