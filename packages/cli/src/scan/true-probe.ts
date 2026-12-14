@@ -668,6 +668,7 @@ export function probeTlsHandshake(
 
     // 注意：finish 的参数**不含** ip —— resolve 时统一补上，
     // 否则 `{ ip, ...result }` 里的 ip 会被 result.ip 覆盖（TS2783）。
+    // 失败分支（带 error）一律返回 tlsMs: -1，避免调用方把超时耗时误判为成功。
     const finish = (result: Omit<TlsProbeResult, 'ip' | 'tlsMs'> & { tlsMs?: number }): void => {
       if (settled) return
       settled = true
@@ -677,7 +678,8 @@ export function probeTlsHandshake(
       } catch {
         /* 已销毁 */
       }
-      resolve({ ip, tlsMs: result.tlsMs ?? Date.now() - started, ...result })
+      const tlsMs = result.error ? -1 : (result.tlsMs ?? Date.now() - started)
+      resolve({ ip, ...result, tlsMs })
     }
 
     const expect = alpn === 'h2' ? 'h2' : 'http/1.1'
@@ -693,16 +695,16 @@ export function probeTlsHandshake(
         // 握手完成。ALPN 协商不到期望值则该传输不可用，判失败。
         const got = socket.alpnProtocol
         if (got && got !== expect) {
-          finish({ error: `ALPN=${got}` })
+          finish({ tlsMs: -1, error: `ALPN=${got}` })
           return
         }
         finish({ tlsMs: Date.now() - started, alpn: got || undefined })
       }
     )
 
-    const timer = setTimeout(() => finish({ error: 'TLS 握手超时' }), timeoutMs)
-    socket.setTimeout(timeoutMs, () => finish({ error: 'TLS 连接超时' }))
-    socket.on('error', (err: Error) => finish({ error: err.message }))
+    const timer = setTimeout(() => finish({ tlsMs: -1, error: 'TLS 握手超时' }), timeoutMs)
+    socket.setTimeout(timeoutMs, () => finish({ tlsMs: -1, error: 'TLS 连接超时' }))
+    socket.on('error', (err: Error) => finish({ tlsMs: -1, error: err.message }))
   })
 }
 
@@ -909,11 +911,11 @@ export function measureThroughput(options: ThroughputOptions): Promise<Throughpu
       })
 
       socket.on('end', () => {
-        // 单条连接提前结束（服务端发完文件）：其他连接还在跑就继续
-        if (sockets.every((s) => s.destroyed || s.readableEnded)) finish()
+        // 单条连接提前结束（服务端发完文件）：其他连接还在跑（或尚未错峰建连）就继续
+        if (sockets.length === connCount && sockets.every((s) => s.destroyed || s.readableEnded)) finish()
       })
       socket.on('close', () => {
-        if (sockets.every((s) => s.destroyed)) finish()
+        if (sockets.length === connCount && sockets.every((s) => s.destroyed)) finish()
       })
     }
 

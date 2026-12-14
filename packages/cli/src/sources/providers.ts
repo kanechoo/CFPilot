@@ -26,6 +26,7 @@ import {
   type SourceFetchOptions,
 } from './fetch'
 import { isCloudflareEntryIp } from './pool'
+import { bigIntToIpv4, bigIntToIpv6, parseCidr } from '../scan/ip-ranges'
 import type { ParsedCandidate } from './normalizer'
 import type { SourceConfig, SourceType } from './config'
 
@@ -107,19 +108,16 @@ async function getJson(req: ProviderRequest, rawUrl: string): Promise<unknown> {
 
 /** 从 CIDR 取一个确定性的代表 IP；只接受 /24（v4）与 /48（v6）。 */
 export function representativeIp(prefix: string): string | null {
-  const [addr, bits] = prefix.trim().split('/')
-  if (!addr || !bits) return null
-  if (addr.includes(':')) {
-    if (bits !== '48') return null
-    const groups = addr.split(':').filter((g) => g !== '')
-    if (groups.length < 3) return null
-    return `${groups[0]}:${groups[1]}:${groups[2]}::1`
+  const parsed = parseCidr(prefix)
+  if (!parsed) return null
+  if (parsed.family === 6) {
+    if (parsed.prefix !== 48) return null
+    // 使用规范 128 位解析并置最低位为 1，正确处理 `2606:4700::/48`（第 3 组为 0）及前导 `::`
+    return bigIntToIpv6(parsed.base | 1n)
   }
-  if (bits !== '24') return null
-  const parts = addr.split('.')
-  if (parts.length !== 4) return null
+  if (parsed.prefix !== 24) return null
   // 固定取 .130：避开网络地址 / 广播地址，且同一前缀每次结果一致
-  return `${parts[0]}.${parts[1]}.${parts[2]}.130`
+  return bigIntToIpv4(parsed.base | 130n)
 }
 
 /** 按父段桶轮转，避免一次取样全挤在同一个 /16 或 /32 里。 */

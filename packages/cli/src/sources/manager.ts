@@ -158,8 +158,7 @@ export async function syncSources(options: SyncOptions = {}): Promise<SyncReport
           return { source, outcome, inputs: [], etag: res.etag, lastModified: res.lastModified }
         }
         const parsed = parseSourcePayload(res.text)
-        let inputs = toCandidateInputs(parsed, source.id)
-        if (options.lightCheck && inputs.length > 0) inputs = await options.lightCheck(inputs)
+        const inputs = toCandidateInputs(parsed, source.id)
         return { source, outcome, inputs, etag: res.etag, lastModified: res.lastModified }
       } catch (err) {
         return failure(source, err instanceof Error ? err.message : String(err), startedAt)
@@ -188,8 +187,7 @@ export async function syncSources(options: SyncOptions = {}): Promise<SyncReport
           maxBytes: options.maxBytes,
           fetchImpl: options.providerFetch,
         })
-        let inputs = toCandidateInputs(result.candidates, source.id)
-        if (options.lightCheck && inputs.length > 0) inputs = await options.lightCheck(inputs)
+        const inputs = toCandidateInputs(result.candidates, source.id)
         fetched.push({
           source,
           outcome: {
@@ -211,6 +209,38 @@ export async function syncSources(options: SyncOptions = {}): Promise<SyncReport
         })
       } catch (err) {
         fetched.push(failure(source, err instanceof Error ? err.message : String(err), startedAt))
+      }
+    }
+  }
+
+  // ---- 阶段一点五：统一轻量校验（锁外，单批次共享并发与数量闸门）----
+  // 不能在 listTargets.map 的 Promise.all 内分别调 lightCheck：10 个清单并发跑会把
+  // LIGHT_CONCURRENCY 与 LIGHT_MAX_PER_SYNC 放大 10 倍，且重复探测同 IP。
+  if (options.lightCheck) {
+    const allInputs: CandidateInput[] = []
+    const slices: Array<{ item: Fetched; start: number; length: number }> = []
+    for (const item of fetched) {
+      if (!item.outcome.ok || item.outcome.notModified || item.inputs.length === 0) continue
+      const start = allInputs.length
+      allInputs.push(...item.inputs)
+      slices.push({ item, start, length: item.inputs.length })
+    }
+    if (allInputs.length > 0) {
+      const checked = await options.lightCheck(allInputs)
+      if (checked.length === allInputs.length) {
+        for (const slice of slices) {
+          slice.item.inputs = checked.slice(slice.start, slice.start + slice.length)
+        }
+      } else {
+        const bySource = new Map<string, CandidateInput[]>()
+        for (const input of checked) {
+          const list = bySource.get(input.source)
+          if (list) list.push(input)
+          else bySource.set(input.source, [input])
+        }
+        for (const slice of slices) {
+          slice.item.inputs = bySource.get(slice.item.source.id) ?? []
+        }
       }
     }
   }

@@ -400,6 +400,34 @@ function makeRandom(seed: number): () => number {
   }
 }
 
+/**
+ * 在 [0n, span) 内均匀生成一个随机 BigInt（使用传入的确定性 random()）。
+ *
+ * 避免 `Number(cidr.size)` 53 位精度截断导致 IPv6 /48 低位恒为 0 或偏移坍缩。
+ */
+export function randomBigInt(span: bigint, random: () => number): bigint {
+  if (span <= 1n) return 0n
+  if (span <= 0x100000000n) {
+    const r = Math.min(0.9999999999999999, Math.max(0, random()))
+    return BigInt(Math.floor(r * Number(span)))
+  }
+  const bitLen = (span - 1n).toString(2).length
+  const headBits = bitLen % 32 || 32
+  const headMax = 2 ** headBits
+  const tailChunks = (bitLen - headBits) / 32
+  let candidate = 0n
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const r0 = Math.min(0.9999999999999999, Math.max(0, random()))
+    candidate = BigInt(Math.floor(r0 * headMax))
+    for (let c = 0; c < tailChunks; c++) {
+      const rc = Math.min(0.9999999999999999, Math.max(0, random()))
+      candidate = (candidate << 32n) | BigInt(Math.floor(rc * 0x100000000))
+    }
+    if (candidate < span) return candidate
+  }
+  return candidate % span
+}
+
 export interface ParsedCidr {
   family: 4 | 6
   base: bigint
@@ -411,8 +439,11 @@ export interface ParsedCidr {
 
 /** 解析 CIDR */
 export function parseCidr(cidr: string): ParsedCidr | null {
-  const [addr, prefixText] = cidr.trim().split('/')
-  if (!addr) return null
+  const trimmed = cidr.trim()
+  const parts = trimmed.split('/')
+  if (parts.length !== 2) return null
+  const [addr, prefixText] = parts as [string, string]
+  if (!addr || !/^\d{1,3}$/.test(prefixText)) return null
   const prefix = Number(prefixText)
   if (!Number.isInteger(prefix)) return null
 
@@ -423,7 +454,7 @@ export function parseCidr(cidr: string): ParsedCidr | null {
     const hostBits = 128 - prefix
     const size = 1n << BigInt(hostBits)
     const mask = hostBits === 0 ? 0n : ((1n << BigInt(hostBits)) - 1n)
-    return { family: 6, base: base & ~mask, prefix, size, cidr: cidr.trim() }
+    return { family: 6, base: base & ~mask, prefix, size, cidr: trimmed }
   }
 
   if (prefix < 0 || prefix > 32) return null
@@ -432,7 +463,7 @@ export function parseCidr(cidr: string): ParsedCidr | null {
   const hostBits = 32 - prefix
   const size = 1n << BigInt(hostBits)
   const mask = hostBits === 0 ? 0n : ((1n << BigInt(hostBits)) - 1n)
-  return { family: 4, base: value & ~mask, prefix, size, cidr: cidr.trim() }
+  return { family: 4, base: value & ~mask, prefix, size, cidr: trimmed }
 }
 
 function ipv4ToBigInt(addr: string): bigint | null {
@@ -452,8 +483,16 @@ function ipv6ToBigInt(addr: string): bigint | null {
   try {
     const parts = addr.split('::')
     if (parts.length > 2) return null
+    const hasCompress = parts.length === 2
     const head = parts[0] ? parts[0].split(':') : []
-    const tail = parts.length === 2 && parts[1] ? parts[1].split(':') : []
+    const tail = hasCompress && parts[1] ? parts[1].split(':') : []
+    if (!hasCompress) {
+      // 没有 :: 压缩时必须恰好 8 组，拒绝截断地址（如 "2606:4700"）
+      if (head.length !== 8) return null
+    } else {
+      // 带 :: 时显式组数必须严格小于 8（:: 至少代表 1 组 0）
+      if (head.length + tail.length >= 8) return null
+    }
     const groups = [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail]
     if (groups.length !== 8) return null
     let value = 0n
@@ -467,11 +506,11 @@ function ipv6ToBigInt(addr: string): bigint | null {
   }
 }
 
-function bigIntToIpv4(value: bigint): string {
+export function bigIntToIpv4(value: bigint): string {
   return [24n, 16n, 8n, 0n].map((shift) => ((value >> shift) & 0xffn).toString()).join('.')
 }
 
-function bigIntToIpv6(value: bigint): string {
+export function bigIntToIpv6(value: bigint): string {
   const groups: string[] = []
   for (let i = 7; i >= 0; i--) {
     groups.push(((value >> BigInt(i * 16)) & 0xffffn).toString(16))
@@ -518,14 +557,22 @@ function bigIntToIpv6(value: bigint): string {
  *
  * 只对 IPv4 生效（权重表只覆盖 IPv4）。
  */
-function splitByWeight(cidr: ParsedCidr, weightFn: (c: string) => number = cidrWeight): ParsedCidr[] {
+function splitByWeight(
+  cidr: ParsedCidr,
+  weightFn: (c: string) => number = cidrWeight,
+  v6Table: readonly WeightEntry[] = WEIGHT_TABLE_V6
+): ParsedCidr[] {
   const bits = cidr.family === 4 ? 32 : 128
-  const maxPrefix = cidr.family === 4 ? 32 : 48
+  const maxPrefix =
+    cidr.family === 4
+      ? 32
+      : Math.min(128, Math.max(48, ...v6Table.map((entry) => entry.prefix)))
   const format = (base: bigint): string => (cidr.family === 4 ? bigIntToIpv4(base) : bigIntToIpv6(base))
 
-  /** v6：子树里是否有表内前缀（用于剪枝，避免从 /32 盲拆到 /48 生出 65536 个叶子）。 */
+  /** v6：子树里是否有正权重的表内前缀（含运行期 extraWeights，用于剪枝）。 */
   const v6HasEntryInside = (c: ParsedCidr): boolean => {
-    for (const entry of WEIGHT_TABLE_V6) {
+    for (const entry of v6Table) {
+      if (entry.weight <= 0) continue
       if (entry.prefix < c.prefix) continue // 更短的是祖先，不算「内部」
       if (entry.base >= c.base && entry.base < c.base + c.size) return true
     }
@@ -619,18 +666,50 @@ function splitByWeight(cidr: ParsedCidr, weightFn: (c: string) => number = cidrW
 /// 逐桶抖动这些细节漏掉。
 function appendCidrSamples(cidr: ParsedCidr, count: number, out: string[], random: () => number): void {
   if (count <= 0) return
-  if (count >= Number(cidr.size)) {
+  const countBig = BigInt(count)
+  if (countBig >= cidr.size) {
     for (let i = 0n; i < cidr.size; i++) {
       const value = cidr.base + i
       out.push(cidr.family === 4 ? bigIntToIpv4(value) : bigIntToIpv6(value))
     }
     return
   }
-  const step = Math.floor(Number(cidr.size) / count)
+
+  const step = cidr.size / countBig
+  // 小网段或高密度采样（step < 4）：用局部 Fisher-Yates 洗牌，避免 step=1 零随机性与 .0/.255 挪位撞重复
+  if (cidr.size <= 4096n || step < 4n) {
+    const sizeNum = Number(cidr.size)
+    if (sizeNum <= 65536) {
+      const pool: bigint[] = []
+      for (let i = 0n; i < cidr.size; i++) {
+        const value = cidr.base + i
+        if (cidr.family === 4 && cidr.size > 2n) {
+          const lastOctet = value & 0xffn
+          if (lastOctet === 0n || lastOctet === 255n) continue
+        }
+        pool.push(value)
+      }
+      const source = pool.length > 0 ? pool : Array.from({ length: sizeNum }, (_, idx) => cidr.base + BigInt(idx))
+      const take = Math.min(count, source.length)
+      for (let i = 0; i < take; i++) {
+        const j = i + Math.floor(random() * (source.length - i))
+        const tmp = source[i]!
+        source[i] = source[j]!
+        source[j] = tmp
+        out.push(cidr.family === 4 ? bigIntToIpv4(source[i]!) : bigIntToIpv6(source[i]!))
+      }
+      return
+    }
+  }
+
+  const seen = new Set<bigint>()
   for (let i = 0; i < count; i++) {
-    // 每个桶独立抖动：固定步长会让同一个网段的样本末位全部相同。
-    const jitter = Math.floor(random() * step)
-    let offsetValue = BigInt(i * step + jitter)
+    const bucketStart = BigInt(i) * step
+    const bucketEnd = i === count - 1 ? cidr.size : bucketStart + step
+    const bucketSpan = bucketEnd - bucketStart
+    // 每个桶独立抖动（纯 BigInt，保留 IPv6 /48 完整 80 位熵，不截断低位）
+    const jitter = randomBigInt(bucketSpan, random)
+    let offsetValue = bucketStart + jitter
     if (offsetValue >= cidr.size) offsetValue = cidr.size - 1n
 
     let value = cidr.base + offsetValue
@@ -639,7 +718,21 @@ function appendCidrSamples(cidr: ParsedCidr, count: number, out: string[], rando
       if (lastOctet === 0n) value += 1n
       else if (lastOctet === 255n) value -= 1n
       if (value < cidr.base || value >= cidr.base + cidr.size) value = cidr.base + offsetValue
+      if (seen.has(value)) {
+        // 极端边界碰撞时在桶内找一个未用地址
+        for (let probe = bucketStart; probe < bucketEnd; probe++) {
+          const alt = cidr.base + probe
+          const altOctet = alt & 0xffn
+          if (altOctet === 0n || altOctet === 255n) continue
+          if (!seen.has(alt)) {
+            value = alt
+            break
+          }
+        }
+      }
     }
+    if (seen.has(value)) continue
+    seen.add(value)
     out.push(cidr.family === 4 ? bigIntToIpv4(value) : bigIntToIpv6(value))
   }
 }
@@ -650,10 +743,13 @@ export function expandCidrs(cidrs: string[], options: IpRangeOptions = {}): stri
   const random = makeRandom(options.seed ?? 0x5eed)
   const parsedRaw = cidrs.map(parseCidr).filter((c): c is ParsedCidr => c !== null)
   if (parsedRaw.length === 0) return []
-  // 本次调用专用的权重函数：把运行期发现的活跃 v6 前缀（AAAA 展开）并进静态表
+  // 本次调用专用的权重函数与 v6 表：把运行期发现的活跃 v6 前缀（AAAA 展开）并进静态表
   const weightFn = makeWeightFn(options.extraWeights)
-  // 按权重区拆分：让细粒度权重在跨区网段上也生效
-  const parsed = parsedRaw.flatMap((c) => splitByWeight(c, weightFn))
+  const v6WeightTable = options.extraWeights
+    ? [...buildWeightEntries(options.extraWeights, 6), ...WEIGHT_TABLE_V6]
+    : WEIGHT_TABLE_V6
+  // 按权重区拆分：让细粒度权重（含运行期 AAAA extraWeights）在跨区网段上也生效
+  const parsed = parsedRaw.flatMap((c) => splitByWeight(c, weightFn, v6WeightTable))
   if (parsed.length === 0) return []
   // ⚠️ 「不限制」对 IPv6 不成立：活跃段是 /48 = 2^80 个地址，全量枚举必撑爆内存
   //   （自适应采样那边就因此 OOM 过）。混入 v6 时降级为默认采样数，走有界采样。
@@ -673,18 +769,55 @@ export function expandCidrs(cidrs: string[], options: IpRangeOptions = {}): stri
   const minPerCidr = sample <= 1000 ? 1 : 64
   const out: string[] = []
 
+  // 先估算每族的可用容量，精确分摊预算：
+  //   1. 奇数 sample 用 ceil/floor 分摊，不超发 1 条；
+  //   2. 某一族网段稀少时，剩余预算自动回补给另一族。
+  const effectiveSizeOf = (c: ParsedCidr): bigint => {
+    const raw = weightFn(c.cidr)
+    const weight = neutral ? (raw > 0 ? 1 : 0) : raw
+    if (weight <= 0) return 0n
+    const scaled = Number(c.size) * weight
+    return scaled >= 1 ? BigInt(Math.floor(scaled)) : 0n
+  }
+  const familyCapacity = (family: 4 | 6): number => {
+    const group = parsed.filter((c) => c.family === family)
+    if (group.length === 0) return 0
+    const weighted = group.filter((c) => effectiveSizeOf(c) > 0n)
+    const active = weighted.length > 0 ? weighted : (family === 4 ? group : [])
+    let total = 0n
+    const capBig = BigInt(sample)
+    for (const c of active) {
+      total += c.size
+      if (total >= capBig) return sample
+    }
+    return Number(total)
+  }
+  const v4Cap = familyCapacity(4)
+  const v6Cap = familyCapacity(6)
+  let v4Budget = 0
+  let v6Budget = 0
+  if (v4Cap > 0 && v6Cap > 0) {
+    v4Budget = Math.ceil(sample / 2)
+    v6Budget = sample - v4Budget
+    if (v4Cap < v4Budget) {
+      v6Budget = Math.min(v6Cap, v6Budget + (v4Budget - v4Cap))
+      v4Budget = v4Cap
+    }
+    if (v6Cap < v6Budget) {
+      v4Budget = Math.min(v4Cap, v4Budget + (v6Budget - v6Cap))
+      v6Budget = v6Cap
+    }
+  } else if (v4Cap > 0) {
+    v4Budget = sample
+  } else if (v6Cap > 0) {
+    v6Budget = sample
+  }
+
   // 按地址族分组：比例分母只用本族总量，避免 IPv6 /32 把 IPv4 比例稀释成 0
   for (const family of [4, 6] as const) {
     const group = parsed.filter((c) => c.family === family)
-    if (group.length === 0) continue
-    // 混合两族时各拿一半预算，保证总数≈sample；单族时拿全量
-    // 注意：必须先算布尔值再走三元——`sample / bool ? a : b` 会因 / 优先级高于 ?: 而恒为真
-    //
-    // ⚠️ 判「有没有另一族」必须看**权重非 0 的**条目：
-    // IPv6 权重表默认 0，公布段里的死 /48 会留在 parsed 里，
-    // 若按「存在即算」，v4 的预算会被一堆产不出候选的死段白白分走一半。
-    const otherFamilyUsable = parsed.some((c) => c.family !== family && weightFn(c.cidr) > 0)
-    const familyBudget = Math.max(1, Math.round(otherFamilyUsable ? sample / 2 : sample))
+    const familyBudget = family === 4 ? v4Budget : v6Budget
+    if (group.length === 0 || familyBudget <= 0) continue
 
     // 可用率加权：
     //
@@ -696,14 +829,7 @@ export function expandCidrs(cidrs: string[], options: IpRangeOptions = {}): stri
     // 因此预算按「大小 × 可用率权重」分配，把候选集中到真正能用的网段。
     // 两族都走同一套权重逻辑（v6 查 IPV6_PREFIX_WEIGHTS，默认 0），
     // 差别只在默认值：v4 默认 0.2（宁可多采），v6 默认 0（没实测过的一律不采）。
-    const effectiveSize = (c: ParsedCidr): bigint => {
-      const raw = weightFn(c.cidr)
-      // 中性采样：权重表只用来区分「完全不可达（0）」与「其它（1）」
-      const weight = neutral ? (raw > 0 ? 1 : 0) : raw
-      if (weight <= 0) return 0n // 权重 0 的网段直接排除
-      const scaled = Number(c.size) * weight
-      return scaled >= 1 ? BigInt(Math.floor(scaled)) : 0n
-    }
+    const effectiveSize = effectiveSizeOf
 
     const rawTotal = group.reduce((sum, c) => sum + effectiveSize(c), 0n)
     // 全部网段权重为 0（极端情况）

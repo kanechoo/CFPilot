@@ -21,10 +21,11 @@
  * 轻量校验失败的候选仍保留（带上 `tcpOk/tlsOk=false`），Phase 4 取样时会过滤。
  * 物理删掉的话，下一轮采集又会把它捡回来再测一遍，白烧一轮连接预算。
  */
-import { Socket } from 'node:net'
+import { isIP, Socket } from 'node:net'
 import { loadConfig } from '../menu/store'
 import { probeTlsHandshake } from '../scan/true-probe'
 import {
+  isCloudflareEntryIp,
   normalizeCandidateKey,
   parsePool,
   readPoolRaw,
@@ -83,8 +84,7 @@ async function defaultTlsProbe(
   timeoutMs: number
 ): Promise<{ ok: boolean; tlsMs: number }> {
   const r = await probeTlsHandshake(ip, port, host, timeoutMs)
-  // ⚠️ 别只看 tlsMs：失败时 true-probe 返回的也是正的耗时，靠 error 字段区分
-  return { ok: !r.error, tlsMs: r.tlsMs }
+  return { ok: !r.error && r.tlsMs >= 0, tlsMs: r.tlsMs }
 }
 
 function needsCheck(key: string, now: number, existing: ExternalPool): boolean {
@@ -114,13 +114,26 @@ export async function lightCheckCandidates(
 
   const pool = parsePool(readPoolRaw())
   const out = inputs.map((i) => ({ ...i }))
-  // 只挑「新发现 / lightCheck 已过期」的候选，且整轮有硬上限
-  const pending: number[] = []
-  for (let i = 0; i < out.length && pending.length < max; i++) {
+  // 只挑「新发现 / lightCheck 已过期」且属于 CF 官方段（或域名）的唯一候选，整轮共享硬上限：
+  // 非 CF 字面量 IP 绝不发起探测，也不消耗 maxPerSync 名额（留给 upsertCandidates 统一拒绝）。
+  const indicesByKey = new Map<string, number[]>()
+  const pendingKeys: string[] = []
+  for (let i = 0; i < out.length; i++) {
     const input = out[i]!
-    const key = normalizeCandidateKey(input.ip, input.port ?? 443)
+    const clean = input.ip.trim()
+    const key = normalizeCandidateKey(clean, input.port ?? 443)
     if (!key) continue // 非法 IP 交给 upsertCandidates 统一拒绝
-    if (needsCheck(key, now, pool)) pending.push(i)
+    const family = isIP(clean)
+    if ((family === 4 || family === 6) && !isCloudflareEntryIp(clean)) continue
+    if (!needsCheck(key, now, pool)) continue
+    const existing = indicesByKey.get(key)
+    if (existing) {
+      existing.push(i)
+      continue
+    }
+    if (pendingKeys.length >= max) continue
+    indicesByKey.set(key, [i])
+    pendingKeys.push(key)
   }
 
   const deadline = Date.now() + totalTimeout
@@ -129,14 +142,16 @@ export async function lightCheckCandidates(
     for (;;) {
       if (Date.now() >= deadline) return
       const idx = cursor++
-      if (idx >= pending.length) return
-      const input = out[pending[idx]!]!
-      const port = input.port ?? 443
-      const tcpOk = await tcpProbe(input.ip, port, connectTimeout)
+      if (idx >= pendingKeys.length) return
+      const key = pendingKeys[idx]!
+      const group = indicesByKey.get(key)!
+      const sample = out[group[0]!]!
+      const port = sample.port ?? 443
+      const tcpOk = await tcpProbe(sample.ip, port, connectTimeout)
       let tlsOk = false
       let tlsMs = 0
       if (tcpOk) {
-        const tls = await tlsProbe(input.ip, port, sni, connectTimeout)
+        const tls = await tlsProbe(sample.ip, port, sni, connectTimeout)
         tlsOk = tls.ok
         tlsMs = tls.tlsMs
       }
@@ -147,9 +162,11 @@ export async function lightCheckCandidates(
         ...(tlsOk && tlsMs > 0 ? { tlsMs } : {}),
         at: now,
       }
-      input.lightCheck = check
+      for (const itemIdx of group) {
+        out[itemIdx]!.lightCheck = { ...check }
+      }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(concurrency, pending.length) }, worker))
+  await Promise.all(Array.from({ length: Math.min(concurrency, pendingKeys.length) }, worker))
   return out
 }

@@ -5,7 +5,7 @@
  * 两边的常量、公式与步骤必须一一对应 —— 常量不同会让同一个档案在两端
  * 得出不同的网段权重，历史就失去意义。
  */
-import { IPV6_ACTIVE_PREFIXES, cidrWeight, makeWeightFn, parseCidr } from './ip-ranges'
+import { IPV6_ACTIVE_PREFIXES, cidrWeight, ipv6Prefix48, makeWeightFn, parseCidr, randomBigInt } from './ip-ranges'
 import type { ProfileStoreDocument, SamplingCandidate } from './network-profile'
 
 /**
@@ -152,14 +152,28 @@ export function adaptivePool(
     (family === 4 ? options?.profileIds?.v4 : options?.profileIds?.v6) ?? profileId
 
   // ---- v6 活跃 /48 预解析（只对已知活跃段建桶，理由见下面的分支注释）----
-  const activeV6: Array<{ base: bigint; prefix: string }> = []
+  // 键统一规范化为 networkBucket 形式（h1:h2:h3::/48），避免 `2606:4700::/48` 与
+  // `2606:4700:0::/48` 形成重复桶，同时保证历史观测键逐字节对齐。
+  const activeV6: Array<{ base: bigint; size: bigint; prefix: string; weightKey: string; family48: bigint }> = []
   const seenV6 = new Set<string>()
   for (const cidr of [...IPV6_ACTIVE_PREFIXES, ...Object.keys(options?.extraWeights ?? {})]) {
-    if (seenV6.has(cidr)) continue
     const parsed = parseCidr(cidr)
     if (!parsed || parsed.family !== 6) continue
-    seenV6.add(cidr)
-    activeV6.push({ base: parsed.base, prefix: cidr })
+    const canonical48 = ipv6Prefix48(cidr)
+    if (!canonical48) continue
+    const parsed48 = parseCidr(canonical48)
+    if (!parsed48) continue
+    const isFiner = parsed.prefix > 48
+    const dedupeKey = isFiner ? `${parsed.base}/${parsed.prefix}` : canonical48
+    if (seenV6.has(dedupeKey)) continue
+    seenV6.add(dedupeKey)
+    activeV6.push({
+      base: isFiner ? parsed.base : parsed48.base,
+      size: isFiner ? parsed.size : 1n << 80n,
+      prefix: canonical48,
+      weightKey: isFiner ? cidr.trim() : canonical48,
+      family48: parsed48.base,
+    })
   }
 
   type Bucket = {
@@ -194,11 +208,11 @@ export function adaptivePool(
       // 新的活跃段只能由「域名 AAAA」与「人工复测后的静态表」引入。
       for (const active of activeV6) {
         const overlapStart = active.base > range.start ? active.base : range.start
-        const activeEnd = active.base + (1n << 80n)
+        const activeEnd = active.base + active.size
         const overlapEnd = activeEnd < range.end ? activeEnd : range.end
         if (overlapStart >= overlapEnd) continue
         const size = overlapEnd - overlapStart
-        const staticWeight = weightFn(active.prefix)
+        const staticWeight = weightFn(active.weightKey)
         if (staticWeight <= 0 && !includeZero) continue
         const observation = bucketObservation(active.prefix, 6, store, profileIdFor(6), now, halfLife)
         const weight = neutral && staticWeight > 0 ? 1 : effectiveSegmentWeight(staticWeight, observation)
@@ -214,7 +228,7 @@ export function adaptivePool(
           capacity: Math.max(0, capacity),
           used: 0,
           usedOffsets: new Set<bigint>(),
-          family24: active.base,
+          family24: active.family48,
           obsPrefix: active.prefix,
         })
       }
@@ -316,12 +330,13 @@ export function adaptivePool(
       let address: bigint | undefined
       const bucketSize = bucket.end - bucket.start
       if (bucketSize <= ENUMERABLE_BUCKET_SIZE) {
-        // 小桶（IPv4 的 /24 及更细）：枚举全部可用地址后打乱，依次取用。
+        // 小桶（IPv4 的 /24 及更细、或窄 IPv6 段）：枚举全部可用地址后打乱，依次取用。
+        // 注意：只有 IPv4 需要跳过 .0 / .255（网络号/广播号），IPv6 没有该概念。
         if (!bucket.order) {
           const order: bigint[] = []
           for (let offset = 0n; offset < bucketSize; offset++) {
             const candidate = bucket.start + offset
-            if (bucketSize > 2n && (candidate % 256n === 0n || candidate % 256n === 255n)) continue
+            if (bucket.family === 4 && bucketSize > 2n && (candidate % 256n === 0n || candidate % 256n === 255n)) continue
             order.push(candidate)
           }
           for (let index = order.length - 1; index > 0; index--) {
@@ -331,20 +346,24 @@ export function adaptivePool(
             order[other] = swap
           }
           bucket.order = order
+          bucket.capacity = order.length
         }
         address = bucket.order[bucket.used]
       } else {
         // 大桶（IPv6 段动辄 2^80 个地址）：**只能随机取**，
-        // 枚举会把内存吃光（实测直接把进程撑到 OOM）。
-        const span = Number(bucketSize > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : bucketSize)
+        // 使用纯 BigInt 均匀随机偏移，覆盖完整 80 位主机空间，避免被 2^53-1 钳制坍缩进单个 /75。
         for (let attempt = 0; attempt < 64 && address === undefined; attempt++) {
-          const offset = BigInt(Math.floor(random() * span))
+          const offset = randomBigInt(bucketSize, random)
           if (bucket.usedOffsets.has(offset)) continue
           bucket.usedOffsets.add(offset)
           address = bucket.start + offset
         }
       }
-      if (address === undefined) break
+      if (address === undefined) {
+        // 当前桶耗尽或碰撞打满：仅标记该桶用尽并继续抽其它桶，不能中断整池抽取。
+        bucket.used = bucket.capacity
+        continue
+      }
       bucket.used++
       const prefixKey = `${bucket.family}:${bucket.family24}`
       byPrefix.set(prefixKey, (byPrefix.get(prefixKey) ?? 0) + 1)
@@ -357,13 +376,40 @@ export function adaptivePool(
   //
   // v6 桶的容量是 2^80（钳到 1e9），v4 的 /24 桶只有 254 ——
   // 抽取权重是「剩余容量 × 权重」，共池时 v6 会吃掉几乎全部候选。
-  // 分族预算的口径与 `expandCidrs` 一致：两族都有时各拿 `round(count / 2)`。
+  // 分族预算精确切分（ceil / floor），不超发 1 条；单族稀少时把缺口回补给另一族。
   const v4Pool = buckets.filter((bucket) => bucket.family === 4)
   const v6Pool = buckets.filter((bucket) => bucket.family === 6)
   if (v4Pool.length === 0) return extract(v6Pool, count)
   if (v6Pool.length === 0) return extract(v4Pool, count)
-  const half = Math.max(1, Math.round(count / 2))
-  return [...extract(v4Pool, half), ...extract(v6Pool, Math.max(1, Math.round(count / 2)))]
+  const poolCap = (p: Bucket[]): number => {
+    let total = 0
+    for (const b of p) {
+      if (!includeZero && b.weight <= 0) continue
+      total += b.capacity
+      if (total >= count) return count
+    }
+    return total
+  }
+  const v4Cap = poolCap(v4Pool)
+  const v6Cap = poolCap(v6Pool)
+  let v4Quota = Math.ceil(count / 2)
+  let v6Quota = count - v4Quota
+  if (v4Cap < v4Quota) {
+    v6Quota = Math.min(v6Cap, v6Quota + (v4Quota - v4Cap))
+    v4Quota = v4Cap
+  }
+  if (v6Cap < v6Quota) {
+    v4Quota = Math.min(v4Cap, v4Quota + (v6Quota - v6Cap))
+    v6Quota = v6Cap
+  }
+  const v4Picked = extract(v4Pool, v4Quota)
+  const v6Picked = extract(v6Pool, v6Quota)
+  const shortfall = count - v4Picked.length - v6Picked.length
+  if (shortfall > 0) {
+    if (v4Picked.length < v4Quota) v6Picked.push(...extract(v6Pool, shortfall))
+    else if (v6Picked.length < v6Quota) v4Picked.push(...extract(v4Pool, shortfall))
+  }
+  return [...v4Picked, ...v6Picked]
 }
 
 /**

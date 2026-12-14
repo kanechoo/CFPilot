@@ -177,6 +177,8 @@ export async function fetchLatestVersionWithoutApi(timeoutMs: number): Promise<s
  */
 export function versionFromReleaseUrl(url: string): string {
   if (!url) return ''
-  const m = url.match(/\/releases\/(?:tag|download)\/v?([0-9]+(?:\.[0-9]+)*)/i)
+  const m = url.match(
+    /\/releases\/(?:tag|download)\/v?([0-9]+(?:\.[0-9]+)*(?:-[0-9A-Za-z.-]+)?)(?:[/?#]|$)/i
+  )
   return m ? m[1]! : ''
 }

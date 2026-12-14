@@ -75,9 +75,13 @@ export function parseVersion(input: string): ParsedVersion | null {
   if (rest === '') {
     // 无后缀：正式版
   } else if (rest.startsWith('-')) {
-    const pre = rest.slice(1)
+    // 按 SemVer 规范：`-prerelease+build` 的构建元数据必须先剥离，不参与优先级比较
+    const plus = rest.indexOf('+')
+    const pre = plus >= 0 ? rest.slice(1, plus) : rest.slice(1)
     if (!pre) return null
+    if (plus >= 0 && rest.slice(plus + 1) === '') return null
     prerelease = pre.split('.')
+    if (prerelease.some((id) => id === '')) return null
   } else if (rest.startsWith('+')) {
     // 构建元数据：按 semver 规范忽略（不影响优先级）
   } else {

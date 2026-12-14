@@ -46,11 +46,11 @@ interface CompareSide {
 }
 
 /** 取中位数；空数组返回 0。 */
-function median(values: number[]): number {
+export function median(values: number[]): number {
   if (values.length === 0) return 0
   const sorted = [...values].sort((a, b) => a - b)
   const mid = sorted.length >> 1
-  return sorted.length % 2 === 1 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2)
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2
 }
 
 /** 通过率：`n / total`，total 为 0 时返回 0。 */
@@ -130,7 +130,7 @@ function sideColumn(side: CompareSide): {
     tls: `${s.stats.tlsOk} (${pct(rate(s.stats.tlsOk, n))})`,
     ws: `${s.stats.wsOk} (${pct(rate(s.stats.wsOk, n))})`,
     entries: String(s.entries.length),
-    tlsMedian: s.entries.length > 0 ? String(median(s.entries.map((e) => e.tlsMs))) : '—',
+    tlsMedian: s.entries.length > 0 ? String(Math.round(median(s.entries.map((e) => e.tlsMs)))) : '—',
     speedMedian: speeds.length > 0 ? median(speeds).toFixed(2) : '—',
     colos: coloBreakdown(s.entries),
     elapsed: (s.stats.elapsedMs / 1000).toFixed(1),
@@ -277,7 +277,7 @@ function serializeSide(side: CompareSide): Record<string, unknown> {
     wsOk: s.stats.wsOk,
     verified: s.stats.verified,
     entries: s.entries.length,
-    tlsMedianMs: s.entries.length > 0 ? median(s.entries.map((e) => e.tlsMs)) : 0,
+    tlsMedianMs: s.entries.length > 0 ? Math.round(median(s.entries.map((e) => e.tlsMs))) : 0,
     speedMedianMBps: speeds.length > 0 ? median(speeds) : 0,
     colos: Object.fromEntries(
       [...s.entries.reduce((m, e) => m.set(e.colo || 'UNK', (m.get(e.colo || 'UNK') ?? 0) + 1), new Map<string, number>())]

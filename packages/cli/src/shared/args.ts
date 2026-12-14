@@ -61,8 +61,11 @@ export function flagString(args: ParsedArgs, key: string, fallback = ''): string
 export function flagNumber(args: ParsedArgs, key: string, fallback: number): number {
   const value = args.flags[key]
   if (typeof value === 'string') {
-    const n = Number(value)
-    if (Number.isFinite(n)) return n
+    const trimmed = value.trim()
+    if (trimmed !== '') {
+      const n = Number(trimmed)
+      if (Number.isFinite(n)) return n
+    }
   }
   return fallback
 }

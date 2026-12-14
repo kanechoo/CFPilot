@@ -77,7 +77,7 @@ async function resolveWorker(
   if (domain && !explicit) {
     const domains = await client.listWorkerDomains(opts.accountId).catch(() => [] as WorkerDomain[])
     const hit = domains.find((item) => item.hostname.toLowerCase() === domain)
-    if (hit?.service) workers = scripts.filter((name) => name === hit.service)
+    workers = hit?.service ? scripts.filter((name) => name === hit.service) : []
   }
   if (workers.length === 0) {
     throw new Error(`找不到目标 Worker：${explicit || opts.domain || '（未指定）'}`)
@@ -113,13 +113,15 @@ async function d1References(
 ): Promise<string[]> {
   const scripts = await client.listScripts(opts.accountId)
   const refs: string[] = []
-  for (const name of scripts.slice(0, 100)) {
+  for (const name of scripts) {
     // 删 Worker 时它自己的绑定会随 Worker 一起消失，可以忽略；保留 Worker 时
     // 必须把它算进引用，避免 --keep-worker 把仍在使用的库删掉。
     if (name === targetWorker && !opts.keepWorker) continue
     try {
       const settings = await client.getScriptSettings(opts.accountId, name)
-      if (readD1BindingID(settingsBindings(settings)) === d1Uuid) refs.push(name)
+      // 检查所有 D1 绑定（不限于绑定名 DB），防止其它 Worker 以自定义绑定名引用同一库时被误删
+      const bindsTarget = settingsBindings(settings).some((b) => b.type === 'd1' && b.id === d1Uuid)
+      if (bindsTarget) refs.push(name)
     } catch {
       // 读不到 settings 就不冒险删库。
       refs.push(`${name}（无法读取绑定）`)
@@ -136,10 +138,17 @@ export async function planEdgePrune(
   if (!isSafeMobihopName(workerName)) {
     throw new Error(`拒绝清理非 mobihop-* 名称：${workerName}`)
   }
+  const explicitD1Name = (opts.d1Name || '').trim()
+  if (explicitD1Name && !isSafeMobihopName(explicitD1Name)) {
+    throw new Error(`拒绝清理非 mobihop-* D1 数据库：${explicitD1Name}`)
+  }
   const domains = (await client.listWorkerDomains(opts.accountId).catch(() => [] as WorkerDomain[]))
     .filter((item) => item.service === workerName)
     .map((item) => ({ id: item.id, hostname: item.hostname }))
   const db = await findD1(client, opts, bindings)
+  if (db && opts.deleteD1 && !isSafeMobihopName(db.name)) {
+    throw new Error(`拒绝清理非 mobihop-* D1 数据库：${db.name}`)
+  }
   const pagesProject = (opts.pagesProject || `${workerName}-dashboard`).trim()
   if (!isSafeMobihopName(pagesProject)) {
     throw new Error(`拒绝清理非 mobihop-* Pages 项目：${pagesProject}`)

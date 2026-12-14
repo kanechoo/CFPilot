@@ -129,8 +129,9 @@ export function sampleFromPool(pool: ExternalPool, options: PoolSampleOptions = 
   const port = options.port ?? 443
   const isp: SourceIspPreference = options.isp ?? 'all'
   const candidates = eligible(pool, port, options.includeUnchecked !== false)
-  const v4 = candidates.filter((c) => c.ipVersion === 4)
+  // 与 Go 版 SampleFromPoolIsp 口径一致：域名候选（ipVersion === 0）并入 v4 配额组，避免被丢弃
   const v6 = candidates.filter((c) => c.ipVersion === 6)
+  const v4 = candidates.filter((c) => c.ipVersion !== 6)
 
   /**
    * 候选对当前线路的偏好名次：0 = 同运营商源，1 = 通用源，2 = 其它运营商源。
@@ -188,7 +189,7 @@ export function sampleFromPool(pool: ExternalPool, options: PoolSampleOptions = 
     keys: picked.map((c) => c.key),
     family: v4.length > 0 && v6.length > 0 ? 'both' : v6.length > 0 ? 'v6' : 'v4',
     counts: {
-      v4: picked.filter((c) => c.ipVersion === 4).length,
+      v4: picked.filter((c) => c.ipVersion !== 6).length,
       v6: picked.filter((c) => c.ipVersion === 6).length,
     },
     totalEligible: candidates.length,

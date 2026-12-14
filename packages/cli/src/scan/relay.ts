@@ -66,12 +66,19 @@ function uuidToBytes(uuid: string): Uint8Array {
   return out
 }
 
+/** 校验严格 IPv4 字面量（每段 0..255，拒绝 999.1.1.1 之类超界八位组）。 */
+export function isValidIpv4(ip: string): boolean {
+  const parts = ip.split('.')
+  if (parts.length !== 4) return false
+  return parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)
+}
+
 /** IPv4 字面量 → VLESS 的 ATYP=1 地址 */
 function ipv4Address(ip: string): Uint8Array {
-  const parts = ip.split('.').map((p) => Number(p))
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+  if (!isValidIpv4(ip)) {
     throw new Error(`不是合法的 IPv4：${ip}`)
   }
+  const parts = ip.split('.').map((p) => Number(p))
   const out = new Uint8Array(5)
   out[0] = 0x01
   out.set(parts, 1)
@@ -128,11 +135,65 @@ function createDuplex(ws: WebSocket): { duplex: Duplex; push: (buf: Buffer | nul
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`${label}超时（${ms}ms）`)), ms)),
-  ])
+/** 在隧道 Duplex 上做带严格超时与清理的 TLS 握手（超时必清定时器并销毁在途 TLSSocket）。 */
+export function connectTlsOverTunnel(
+  duplex: Duplex,
+  servername: string,
+  timeoutMs: number
+): Promise<tls.TLSSocket> {
+  return new Promise<tls.TLSSocket>((resolve, reject) => {
+    let settled = false
+    let tlsSocket: tls.TLSSocket | undefined
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try {
+        tlsSocket?.destroy()
+      } catch {
+        /* 已关闭 */
+      }
+      try {
+        duplex.destroy()
+      } catch {
+        /* 已关闭 */
+      }
+      reject(new Error(`TLS 握手超时（${timeoutMs}ms）`))
+    }, timeoutMs)
+
+    tlsSocket = tls.connect(
+      {
+        socket: duplex,
+        servername,
+        // 默认校验：证书链 + 主机名（servername 就是我们的域名）。
+        // 这一条通过，就等于证明「这个候选确实把 SNI=目标域名 转到了 CF」。
+        rejectUnauthorized: true,
+      },
+      () => {
+        if (settled) {
+          try {
+            tlsSocket?.destroy()
+          } catch {
+            /* 已关闭 */
+          }
+          return
+        }
+        settled = true
+        clearTimeout(timer)
+        resolve(tlsSocket!)
+      }
+    )
+    tlsSocket.on('error', (err) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try {
+        tlsSocket?.destroy()
+      } catch {
+        /* 已关闭 */
+      }
+      reject(err)
+    })
+  })
 }
 
 /** 打开隧道并等到协议响应头；顺带把紧跟其后的负载塞回流里 */
@@ -142,7 +203,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
  * 第一条 WS 消息是 VLESS 响应头 `[版本, addons长度, ...addons]`，
  * **必须剥掉**：它之后的字节（可能是服务端首帧）属于隧道流。
  */
-function openTunnel(
+export function openTunnel(
   wsUrl: string,
   uuid: string,
   ip: string,
@@ -150,6 +211,14 @@ function openTunnel(
   timeoutMs: number
 ): Promise<{ ws: WebSocket; duplex: Duplex; tunnelMs: number; first: { first: Buffer } }> {
   return new Promise((resolve, reject) => {
+    // 先校验并构造 VLESS 握手包：避免在 async open 事件回调里同步抛错击穿进程
+    let hello: Uint8Array
+    try {
+      hello = buildVlessHello(uuid, ip, port)
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)))
+      return
+    }
     const started = Date.now()
     const ws = new WebSocket(wsUrl)
     ws.binaryType = 'arraybuffer'
@@ -169,7 +238,19 @@ function openTunnel(
     }, timeoutMs)
 
     ws.addEventListener('open', () => {
-      ws.send(buildVlessHello(uuid, ip, port))
+      try {
+        ws.send(hello)
+      } catch (err) {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        try {
+          ws.close()
+        } catch {
+          /* 已关闭 */
+        }
+        reject(err instanceof Error ? err : new Error(String(err)))
+      }
     })
 
     ws.addEventListener('message', (ev: MessageEvent) => {
@@ -278,23 +359,7 @@ async function probeOne(
     out.tunnelMs = tunnel.tunnelMs
 
     const tlsStarted = Date.now()
-    socket = await withTimeout(
-      new Promise<tls.TLSSocket>((resolve, reject) => {
-        const s = tls.connect(
-          {
-            socket: tunnel.duplex,
-            servername: opts.host,
-            // 默认校验：证书链 + 主机名（servername 就是我们的域名）。
-            // 这一条通过，就等于证明「这个候选确实把 SNI=我们的域名 转到了 CF」。
-            rejectUnauthorized: true,
-          },
-          () => resolve(s)
-        )
-        s.once('error', reject)
-      }),
-      timeoutMs,
-      'TLS 握手'
-    )
+    socket = await connectTlsOverTunnel(tunnel.duplex, opts.host, timeoutMs)
     out.tlsMs = Date.now() - tlsStarted
 
     const httpStarted = Date.now()
@@ -501,18 +566,7 @@ async function verifyOne(
   try {
     const tunnel = await openTunnel(opts.wsUrl, opts.uuid, ip, 443, timeoutMs)
     ws = tunnel.ws
-    socket = await new Promise<tls.TLSSocket>((resolve, reject) => {
-      const s = tls.connect(
-        {
-          socket: tunnel.duplex,
-          servername: verifyHost,
-          // 校验网址是公网站点：证书链 + 主机名照常校验
-          rejectUnauthorized: true,
-        },
-        () => resolve(s)
-      )
-      s.once('error', reject)
-    })
+    socket = await connectTlsOverTunnel(tunnel.duplex, verifyHost, timeoutMs)
     socket.write(
       `POST / HTTP/1.1\r\nHost: ${verifyHost}\r\nContent-Length: 0\r\nUser-Agent: cfpilot-relay-verify\r\nConnection: close\r\n\r\n`
     )
@@ -593,9 +647,9 @@ export async function runRelayCommand(args: ParsedArgs): Promise<void> {
         ? await readIpUrl(url)
         : readBuiltinRelayCandidates()
     rawCount = raw.length
-    // 反代入口是「明文 TCP + 按 SNI 转发」，端口固定 443，只接受 IPv4 ——
-    // IPv6 候选在这里没有意义，直接排除并在下面报告跳过条数。
-    ips = raw.filter((ip) => /^\d{1,3}(\.\d{1,3}){3}$/.test(ip))
+    // 反代入口是「明文 TCP + 按 SNI 转发」，端口固定 443，只接受合法 IPv4 ——
+    // IPv6 或非法八位组（如 999.1.1.1）直接排除并在下面报告跳过条数。
+    ips = raw.filter(isValidIpv4)
   } catch (err) {
     process.stderr.write(`✗ 读取候选失败：${err instanceof Error ? err.message : String(err)}\n`)
     process.exit(1)

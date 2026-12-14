@@ -627,10 +627,12 @@ export async function runScan(options: ScanOptions): Promise<ScanSummary> {
 
   const transport: 'ws' | 'xhttp' | 'both' = options.probeTransport ?? 'ws'
   const xhttpPath = (options.xhttpPath?.trim() || '/xhttp').replace(/\/+$/, '') || '/xhttp'
+  const isTlsOk = (r: TlsProbeResult): boolean => !r.error && r.tlsMs >= 0
   report({ type: 'stage', stage: 1, name: 'TLS 握手筛选', total: tlsInput.length })
   let tlsDone = 0
   const tlsResults = await poolAdaptive(tlsInput, tlsConcurrency, async (item) => {
-    // TLS 探测的「成功」判定是 tlsMs > 0（它没有 ok 字段）
+    // TLS 探测的「成功」判定是 !error && tlsMs >= 0（失败时 probeTlsHandshake 返回 tlsMs = -1，
+    // 而本机/极快链路可能测出 0ms，所以不能用 tlsMs > 0）。
     // 超时不重试：TLS 握手超时说明这个 IP 在当前网络下就是不可用，
     // 再试一次也是同样的结果，却要让并发槽位多占 4 秒。
     // 只有「连接被重置」这类偶发错误才值得重试。
@@ -639,7 +641,7 @@ export async function runScan(options: ScanOptions): Promise<ScanSummary> {
       await withRetry<TlsProbeResult>(
         retries,
         () => probeTlsHandshake(item.ip, options.port, options.host, tlsTimeoutMs, alpn),
-        (r) => r.tlsMs > 0,
+        (r) => isTlsOk(r),
         (r) => !isTimeoutError(r.error)
       )
     let probe: TlsProbeResult
@@ -647,14 +649,15 @@ export async function runScan(options: ScanOptions): Promise<ScanSummary> {
       probe = await doProbe('h2')
     } else if (transport === 'both') {
       const h1 = await doProbe('http/1.1')
-      if (h1.tlsMs <= 0) probe = h1
+      if (!isTlsOk(h1)) probe = h1
       else {
         const h2 = await doProbe('h2')
-        probe = h2.tlsMs <= 0 ? h2 : { ...h2, tlsMs: Math.max(h1.tlsMs, h2.tlsMs), alpn: 'both' }
+        probe = !isTlsOk(h2) ? h2 : { ...h2, tlsMs: Math.max(h1.tlsMs, h2.tlsMs), alpn: 'both' }
       }
     } else {
       probe = await doProbe('http/1.1')
     }
+    const tlsPassed = isTlsOk(probe)
     tlsDone++
     if (tlsDone % 200 === 0 || tlsDone === tlsInput.length) {
       report({
@@ -662,17 +665,17 @@ export async function runScan(options: ScanOptions): Promise<ScanSummary> {
         stage: 1,
         done: tlsDone,
         total: tlsInput.length,
-        message: `TLS 握手 ${tlsDone}/${tlsInput.length}${probe.tlsMs > 0 ? ` ${probe.tlsMs}ms` : ' ✗'}`,
+        message: `TLS 握手 ${tlsDone}/${tlsInput.length}${tlsPassed ? ` ${probe.tlsMs}ms` : ' ✗'}`,
       })
     }
-    options.onObservation?.({ ip: item.ip, ok: probe.tlsMs > 0, stage: 'tls', latencyMs: probe.tlsMs, error: probe.error })
-    return { ...item, tls: probe }
+    options.onObservation?.({ ip: item.ip, ok: tlsPassed, stage: 'tls', latencyMs: probe.tlsMs, error: probe.error })
+    return { ...item, ok: tlsPassed, tls: probe }
   })
 
   const failures: FailureBreakdown = {}
-  const tlsOk = tlsResults.filter((r) => r.tls.tlsMs > 0)
+  const tlsOk = tlsResults.filter((r) => isTlsOk(r.tls))
   for (const item of tlsResults) {
-    if (item.tls.tlsMs > 0) continue
+    if (isTlsOk(item.tls)) continue
     countFailure(failures, 'tls', item.tls.error)
   }
 
@@ -737,7 +740,13 @@ export async function runScan(options: ScanOptions): Promise<ScanSummary> {
         }
         probeDone++
         if (result.pongVerified) verifiedCount++
-        if (hasCountryFilter && result.ok && countryFilter.includes(countryOfColo(result.colo || ''))) {
+        const wsPassed = strictProbe ? (result.ok && result.pongVerified === true) : result.ok
+        if (
+          hasCountryFilter &&
+          wsPassed &&
+          pathOk !== false &&
+          countryFilter.includes(countryOfColo(result.colo || ''))
+        ) {
           matchedCount++
         }
         report({
@@ -859,6 +868,7 @@ export async function runScan(options: ScanOptions): Promise<ScanSummary> {
   }
   if (needWs && tunnelCredential && realWsPath) {
     const candidates = tunnelOk.slice(0, speedLimit)
+    let wsTunnelDone = 0
     const verified = await pool(candidates, 4, async (item) => {
       const result = await verifyTunnel({
         ip: item.ip,
@@ -871,22 +881,25 @@ export async function runScan(options: ScanOptions): Promise<ScanSummary> {
         targetPort: options.verifyTargetPort,
       })
       if (!result.ok) tunnelFailed++
+      wsTunnelDone++
       report({
         type: 'progress',
         stage: 2,
-        done: candidates.length,
+        done: wsTunnelDone,
         total: candidates.length,
-        message: `真实隧道校验 ${result.ok ? '✓' : '✗ ' + (result.error ?? '')}`,
+        message: `真实隧道校验 ${wsTunnelDone}/${candidates.length} ${result.ok ? '✓' : '✗ ' + (result.error ?? '')}`,
       })
       return { item, ok: result.ok }
     })
     const passed = new Set(verified.filter((v) => v.ok).map((v) => v.item.ip))
+    const prevTunnelOk = tunnelOk
     tunnelOk = tunnelOk.filter((item) => passed.has(item.ip))
-    if (tunnelOk.length === 0) tunnelOk = wsOk // 全失败时退回阶段二结果，避免直接空结果
+    if (tunnelOk.length === 0 && prevTunnelOk.length > 0) tunnelOk = prevTunnelOk // 全失败时退回阶段二结果，避免直接空结果
   }
   // XHTTP 真隧道（VLESS/XHTTP 需要 uuid；Trojan 无 XHTTP 入站，跳过）
   if (needXhttp && options.uuid) {
     const candidates = tunnelOk.slice(0, speedLimit)
+    let xTunnelDone = 0
     const verified = await pool(candidates, 4, async (item) => {
       const result = await verifyXhttpTunnel({
         ip: item.ip,
@@ -898,22 +911,23 @@ export async function runScan(options: ScanOptions): Promise<ScanSummary> {
         targetPort: options.verifyTargetPort,
       })
       if (!result.ok) tunnelFailed++
+      xTunnelDone++
       report({
         type: 'progress',
         stage: 2,
-        done: candidates.length,
+        done: xTunnelDone,
         total: candidates.length,
-        message: `XHTTP 隧道校验 ${result.ok ? '✓' : '✗ ' + (result.error ?? '')}`,
+        message: `XHTTP 隧道校验 ${xTunnelDone}/${candidates.length} ${result.ok ? '✓' : '✗ ' + (result.error ?? '')}`,
       })
       return { item, ok: result.ok }
     })
     const passed = new Set(verified.filter((v) => v.ok).map((v) => v.item.ip))
-    const before = tunnelOk.length
+    const prevTunnelOk = tunnelOk
     tunnelOk = tunnelOk.filter((item) => passed.has(item.ip))
-    if (tunnelOk.length === 0 && before > 0) tunnelOk = wsOk
+    if (tunnelOk.length === 0 && prevTunnelOk.length > 0) tunnelOk = prevTunnelOk
   }
 
-  // ---- 国家 / 地区过滤（可选，作用于已识别机房的候选）----
+  // ---- 国家 / 地区过滤（可选，作用于已识别机房且通过真实隧道校验的候选）----
   //
   // 为什么放在这里：机房（colo）只有 101 握手响应里才有，TCP / TLS 阶段无从得知。
   //
@@ -921,20 +935,20 @@ export async function runScan(options: ScanOptions): Promise<ScanSummary> {
   // 旧行为是「筛不到就忽略筛选、返回全部」—— 用户以为只要了 JP，
   // 实际拿到的是全球节点，只在进度行里留一句提示，极易看漏。
   // 现在明确告知「已放宽为全量」，并在结果里标记筛选未生效。
-  let wsFiltered = wsOk
+  let wsFiltered = tunnelOk
   let appliedCountries: string[] = []
   let countryFilterNoMatch = false
-  if (hasCountryFilter && wsOk.length > 0) {
-    const matched = wsOk.filter((r) => countryFilter.includes(countryOfColo(r.colo || r.probe?.colo || '')))
+  if (hasCountryFilter && tunnelOk.length > 0) {
+    const matched = tunnelOk.filter((r) => countryFilter.includes(countryOfColo(r.colo || r.probe?.colo || '')))
     if (matched.length > 0) {
       wsFiltered = matched
       appliedCountries = countryFilter
       report({
         type: 'progress',
         stage: 2,
-        done: wsOk.length,
-        total: wsOk.length,
-        message: `国家筛选 ${countryFilter.join('/')}：保留 ${matched.length}/${wsOk.length}，进入测速`,
+        done: tunnelOk.length,
+        total: tunnelOk.length,
+        message: `国家筛选 ${countryFilter.join('/')}：保留 ${matched.length}/${tunnelOk.length}，进入测速`,
       })
     } else {
       // 严格不放宽：0 命中时**不再返回其它地区的节点**。
@@ -943,7 +957,7 @@ export async function runScan(options: ScanOptions): Promise<ScanSummary> {
       // 让「本轮该地区没有可用 IP」一眼可见，由用户决定加大采样还是换地区。
       countryFilterNoMatch = true
       const coloCounts = new Map<string, number>()
-      for (const r of wsOk) {
+      for (const r of tunnelOk) {
         const colo = (r.colo || r.probe?.colo || 'UNK').toUpperCase()
         coloCounts.set(colo, (coloCounts.get(colo) ?? 0) + 1)
       }
@@ -955,12 +969,12 @@ export async function runScan(options: ScanOptions): Promise<ScanSummary> {
       report({
         type: 'progress',
         stage: 2,
-        done: wsOk.length,
-        total: wsOk.length,
-        message: `国家筛选 ${countryFilter.join('/')} 后 0 命中（${wsOk.length} 个可用节点，机房分布：${dist}），未放宽为其它地区`,
+        done: tunnelOk.length,
+        total: tunnelOk.length,
+        message: `国家筛选 ${countryFilter.join('/')} 后 0 命中（${tunnelOk.length} 个可用节点，机房分布：${dist}），未放宽为其它地区`,
       })
       throw new Error(
-        `所选地区本轮 0 命中：${wsOk.length} 个可用节点，机房分布：${dist}；均不在所选机房，未放宽为其它地区。` +
+        `所选地区本轮 0 命中：${tunnelOk.length} 个可用节点，机房分布：${dist}；均不在所选机房，未放宽为其它地区。` +
         `若机房分布与所选地区完全不重叠，通常是扫描出口被代理 / TUN 改变；请先将本程序设为直连或关闭 TUN 后重试。` +
         `否则可加大 --sample 或换一个地区重试`
       )
@@ -1170,38 +1184,50 @@ export async function runScan(options: ScanOptions): Promise<ScanSummary> {
         total: neighbors.length,
         message: `邻域扩样：从 ${entries.length} 个结果的 /24 取 ${neighbors.length} 个邻居再测一轮`,
       })
-      expanded = await runScan({
-        ...options,
-        candidates: neighbors,
-        expand: 0,
-        top: Math.min(top, neighbors.length),
-        unlock: false,
-        // 观测在合并 summary 时统一带出，避免同一 IP 记两次
-        onObservation: undefined,
-        onProgress: (event) => {
-          if (event.type === 'progress') {
-            report({ ...event, message: `邻域扩样 ${event.message ?? ''}`.trim() })
-          }
-        },
-      })
-      const merged = new Map<string, ScanEntry>()
-      for (const entry of entries) merged.set(entry.ip, entry)
-      for (const entry of expanded.entries) {
-        if (!merged.has(entry.ip)) merged.set(entry.ip, entry)
-      }
-      entries = pickWithDiversity(
-        [...merged.values()].sort((a, b) =>
-          options.skipSpeed
-            ? a.tlsMs - b.tlsMs || a.latency - b.latency
-            : b.speed - a.speed || a.tlsMs - b.tlsMs || a.latency - b.latency
-        ),
-        top
-      )
-      for (const [stage, counts] of Object.entries(expanded.stats.failures ?? {})) {
-        const into = (failures[stage] ??= {})
-        for (const [reason, count] of Object.entries(counts)) {
-          into[reason] = (into[reason] ?? 0) + count
+      try {
+        expanded = await runScan({
+          ...options,
+          candidates: neighbors,
+          expand: 0,
+          top: Math.min(top, neighbors.length),
+          unlock: false,
+          // 观测在合并 summary 时统一带出，避免同一 IP 记两次
+          onObservation: undefined,
+          onProgress: (event) => {
+            if (event.type === 'progress') {
+              report({ ...event, message: `邻域扩样 ${event.message ?? ''}`.trim() })
+            }
+          },
+        })
+        const merged = new Map<string, ScanEntry>()
+        for (const entry of entries) merged.set(entry.ip, entry)
+        for (const entry of expanded.entries) {
+          if (!merged.has(entry.ip)) merged.set(entry.ip, entry)
         }
+        entries = pickWithDiversity(
+          [...merged.values()].sort((a, b) =>
+            options.skipSpeed
+              ? a.tlsMs - b.tlsMs || a.latency - b.latency
+              : b.speed - a.speed || a.tlsMs - b.tlsMs || a.latency - b.latency
+          ),
+          top
+        )
+        for (const [stage, counts] of Object.entries(expanded.stats.failures ?? {})) {
+          const into = (failures[stage] ??= {})
+          for (const [reason, count] of Object.entries(counts)) {
+            into[reason] = (into[reason] ?? 0) + count
+          }
+        }
+      } catch (err) {
+        // 邻域扩样是增量补强：0 命中（如带国家筛选）或异常时不得销毁主扫描成果
+        expanded = null
+        report({
+          type: 'progress',
+          stage: 3,
+          done: neighbors.length,
+          total: neighbors.length,
+          message: `邻域扩样未命中（已保留主扫描 ${entries.length} 条结果）：${err instanceof Error ? err.message : String(err)}`,
+        })
       }
     }
   }
@@ -1261,7 +1287,7 @@ export async function runScan(options: ScanOptions): Promise<ScanSummary> {
   }
   // 阶段一之二：TLS 握手
   for (const item of tlsResults) {
-    observations.push({ ip: item.ip, ok: item.tls.tlsMs > 0, stage: 'tls', latencyMs: item.tls.tlsMs })
+    observations.push({ ip: item.ip, ok: isTlsOk(item.tls), stage: 'tls', latencyMs: item.tls.tlsMs })
   }
   // 阶段二：WS 101 + 内容校验
   for (const item of wsAll) {
@@ -1550,8 +1576,17 @@ export function pickWithDiversity<T extends { ip: string }>(ranked: readonly T[]
   const v6 = ranked.filter((item) => item.ip.includes(':'))
   if (v4.length === 0) return roundRobinBy(v6, top, bucketKeyV6)
   if (v6.length === 0) return roundRobinBy(v4, top, bucketKeyV4)
-  const half = Math.max(1, Math.round(top / 2))
-  return [...roundRobinBy(v4, half, bucketKeyV4), ...roundRobinBy(v6, Math.max(1, Math.round(top / 2)), bucketKeyV6)]
+  let v4Quota = Math.ceil(top / 2)
+  let v6Quota = top - v4Quota
+  if (v4.length < v4Quota) {
+    v6Quota += v4Quota - v4.length
+    v4Quota = v4.length
+  }
+  if (v6.length < v6Quota) {
+    v4Quota += v6Quota - v6.length
+    v6Quota = v6.length
+  }
+  return [...roundRobinBy(v4, v4Quota, bucketKeyV4), ...roundRobinBy(v6, v6Quota, bucketKeyV6)]
 }
 
 /** IPv4 分桶键：前两段（/16）。非字面量（优选域名）各自成桶，与旧行为一致。 */

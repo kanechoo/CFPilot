@@ -368,7 +368,7 @@ export async function resolveCandidatePlan(opts: CandidateOptions = {}): Promise
     v6Prefixes,
     v6Discovered: discovered,
     counts,
-    note: noteOverride ?? buildNote(choice, resolved, env, discovered),
+    note: noteOverride ?? buildNote(choice, resolved, env, discovered, v6Prefixes),
   }
 }
 
@@ -376,7 +376,8 @@ function buildNote(
   choice: FamilyChoice,
   resolved: IpFamily,
   env: IPv6EnvResult | null,
-  discovered: readonly string[]
+  discovered: readonly string[],
+  v6Prefixes?: readonly string[]
 ): string {
   if (choice === 'v4') return '按 IPv4 采样（用户指定）'
   if (resolved === 'v4') {
@@ -384,9 +385,10 @@ function buildNote(
     if (env === null) return '未发现任何可用的活跃 IPv6 前缀，已只用 IPv4 采样'
     return '按 IPv4 采样'
   }
+  const total = v6Prefixes ? v6Prefixes.length : new Set([...IPV6_ACTIVE_PREFIXES, ...discovered]).size
   const found = discovered.length > 0 ? `，其中 ${discovered.length} 个由域名 AAAA 发现` : ''
   const envPart = env ? `（${env.message}）` : ''
-  return `IPv6 参与采样：活跃前缀 ${IPV6_ACTIVE_PREFIXES.length + discovered.length} 个${found}${envPart}`
+  return `IPv6 参与采样：活跃前缀 ${total} 个${found}${envPart}`
 }
 
 /**

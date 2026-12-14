@@ -51,7 +51,7 @@ function objPort(v: unknown): number | null {
   return null
 }
 
-/** 把「带端口的 token」拆成 host + port；纯 host 返回 port=null。 */
+/** 把「带端口的 token」拆成 host + port；纯 host 返回 port=null（支持 IPv4 / [IPv6] / 域名）。 */
 function splitHostPort(token: string): ParsedCandidate | null {
   let t = token.trim()
   const hash = t.indexOf('#')
@@ -65,40 +65,46 @@ function splitHostPort(token: string): ParsedCandidate | null {
     const port = /^:\d{1,5}$/.test(rest) ? Number(rest.slice(1)) : null
     return { ip: host, port: port && port >= 1 && port <= 65535 ? port : null }
   }
-  const m = new RegExp(`^(${IPV4}):(\\d{1,5})$`).exec(t)
+  const m = new RegExp(`^(?:(${IPV4})|(${DOMAIN})):(\\d{1,5})$`).exec(t)
   if (m) {
-    const port = Number(m[2])
-    return { ip: m[1]!, port: port >= 1 && port <= 65535 ? port : null }
+    const host = m[1] ?? m[2]!
+    const port = Number(m[3])
+    return { ip: host, port: port >= 1 && port <= 65535 ? port : null }
   }
   return { ip: t, port: null }
 }
 
-/** 从原始文本里收集「host → port」映射（IP 与域名都认），只用于补回 readIpFile 丢掉的端口。 */
-function collectPorts(text: string): Map<string, number> {
-  const ports = new Map<string, number>()
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim()
-    if (!line || line.startsWith('#')) continue
-    // 显式 `host:port`（IPv4 / `[IPv6]` / 域名）
-    for (const m of line.matchAll(new RegExp(HOST_PORT, 'g'))) {
-      const host = m[1] ?? m[2] ?? m[3]
-      const port = Number(m[4])
-      if (host && port >= 1 && port <= 65535 && !ports.has(host)) ports.set(host, port)
-    }
-    // CSV 的 `IP,port` 形态（IP 列后面紧跟纯数字端口列）
-    if (line.includes(',')) {
-      const cols = line.split(',').map((c) => c.trim().replace(/^"|"$/g, '').replace(/#.*$/, '').trim())
-      for (let i = 0; i < cols.length - 1; i++) {
-        const host = cols[i]!
-        if (!new RegExp(`^(?:${IPV4}|\\[${IPV6}\\])$`).test(host)) continue
-        if (!/^\d{1,5}$/.test(cols[i + 1]!)) continue
-        const port = Number(cols[i + 1])
-        const clean = host.startsWith('[') ? host.slice(1, -1) : host
-        if (port >= 1 && port <= 65535 && !ports.has(clean)) ports.set(clean, port)
+/** 从单行原文里提取对应于 `host` 的显式端口（剥离 # 注释，避免注释里端口泄漏，并保留同 IP 多端口）。 */
+function extractLinePort(rawLine: string, host: string): number | null {
+  const line = rawLine.trim()
+  if (!line || line.startsWith('#')) return null
+  if (line.includes(',')) {
+    const cols = line
+      .split(',')
+      .map((c) => c.trim().replace(/^"|"$/g, '').replace(/#.*$/, '').trim())
+    for (let i = 0; i < cols.length; i++) {
+      const parsed = splitHostPort(cols[i]!)
+      if (!parsed || parsed.ip !== host) continue
+      if (parsed.port !== null) return parsed.port
+      const next = cols[i + 1]
+      if (next && /^\d{1,5}$/.test(next)) {
+        const port = Number(next)
+        if (port >= 1 && port <= 65535) return port
       }
+      return null
     }
+    return null
   }
-  return ports
+  const body = (line.split('#')[0] ?? '').trim()
+  if (!body) return null
+  const direct = splitHostPort(body)
+  if (direct && direct.ip === host && direct.port !== null) return direct.port
+  for (const m of body.matchAll(new RegExp(HOST_PORT, 'g'))) {
+    const matchedHost = m[1] ?? m[2] ?? m[3]
+    const port = Number(m[4])
+    if (matchedHost === host && port >= 1 && port <= 65535) return port
+  }
+  return null
 }
 
 function parseJson(text: string): ParsedCandidate[] | null {
@@ -150,9 +156,15 @@ export function parseSourcePayload(text: string): ParsedCandidate[] {
     const json = parseJson(trimmed)
     if (json !== null) return json
   }
-  const hosts = readIpFile(text)
-  const ports = collectPorts(text)
-  return hosts.map((ip) => ({ ip, port: ports.get(ip) ?? null }))
+  // 逐行复用 readIpFile 清洗，按本行原文提取端口：既不丢失同 IP 多端口，也不泄漏 # 注释里的端口
+  const out: ParsedCandidate[] = []
+  for (const rawLine of text.split(/\r?\n/)) {
+    const hosts = readIpFile(rawLine)
+    for (const ip of hosts) {
+      out.push({ ip, port: extractLinePort(rawLine, ip) })
+    }
+  }
+  return out
 }
 
 /** 转成池层输入。`source` 用数据源 id，合法性统一由 upsertCandidates 判定。 */

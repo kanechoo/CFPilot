@@ -15,6 +15,7 @@
  */
 import * as net from 'node:net'
 import { execFile } from 'node:child_process'
+import { parseCidr } from './ip-ranges'
 
 /** 常见的本地代理监听端口 */
 export const PROXY_PORTS: Array<{ port: number; name: string }> = [
@@ -164,15 +165,14 @@ export function isPublicAddress(ip: string): boolean {
     return isPublicAddress(lower.slice(7))
   }
 
-  // IPv6：只放行全局单播 2000::/3（即首字节 0x20~0x3f）
-  const groups = lower.split(':')
-  if (groups.length < 3) return false
-  const first = groups[0]!
-  if (!/^[0-9a-f]{1,4}$/.test(first)) return false
-  const firstByte = Number.parseInt(first.slice(0, 2).padEnd(2, '0'), 16)
-  if (firstByte < 0x20 || firstByte > 0x3f) return false
-  // 文档 / 基准测试段
-  if (lower.startsWith('2001:db8:')) return false
+  // IPv6：严格解析为 128 位整数，只放行全局单播 2000::/3（首组 0x2000~0x3fff），排除 2001:db8::/32
+  const parsed = parseCidr(`${lower}/128`)
+  if (!parsed || parsed.family !== 6) return false
+  const firstGroup = Number((parsed.base >> 112n) & 0xffffn)
+  if (firstGroup < 0x2000 || firstGroup > 0x3fff) return false
+  // 文档 / 基准测试段（2001:db8::/32）
+  const secondGroup = Number((parsed.base >> 96n) & 0xffffn)
+  if (firstGroup === 0x2001 && secondGroup === 0x0db8) return false
   return true
 }
 

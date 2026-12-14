@@ -10,6 +10,7 @@
  * 清洗仍然复用 `readIpFile`（见 normalizer.ts），不另造轮子。
  */
 import { isIP } from 'node:net'
+import { parseCidr } from '../scan/ip-ranges'
 import { MIRRORS } from '../shared/github-mirrors'
 import type { SourceConfig } from './config'
 
@@ -51,16 +52,36 @@ function isPrivateIPv4(ip: string): boolean {
   return false
 }
 
-function isPrivateIPv6(ip: string): boolean {
-  const lower = ip.toLowerCase()
-  if (lower === '::' || lower === '::1') return true
-  // IPv4-mapped：把后面那段取出来按 v4 规则判。
-  // ⚠️ URL 构造器会把 `[::ffff:127.0.0.1]` 归一化成 `::ffff:7f00:1`（十六进制），
-  // 点分十进制的正则匹配不到。mapped 地址本来就没有任何正当理由出现在
-  // 外部清单源里，一律拒绝比逐个换算更稳妥，也与 Go 侧 To4() 的结论一致。
-  if (lower.startsWith('::ffff:')) return true
-  if (lower.startsWith('fc') || lower.startsWith('fd')) return true // fc00::/7
-  if (/^fe[89ab]/.test(lower)) return true // fe80::/10
+export function isPrivateIPv6(ip: string): boolean {
+  let lower = ip.trim().toLowerCase()
+  if (!lower) return true
+  // 若带 IPv4 尾段（如 ::127.0.0.1 / ::ffff:127.0.0.1），换算为末尾两段 16 位十六进制后再统一解析
+  if (lower.includes('.')) {
+    const lastColon = lower.lastIndexOf(':')
+    if (lastColon < 0) return true
+    const v4Part = lower.slice(lastColon + 1)
+    const octets = v4Part.split('.').map(Number)
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true
+    }
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16)
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16)
+    lower = `${lower.slice(0, lastColon + 1)}${hi}:${lo}`
+  }
+  const parsed = parseCidr(`${lower}/128`)
+  if (!parsed || parsed.family !== 6) return true
+  const firstGroup = Number((parsed.base >> 112n) & 0xffffn)
+  // 仅允许全局单播 2000::/3（覆盖阻断 ::/96 含 ::/::1/::127.0.0.1、::ffff:*、64:ff9b::、fc00::/7、fe80::/10、fec0::/10、ff00::/8）
+  if (firstGroup < 0x2000 || firstGroup > 0x3fff) return true
+  const secondGroup = Number((parsed.base >> 96n) & 0xffffn)
+  // 2001:db8::/32 文档段
+  if (firstGroup === 0x2001 && secondGroup === 0x0db8) return true
+  // 2002::/16 (6to4)：内嵌私网 IPv4 时拒绝
+  if (firstGroup === 0x2002) {
+    const thirdGroup = Number((parsed.base >> 80n) & 0xffffn)
+    const embeddedV4 = `${(secondGroup >> 8) & 0xff}.${secondGroup & 0xff}.${(thirdGroup >> 8) & 0xff}.${thirdGroup & 0xff}`
+    if (isPrivateIPv4(embeddedV4)) return true
+  }
   return false
 }
 

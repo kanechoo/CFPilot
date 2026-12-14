@@ -176,17 +176,23 @@ export function pickDashboardProject(
   return { project: '', guessed: false }
 }
 
-/** 探测优先级：域名匹配最优先，其次名字像盲中继，最后其它。 */
-export function rankScriptNames(names: Array<string | { id?: string; name?: string }>, workerName: string): string[] {
+/** 探测优先级：显式 workerName / 域名匹配最优先，其次名字像盲中继，最后其它。 */
+export function rankScriptNames(
+  names: Array<string | { id?: string; name?: string }>,
+  workerName: string,
+  preferredNames: readonly string[] = []
+): string[] {
   const wanted = (workerName || '').trim()
+  const preferred = new Set(preferredNames.map((n) => n.trim()).filter(Boolean))
   const normalized = names
     .map((item) => (typeof item === 'string' ? item : item?.id || item?.name || ''))
     .filter((name): name is string => typeof name === 'string' && name.length > 0)
   return [...normalized].sort((a, b) => {
     const score = (n: string): number => {
       if (wanted && n === wanted) return 0
-      if (looksLikeRelayScript(n)) return 1
-      return 2
+      if (preferred.has(n)) return 1
+      if (looksLikeRelayScript(n)) return 2
+      return 3
     }
     const sa = score(a)
     const sb = score(b)
@@ -289,7 +295,13 @@ export async function detectEdgeRelay(
   }
 
   // ---- 3. 逐个脚本读 settings，按绑定特征识别 ----
-  const ranked = rankScriptNames(names, opts.workerName || '')
+  const wantedDomain = (opts.domain || '').trim().toLowerCase()
+  const domainWorkers = wantedDomain
+    ? domains
+        .filter((d) => d.hostname.toLowerCase() === wantedDomain && d.service)
+        .map((d) => d.service)
+    : []
+  const ranked = rankScriptNames(names, opts.workerName || '', domainWorkers)
   const toProbe = ranked.slice(0, MAX_SETTINGS_PROBES)
   if (ranked.length > toProbe.length) {
     warnings.push(
@@ -378,7 +390,6 @@ export async function detectEdgeRelay(
   }
 
   // 用户指定了筛选条件时按它收窄（找不到就原样返回全部，由调用方提示）
-  const wantedDomain = (opts.domain || '').trim().toLowerCase()
   const wantedWorker = (opts.workerName || '').trim()
   let filtered = instances
   if (wantedDomain || wantedWorker) {

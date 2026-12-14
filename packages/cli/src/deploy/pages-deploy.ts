@@ -1314,8 +1314,16 @@ export async function deployPagesSplit(
       }
     }
 
+    const kernelPinned = Boolean(
+      options.kernelPin?.trim() && normalizeKernelPin(options.kernelPin.trim())
+    )
+    if (kernelPinned && skipSameVersion && (sameBuild || wouldDowngrade)) {
+      log(`· 本次显式指定内核版本（${options.kernelPin!.trim()}），忽略「同版本/降级跳过」`)
+    }
+
     if (
       skipSameVersion &&
+      !kernelPinned &&
       !modeSwitchRequested &&
       !xhttpDoChanged &&
       (sameBuild || wouldDowngrade) &&
@@ -1605,18 +1613,24 @@ export async function deployPagesSplit(
     } else if (prevXhttpDo) {
       pagesDoBinding = { detach: true }
     }
-    await configureProject(
-      client,
-      options.accountId,
-      dataName,
-      '数据面',
-      result,
-      options,
-      log,
-      warnings,
-      effective,
-      pagesDoBinding
-    )
+    try {
+      await configureProject(
+        client,
+        options.accountId,
+        dataName,
+        '数据面',
+        result,
+        options,
+        log,
+        warnings,
+        effective,
+        pagesDoBinding
+      )
+    } catch (err) {
+      warnings.push(
+        `数据面配置失败：${err instanceof Error ? err.message : String(err)}（会导致部署后变量不生效）`
+      )
+    }
   }
 
   /* ---------------- 2b. 把本次凭据写入 KV 的 CONFIG 键 ---------------- */
@@ -2126,24 +2140,18 @@ async function configureProject(
         : { [XHTTP_DO_BINDING]: null }
       : undefined
 
-  try {
-    await client.updatePagesDeploymentConfig(accountId, project, {
-      kv_namespaces: kvBindings,
-      env_vars: envVars,
-      ...(durableObjectNamespaces ? { durable_object_namespaces: durableObjectNamespaces } : {}),
-    })
-    const doNote =
-      durableObjectNamespaces && doBinding && 'namespaceId' in doBinding
-        ? `与 XHTTP DO 绑定（${XHTTP_DO_BINDING}）`
-        : durableObjectNamespaces
-          ? `（已移除 ${XHTTP_DO_BINDING} 绑定）`
-          : ''
-    log(`✅ ${label}已配置 KV、环境变量${doNote}`)
-  } catch (err) {
-    warnings.push(
-      `${label}配置失败：${err instanceof Error ? err.message : String(err)}（会导致部署后变量不生效）`
-    )
-  }
+  await client.updatePagesDeploymentConfig(accountId, project, {
+    kv_namespaces: kvBindings,
+    env_vars: envVars,
+    ...(durableObjectNamespaces ? { durable_object_namespaces: durableObjectNamespaces } : {}),
+  })
+  const doNote =
+    durableObjectNamespaces && doBinding && 'namespaceId' in doBinding
+      ? `与 XHTTP DO 绑定（${XHTTP_DO_BINDING}）`
+      : durableObjectNamespaces
+        ? `（已移除 ${XHTTP_DO_BINDING} 绑定）`
+        : ''
+  log(`✅ ${label}已配置 KV、环境变量${doNote}`)
 }
 
 /**
