@@ -181,12 +181,17 @@ export class ByteStream {
           return
         }
         try {
-          const { done, value } = await reader.read()
-          if (done) {
-            self.done = true
-            controller.close()
-          } else if (value && value.byteLength > 0) {
-            controller.enqueue(value)
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) {
+              self.done = true
+              controller.close()
+              return
+            }
+            if (value && value.byteLength > 0) {
+              controller.enqueue(value)
+              return
+            }
           }
         } catch (err) {
           controller.error(err)

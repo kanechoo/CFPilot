@@ -250,13 +250,25 @@ describe('XHTTP 暂存预算记账', () => {
   })
 
   it('「分包缓存已满」的拒绝不会泄漏暂存额度', async () => {
-    // 同一个会话连发 30 个 seq 的分包（各 1 MiB）：
-    // 前 30 个进 pending（占 30 MiB），第 31 个撞上「缓存已满」被拒。
+    // 先发 seq=0（空载）完成鉴权，再连发 29 个 1 MiB 分包填满 30 槽窗口（占 29 MiB），
+    // 第 31 个分包（seq=30）撞上「缓存已满」被拒。
     //
     // ⚠️ 早前的顺序是「先 reserve、再判满」—— 被拒的那 1 MiB 进了预算，
-    // 但 closeSession 只归还 pending 里的 30 MiB ⇒ **净泄漏 1 MiB**。
+    // 但 closeSession 只归还 pending 里的字节 ⇒ **净泄漏 1 MiB**。
     const mib = 1024 * 1024
-    for (let seq = 1; seq <= 30; seq++) {
+    expect(
+      (
+        await handleXhttp(
+          new Request('https://worker.test/xhttp/budget/0', {
+            method: 'POST',
+            body: Buffer.from(buildSeq0(new Uint8Array(0))),
+          }),
+          baseConfig,
+          []
+        )
+      )!.status
+    ).toBe(200)
+    for (let seq = 1; seq <= 29; seq++) {
       const res = await handleXhttp(
         new Request(`https://worker.test/xhttp/budget/${seq}`, {
           method: 'POST',
@@ -267,9 +279,9 @@ describe('XHTTP 暂存预算记账', () => {
       )
       expect(res!.status).toBe(200)
     }
-    // 第 31 个 ⇒ 中性页 null（缓存已满；旧实现回 503 明文）
+    // 第 31 个包（seq=30）⇒ 中性页 null（缓存已满；旧实现回 503 明文）
     const overflow = await handleXhttp(
-      new Request('https://worker.test/xhttp/budget/31', {
+      new Request('https://worker.test/xhttp/budget/30', {
         method: 'POST',
         body: Buffer.from(new Uint8Array(mib)),
       }),
@@ -278,12 +290,24 @@ describe('XHTTP 暂存预算记账', () => {
     )
     expect(overflow).toBeNull()
 
-    // ⚠️ 判据：新会话必须能**用满整个 32 MiB 预算**。
+    // ⚠️ 判据：新已鉴权会话必须能**用满整个 32 MiB 预算**。
     //
-    //   泄漏时：还剩 1 MiB 被占 ⇒ 32 MiB 装不下 ⇒ 最后一块被拒（503）
+    //   泄漏时：还剩 1 MiB 被占 ⇒ 32 MiB 装不下 ⇒ 最后一块被拒
     //   修好后：额度全数归还 ⇒ 32 MiB 正好装下 ⇒ 全部成功（200）
     //
-    // 单 POST 上限 10 MiB，所以分 4 次发（10 + 10 + 10 + 2）。
+    // 单 POST 上限 10 MiB，所以先发 seq=0（空载）再分 4 次发（10 + 10 + 10 + 2）。
+    expect(
+      (
+        await handleXhttp(
+          new Request('https://worker.test/xhttp/budget2/0', {
+            method: 'POST',
+            body: Buffer.from(buildSeq0(new Uint8Array(0))),
+          }),
+          baseConfig,
+          []
+        )
+      )!.status
+    ).toBe(200)
     const pieces = [10 * mib, 10 * mib, 10 * mib, 2 * mib]
     for (let i = 0; i < pieces.length; i++) {
       const res = await handleXhttp(

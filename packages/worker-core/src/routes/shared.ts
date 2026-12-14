@@ -83,7 +83,8 @@ export async function getCompiledDataPlane(env: Env): Promise<CompiledDataPlane>
   const config = await getConfig(store, env)
   const compiled = compileDataPlane(config)
   caches.compiled = compiled
-  caches.compiledAt = now
+  // 继承底层 config 的加载时刻，避免两层 15s 缓存叠加拉长到 30s 陈旧
+  caches.compiledAt = caches.configAt || now
   return compiled
 }
 

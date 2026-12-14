@@ -43,12 +43,17 @@ function wrapRemainder(
         return
       }
       try {
-        const chunk = await reader.read()
-        if (chunk.done) {
-          done = true
-          controller.close()
-        } else if (chunk.value && chunk.value.byteLength > 0) {
-          controller.enqueue(chunk.value)
+        for (;;) {
+          const chunk = await reader.read()
+          if (chunk.done) {
+            done = true
+            controller.close()
+            return
+          }
+          if (chunk.value && chunk.value.byteLength > 0) {
+            controller.enqueue(chunk.value)
+            return
+          }
         }
       } catch (err) {
         controller.error(err)

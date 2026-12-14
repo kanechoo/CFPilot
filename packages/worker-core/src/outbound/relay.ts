@@ -155,13 +155,15 @@ export async function fetchDynamicRelayFeed(
       remoteFeedCache = { at: Date.now(), ips: parsed, failed: false }
       return parsed
     } catch {
-      // 保留旧有效缓存（如有），否则记住失败退避 5 分钟避免反复超时
-      remoteFeedCache = {
-        at: Date.now(),
-        ips: remoteFeedCache?.ips ?? [],
-        failed: true,
+      // 仅在拥有完整拉取预算时写 5 分钟失败退避，避免单次短 deadline 超时毒化全局动态清单缓存
+      if (left >= RELAY_FEED_TIMEOUT_MS) {
+        remoteFeedCache = {
+          at: Date.now(),
+          ips: remoteFeedCache?.ips ?? [],
+          failed: true,
+        }
       }
-      return remoteFeedCache.ips
+      return remoteFeedCache?.ips ?? []
     } finally {
       remoteFeedInflight = null
     }
@@ -405,14 +407,19 @@ export async function resolveRelayEntry(
     const m = /^(.*):(\d{1,5})$/.exec(text)
     if (m) {
       hostPart = m[1]!
-      port = Number(m[2])
+      const n = Number(m[2])
+      if (!Number.isInteger(n) || n < 1 || n > 65535) return []
+      port = n
     }
   } else if (colonCount > 1 && text.startsWith('[')) {
-    // [IPv6]:port 形式
-    const m = /^\[([^\]]+)\]:(\d{1,5})$/.exec(text)
-    if (m) {
-      hostPart = m[1]!
-      port = Number(m[2])
+    // [IPv6]:port 或无端口的 [IPv6]
+    const m = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(text)
+    if (!m) return []
+    hostPart = m[1]!
+    if (m[2] !== undefined) {
+      const n = Number(m[2])
+      if (!Number.isInteger(n) || n < 1 || n > 65535) return []
+      port = n
     }
   }
 
@@ -420,7 +427,7 @@ export async function resolveRelayEntry(
   if (isIpv4(hostPart) || isIpv6(hostPart)) {
     out = [{
       ip: hostPart,
-      port: Number.isInteger(port) && port > 0 ? port : defaultPort,
+      port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : defaultPort,
       label: text,
     }]
   } else {

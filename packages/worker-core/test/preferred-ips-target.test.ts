@@ -142,7 +142,9 @@ describe('回填到自定义反代入口池', () => {
     expect(json.target).toBe('relay')
 
     const saved = await savedConfig()
-    expect(saved.relayPool).toContain('9.9.9.9:443#LAX')
+    // H-7：回填到 relayPool 时剥离 #remark，避免破坏 resolveRelayEntry 与 PUT /config 的 isRelayEntry 校验
+    expect(saved.relayPool).toContain('9.9.9.9:443')
+    expect(saved.relayPool).not.toContain('#LAX')
     expect(saved.relayPool).toContain('relay.example.com:443')
     // 本地优选池不能被写
     expect(await store.get(LOCAL_IPS_KEY)).toBeNull()

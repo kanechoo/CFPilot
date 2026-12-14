@@ -4,7 +4,7 @@
  * 放在这里而不是 config.ts：config-validate 是纯校验入口，不应该为了
  * 一个枚举把 KV / Store 整条依赖链拖进来。
  */
-import { isIpv6 } from './protocols/address'
+import { parseIpv6 } from './protocols/address'
 import type { XhttpAlpn, XhttpMode, XhttpPreset } from './types'
 
 export function isXhttpMode(value: unknown): value is XhttpMode {
@@ -25,13 +25,27 @@ export function normalizeXhttpPreset(value: unknown, fallback: XhttpPreset = 'cd
 }
 
 export function isXhttpAlpn(value: unknown): value is XhttpAlpn {
-  return value === 'h2' || value === 'h3' || value === 'h3,h2'
+  return value === 'h2' || value === 'h3'
 }
 
 export function normalizeXhttpAlpn(value: unknown, fallback: XhttpAlpn = 'h2'): XhttpAlpn {
   if (typeof value !== 'string') return fallback
   const cleaned = value.trim().toLowerCase().replace(/\s+/g, '')
+  // 历史旧值 "h3,h2" 在 Xray-core / Mihomo 中都会因 len(alpn) != 1 退回 H2，此处平滑归一化到 fallback（h2）
   return isXhttpAlpn(cleaned) ? cleaned : fallback
+}
+
+/** 校验 XMUX hKeepAlivePeriod：0 = 自动（H2 45s / H3 10s），-1 = 关闭，10~120 = 自定义秒数 */
+export function isXhttpKeepAlive(value: unknown): boolean {
+  const n = Number(value)
+  return Number.isInteger(n) && (n === -1 || n === 0 || (n >= 10 && n <= 120))
+}
+
+export function normalizeXhttpKeepAlive(value: unknown, fallback = 0): number {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback
+  const n = Math.round(Number(value))
+  if (Number.isFinite(n) && (n === -1 || n === 0 || (n >= 10 && n <= 120))) return n
+  return fallback
 }
 
 /** 校验 Xray 整数或闭区间字符串（如 "8-16" / "45"），两边界均需落在 [min, max] 且 lo <= hi。 */
@@ -65,9 +79,10 @@ export const XHTTP_PRESETS = {
     xhttpAlpn: 'h2' as XhttpAlpn,
     xhttpXmux: true,
     xhttpMaxConcurrency: '8-16',
+    xhttpMaxConnections: '',
     xhttpHMaxRequestTimes: '600-850',
     xhttpHMaxReusableSecs: '1800-3000',
-    xhttpKeepAlive: 45,
+    xhttpKeepAlive: 0,
     xhttpMaxPostBytes: '262144-524288',
     xhttpMinPostIntervalMs: '30-50',
     xhttpPaddingBytes: '100-1000',
@@ -77,9 +92,10 @@ export const XHTTP_PRESETS = {
     xhttpAlpn: 'h2' as XhttpAlpn,
     xhttpXmux: true,
     xhttpMaxConcurrency: '16-32',
+    xhttpMaxConnections: '',
     xhttpHMaxRequestTimes: '600-850',
     xhttpHMaxReusableSecs: '1800-3000',
-    xhttpKeepAlive: 45,
+    xhttpKeepAlive: 0,
     xhttpMaxPostBytes: '262144-524288',
     xhttpMinPostIntervalMs: '30-50',
     xhttpPaddingBytes: '100-1000',
@@ -89,9 +105,10 @@ export const XHTTP_PRESETS = {
     xhttpAlpn: 'h2' as XhttpAlpn,
     xhttpXmux: true,
     xhttpMaxConcurrency: '8-16',
+    xhttpMaxConnections: '',
     xhttpHMaxRequestTimes: '600-850',
     xhttpHMaxReusableSecs: '1800-3000',
-    xhttpKeepAlive: 45,
+    xhttpKeepAlive: 0,
     xhttpMaxPostBytes: '262144-524288',
     xhttpMinPostIntervalMs: '30-50',
     xhttpPaddingBytes: '100-1000',
@@ -145,6 +162,9 @@ export function normalizeNat64(value: unknown): string {
   const text = String(value ?? '').trim().toLowerCase()
   if (!text) return ''
   const base = text.replace(/\/96$/, '').trim()
-  if (!isIpv6(base) || !base.endsWith('::') || base === '::') return ''
+  if (!base.endsWith('::') || base === '::') return ''
+  // 严格校验为合法 /96 前缀：低 32 位（第 7、8 组）必须为 0，避免拼接出 8+ 组非法 IPv6（M-13）
+  const groups = parseIpv6(base)
+  if (!groups || groups[6] !== 0 || groups[7] !== 0) return ''
   return base
 }

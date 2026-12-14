@@ -671,9 +671,8 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
               <div class="field">
                 <label for="cfgXhttpAlpn">ALPN 协议协商</label>
                 <select id="cfgXhttpAlpn">
-                  <option value="h2">h2（HTTP/2，稳健默认）</option>
-                  <option value="h3,h2">h3,h2（优先 HTTP/3，弱网抗队头阻塞）</option>
-                  <option value="h3">h3（仅 HTTP/3 QUIC）</option>
+                  <option value="h2">h2（HTTP/2，稳健默认，支持全部模式）</option>
+                  <option value="h3">h3（HTTP/3 QUIC，过 CF 仅建议配合 packet-up）</option>
                 </select>
               </div>
               <div class="field">
@@ -686,23 +685,34 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
             </div>
             <div class="grid-pair">
               <div class="field">
+                <label for="cfgXhttpXmuxLimitMode">XMUX 调度模式（互斥二选一）</label>
+                <select id="cfgXhttpXmuxLimitMode">
+                  <option value="concurrency">按单连接并发流扩容（maxConcurrency）</option>
+                  <option value="connections">按最大连接数封顶（maxConnections）</option>
+                </select>
+              </div>
+              <div class="field" id="xhttpMaxConcurrencyField">
                 <label for="cfgXhttpMaxConcurrency">单连接并发流（maxConcurrency）</label>
                 <input id="cfgXhttpMaxConcurrency" class="mono" placeholder="8-16" />
               </div>
-              <div class="field">
-                <label for="cfgXhttpHMaxRequestTimes">单连接最大请求（hMaxRequestTimes）</label>
-                <input id="cfgXhttpHMaxRequestTimes" class="mono" placeholder="600-850" />
+              <div class="field" id="xhttpMaxConnectionsField" style="display:none">
+                <label for="cfgXhttpMaxConnections">最大底层连接数（maxConnections）</label>
+                <input id="cfgXhttpMaxConnections" class="mono" placeholder="2-4" />
               </div>
             </div>
             <div class="grid-pair">
               <div class="field">
+                <label for="cfgXhttpHMaxRequestTimes">单连接最大请求（hMaxRequestTimes）</label>
+                <input id="cfgXhttpHMaxRequestTimes" class="mono" placeholder="600-850" />
+              </div>
+              <div class="field">
                 <label for="cfgXhttpHMaxReusableSecs">单连接最长复用秒数</label>
                 <input id="cfgXhttpHMaxReusableSecs" class="mono" placeholder="1800-3000" />
               </div>
-              <div class="field">
-                <label for="cfgXhttpKeepAlive">H2 PING 保活周期（秒，0 关闭）</label>
-                <input id="cfgXhttpKeepAlive" type="number" min="0" max="120" placeholder="45" />
-              </div>
+            </div>
+            <div class="field">
+              <label for="cfgXhttpKeepAlive">空闲保活周期秒数（0 自动，-1 关闭）</label>
+              <input id="cfgXhttpKeepAlive" type="number" min="-1" max="120" placeholder="0" />
             </div>
             <div class="grid-pair" id="xhttpPacketUpOpts">
               <div class="field">
@@ -777,7 +787,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         <p class="tip">
           订阅仅会为上方勾选的协议形态生成节点。若勾选 Trojan 或 XHTTP，请确保下方对应的服务端入站开关处于启用状态。
           <br>全部未勾选，后端会回落到 VLESS + WebSocket（保证订阅不为空）。
-          <br><b>XHTTP 支持三种模式</b>：默认 packet-up，可选 stream-one 或 stream-up；订阅统一关闭 gRPC 头伪装。
+          <br><b>XHTTP 支持三种模式</b>：默认 packet-up，可选 stream-one 或 stream-up；流式模式保留默认 gRPC 流式请求头以避免 Cloudflare 边缘缓冲上行 POST。
         </p>
       </div>
 
@@ -1318,12 +1328,15 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     $('cfgXhttpMode').value = xMode;
     var xPreset = ['cf-fast', 'cdn-compat', 'stream-split', 'custom'].indexOf(c.xhttpPreset) >= 0 ? c.xhttpPreset : 'cdn-compat';
     $('cfgXhttpPreset').value = xPreset;
-    $('cfgXhttpAlpn').value = ['h2', 'h3', 'h3,h2'].indexOf(c.xhttpAlpn) >= 0 ? c.xhttpAlpn : 'h2';
+    $('cfgXhttpAlpn').value = ['h2', 'h3'].indexOf(c.xhttpAlpn) >= 0 ? c.xhttpAlpn : 'h2';
     $('cfgXhttpXmux').checked = c.xhttpXmux !== false;
-    $('cfgXhttpMaxConcurrency').value = c.xhttpMaxConcurrency || '8-16';
+    var useMaxConn = !!(c.xhttpMaxConnections && String(c.xhttpMaxConnections).trim());
+    $('cfgXhttpXmuxLimitMode').value = useMaxConn ? 'connections' : 'concurrency';
+    $('cfgXhttpMaxConcurrency').value = c.xhttpMaxConcurrency || (useMaxConn ? '' : '8-16');
+    $('cfgXhttpMaxConnections').value = c.xhttpMaxConnections || '';
     $('cfgXhttpHMaxRequestTimes').value = c.xhttpHMaxRequestTimes || '600-850';
     $('cfgXhttpHMaxReusableSecs').value = c.xhttpHMaxReusableSecs || '1800-3000';
-    $('cfgXhttpKeepAlive').value = c.xhttpKeepAlive == null ? 45 : c.xhttpKeepAlive;
+    $('cfgXhttpKeepAlive').value = c.xhttpKeepAlive == null ? 0 : c.xhttpKeepAlive;
     $('cfgXhttpMaxPostBytes').value = c.xhttpMaxPostBytes || '262144-524288';
     $('cfgXhttpMinPostIntervalMs').value = c.xhttpMinPostIntervalMs || '30-50';
     $('cfgXhttpPaddingBytes').value = c.xhttpPaddingBytes == null ? '100-1000' : c.xhttpPaddingBytes;
@@ -1397,20 +1410,20 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
   var XHTTP_PRESET_MAP = {
     'cf-fast': {
       xhttpMode: 'stream-one', xhttpAlpn: 'h2', xhttpXmux: true,
-      xhttpMaxConcurrency: '8-16', xhttpHMaxRequestTimes: '600-850',
-      xhttpHMaxReusableSecs: '1800-3000', xhttpKeepAlive: 45,
+      xhttpMaxConcurrency: '8-16', xhttpMaxConnections: '', xhttpHMaxRequestTimes: '600-850',
+      xhttpHMaxReusableSecs: '1800-3000', xhttpKeepAlive: 0,
       xhttpMaxPostBytes: '262144-524288', xhttpMinPostIntervalMs: '30-50', xhttpPaddingBytes: '100-1000'
     },
     'cdn-compat': {
       xhttpMode: 'packet-up', xhttpAlpn: 'h2', xhttpXmux: true,
-      xhttpMaxConcurrency: '16-32', xhttpHMaxRequestTimes: '600-850',
-      xhttpHMaxReusableSecs: '1800-3000', xhttpKeepAlive: 45,
+      xhttpMaxConcurrency: '16-32', xhttpMaxConnections: '', xhttpHMaxRequestTimes: '600-850',
+      xhttpHMaxReusableSecs: '1800-3000', xhttpKeepAlive: 0,
       xhttpMaxPostBytes: '262144-524288', xhttpMinPostIntervalMs: '30-50', xhttpPaddingBytes: '100-1000'
     },
     'stream-split': {
       xhttpMode: 'stream-up', xhttpAlpn: 'h2', xhttpXmux: true,
-      xhttpMaxConcurrency: '8-16', xhttpHMaxRequestTimes: '600-850',
-      xhttpHMaxReusableSecs: '1800-3000', xhttpKeepAlive: 45,
+      xhttpMaxConcurrency: '8-16', xhttpMaxConnections: '', xhttpHMaxRequestTimes: '600-850',
+      xhttpHMaxReusableSecs: '1800-3000', xhttpKeepAlive: 0,
       xhttpMaxPostBytes: '262144-524288', xhttpMinPostIntervalMs: '30-50', xhttpPaddingBytes: '100-1000'
     }
   };
@@ -1418,6 +1431,18 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
   function syncXhttpFields() {
     var pkt = $('xhttpPacketUpOpts');
     if (pkt) pkt.style.display = $('cfgXhttpMode').value === 'packet-up' ? '' : 'none';
+    var useConn = $('cfgXhttpXmuxLimitMode').value === 'connections';
+    var concField = $('xhttpMaxConcurrencyField');
+    var connField = $('xhttpMaxConnectionsField');
+    if (concField) concField.style.display = useConn ? 'none' : '';
+    if (connField) connField.style.display = useConn ? '' : 'none';
+    var xmuxOn = $('cfgXhttpXmux').checked;
+    ['cfgXhttpXmuxLimitMode', 'cfgXhttpMaxConcurrency', 'cfgXhttpMaxConnections',
+      'cfgXhttpHMaxRequestTimes', 'cfgXhttpHMaxReusableSecs', 'cfgXhttpKeepAlive'
+    ].forEach(function (id) {
+      var el = $(id);
+      if (el) el.disabled = !xmuxOn;
+    });
   }
 
   function applyXhttpPreset(name) {
@@ -1426,7 +1451,10 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     $('cfgXhttpMode').value = p.xhttpMode;
     $('cfgXhttpAlpn').value = p.xhttpAlpn;
     $('cfgXhttpXmux').checked = p.xhttpXmux;
-    $('cfgXhttpMaxConcurrency').value = p.xhttpMaxConcurrency;
+    var pUseConn = !!(p.xhttpMaxConnections && String(p.xhttpMaxConnections).trim());
+    $('cfgXhttpXmuxLimitMode').value = pUseConn ? 'connections' : 'concurrency';
+    $('cfgXhttpMaxConcurrency').value = p.xhttpMaxConcurrency || '';
+    $('cfgXhttpMaxConnections').value = p.xhttpMaxConnections || '';
     $('cfgXhttpHMaxRequestTimes').value = p.xhttpHMaxRequestTimes;
     $('cfgXhttpHMaxReusableSecs').value = p.xhttpHMaxReusableSecs;
     $('cfgXhttpKeepAlive').value = p.xhttpKeepAlive;
@@ -1873,7 +1901,16 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     $('cfgXhttpPreset').addEventListener('change', function () {
       applyXhttpPreset($('cfgXhttpPreset').value);
     });
-    ['cfgXhttpMode', 'cfgXhttpAlpn', 'cfgXhttpXmux', 'cfgXhttpMaxConcurrency',
+    $('cfgXhttpXmuxLimitMode').addEventListener('change', function () {
+      if ($('cfgXhttpXmuxLimitMode').value === 'connections' && !$('cfgXhttpMaxConnections').value.trim()) {
+        $('cfgXhttpMaxConnections').value = '2-4';
+      } else if ($('cfgXhttpXmuxLimitMode').value === 'concurrency' && !$('cfgXhttpMaxConcurrency').value.trim()) {
+        $('cfgXhttpMaxConcurrency').value = '8-16';
+      }
+      $('cfgXhttpPreset').value = 'custom';
+      syncXhttpFields();
+    });
+    ['cfgXhttpMode', 'cfgXhttpAlpn', 'cfgXhttpXmux', 'cfgXhttpMaxConcurrency', 'cfgXhttpMaxConnections',
       'cfgXhttpHMaxRequestTimes', 'cfgXhttpHMaxReusableSecs', 'cfgXhttpKeepAlive',
       'cfgXhttpMaxPostBytes', 'cfgXhttpMinPostIntervalMs', 'cfgXhttpPaddingBytes'
     ].forEach(function (id) {
@@ -1889,6 +1926,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         document.querySelectorAll('input[name="subPort"]:checked'),
         function (cb) { return cb.value; }
       ).join(',');
+      var useMaxConn = $('cfgXhttpXmuxLimitMode').value === 'connections';
       saveConfig({
         uuid: $('cfgUuid').value.trim(),
         trojanPassword: $('cfgTrojan').value.trim(),
@@ -1899,10 +1937,11 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         xhttpMode: $('cfgXhttpMode').value,
         xhttpAlpn: $('cfgXhttpAlpn').value,
         xhttpXmux: $('cfgXhttpXmux').checked,
-        xhttpMaxConcurrency: $('cfgXhttpMaxConcurrency').value.trim(),
+        xhttpMaxConcurrency: useMaxConn ? '' : $('cfgXhttpMaxConcurrency').value.trim(),
+        xhttpMaxConnections: useMaxConn ? $('cfgXhttpMaxConnections').value.trim() : '',
         xhttpHMaxRequestTimes: $('cfgXhttpHMaxRequestTimes').value.trim(),
         xhttpHMaxReusableSecs: $('cfgXhttpHMaxReusableSecs').value.trim(),
-        xhttpKeepAlive: Number($('cfgXhttpKeepAlive').value || 0),
+        xhttpKeepAlive: $('cfgXhttpKeepAlive').value.trim() === '' ? 0 : Number($('cfgXhttpKeepAlive').value),
         xhttpMaxPostBytes: $('cfgXhttpMaxPostBytes').value.trim(),
         xhttpMinPostIntervalMs: $('cfgXhttpMinPostIntervalMs').value.trim(),
         xhttpPaddingBytes: $('cfgXhttpPaddingBytes').value.trim(),

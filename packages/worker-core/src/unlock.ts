@@ -143,6 +143,9 @@ async function probeOne(spec: TargetSpec): Promise<UnlockTargetResult> {
     if (spec.mode === 'trace') {
       // trace 的响应体很小（<1KB），直接读全文
       body = (await res.text()).slice(0, 512)
+    } else {
+      // 及时释放未消费的响应体，避免长期占用 Workers 并发出站连接槽位
+      await res.body?.cancel().catch(() => undefined)
     }
     const loc = /\bloc=([A-Z]{2})\b/.exec(body)?.[1]
     return {

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { parse as parseYaml } from 'yaml'
 import {
+  POOL_LABELS,
   buildDomainPool,
   buildOfficialPool,
   cleanIpLine,
@@ -15,7 +17,9 @@ import {
   renderBase64,
   renderClash,
   renderSingbox,
+  renderSurge,
   sampleFromCidrs,
+  type PoolGroup,
   type RenderContext,
 } from '../src/sub-engine'
 import { PREFERRED_DOMAINS } from '../src/data/pools'
@@ -33,6 +37,7 @@ const config: UserConfig = {
   xhttpAlpn: 'h2',
   xhttpXmux: true,
   xhttpMaxConcurrency: '8-16',
+  xhttpMaxConnections: '',
   xhttpHMaxRequestTimes: '600-850',
   xhttpHMaxReusableSecs: '1800-3000',
   xhttpKeepAlive: 45,
@@ -621,12 +626,16 @@ describe('端到端：默认配置渲染三种订阅', () => {
     const allLinks = base64Decode(renderBase64(allCtx)).split('\n')
     expect(allLinks).toHaveLength(90)
 
-    // Clash 主组是扁平的：所有节点直接列在 CFPilot 组里（避免客户端只显示分组）
+    // Clash 主组是扁平的：所有节点直接列在 CFPilot 组里；单条节点名不带来源前缀，策略组名保持不变
     const yaml = renderClash(fullCtx)
+    const clashDoc = parseYaml(yaml) as { proxies: Array<{ name: string }>; 'proxy-groups': Array<{ name: string }> }
     expect(yaml).toContain('- name: "CFPilot"')
-    expect(yaml).toContain('官方优选IP')
-    expect(yaml).toContain('优选域名')
+    expect(clashDoc.proxies).toHaveLength(30)
+    expect(clashDoc.proxies.every((p) => !p.name.startsWith('官方优选IP') && !p.name.startsWith('优选域名'))).toBe(true)
+    expect(clashDoc.proxies[0]!.name).toMatch(/ #1$/)
+    expect(clashDoc.proxies[29]!.name).toMatch(/ #30$/)
 
+    // sing-box 来源分组 selector tag 保持不变，但组内单条节点 tag 不带来源前缀
     const json = JSON.parse(renderSingbox(fullCtx))
     const tags = json.outbounds
       .filter((o: { type?: string }) => o.type === 'selector')
@@ -634,6 +643,13 @@ describe('端到端：默认配置渲染三种订阅', () => {
     expect(tags).toContain('CFPilot')
     expect(tags).toContain('官方优选IP')
     expect(tags).toContain('优选域名')
+    const nodeTags = json.outbounds
+      .filter((o: { type?: string }) => o.type === 'vless')
+      .map((o: { tag: string }) => o.tag)
+    expect(nodeTags).toHaveLength(30)
+    expect(nodeTags.every((t: string) => !t.startsWith('官方优选IP') && !t.startsWith('优选域名'))).toBe(true)
+    expect(nodeTags[0]).toMatch(/ #1$/)
+    expect(nodeTags[29]).toMatch(/ #30$/)
   })
 })
 
@@ -641,10 +657,13 @@ describe('端到端：默认配置渲染三种订阅', () => {
  * 回填备注 → 订阅节点名。
  *
  * 优选器写进备注的是 `IPv6_SJC圣何塞_491_6.12`（族_机房_延迟_速度），
- * 节点名由 `nodeLabel` 拼装。这里锁两件事：
+ * 节点名由 `nodeLabel` 拼装。这里锁四件事：
  *   1. 机房**不能重复出现** —— 备注写的是 `SJC圣何塞`，展示名是 `圣何塞 SJC`，
  *      两者字符串不相等，只比整串会让名字变成 `…圣何塞 圣何塞 SJC`；
- *   2. 数字尾巴**只留下行速度** —— 延迟每轮都在变，写进名字既长又没用。
+ *   2. 数字尾巴**只留下行速度** —— 延迟每轮都在变，写进名字既长又没用；
+ *   3. 全部 4 种格式（Base64 / Clash / sing-box / Surge）的单条节点名均**不拼来源前缀**
+ *      （官方优选IP / 优选域名 / 优选 / 远程API / 测速CSV / 节点），但保留 `IPv4_` / `IPv6_`；
+ *   4. 序号按全订阅全局递增（`#1, #2, …`），即使跨来源备注相同或刻意撞名也不会重复。
  */
 describe('节点命名（回填备注 → 订阅节点名）', () => {
   const makeCtx = (remark: string, colo: string, latency: number, speed: number): RenderContext => ({
@@ -663,9 +682,9 @@ describe('节点命名（回填备注 → 订阅节点名）', () => {
     return decodeURIComponent(link!.split('#')[1] ?? '')
   }
 
-  it('机房只出现一次，数字尾巴只保留速度', () => {
+  it('机房只出现一次，数字尾巴只保留速度，且不带来源/节点前缀', () => {
     const name = firstName(makeCtx('IPv6_SJC圣何塞_491_6.12', 'SJC', 491, 6.12))
-    expect(name).toContain('IPv6_SJC圣何塞_6.12')
+    expect(name).toBe('IPv6_SJC圣何塞_6.12 #1 WS')
     // 延迟值不再出现在节点名里
     expect(name).not.toContain('491')
     // 机房没有被追加第二遍
@@ -673,16 +692,176 @@ describe('节点命名（回填备注 → 订阅节点名）', () => {
     expect(name).not.toContain('圣何塞 SJC')
   })
 
-  it('IPv4 同样适用', () => {
+  it('IPv4 同样适用，保留 IPv4_ 族标记但不带「优选」前缀', () => {
     const name = firstName(makeCtx('IPv4_LAX洛杉矶_120_35.5', 'LAX', 120, 35.5))
-    expect(name).toContain('IPv4_LAX洛杉矶_35.5')
+    expect(name).toBe('IPv4_LAX洛杉矶_35.5 #1 WS')
     expect(name.match(/洛杉矶/g) ?? []).toHaveLength(1)
   })
 
   it('未带机房的普通备注仍会补上机房展示名', () => {
     const name = firstName(makeCtx('我的节点', 'HKG', 12, 5))
-    expect(name).toContain('我的节点')
-    expect(name).toContain('香港 HKG')
+    expect(name).toBe('我的节点 香港 HKG #1 WS')
+  })
+
+  it('四种订阅格式均去掉 5 类来源前缀、全局递增编号，且保留 Clash/sing-box 策略组名', () => {
+    const groups: PoolGroup[] = [
+      {
+        key: 'official' as const,
+        name: POOL_LABELS.official,
+        entries: [{ ip: '104.16.1.1', port: 443, remark: '', colo: '', latency: 0, speed: 0, source: 'official' as const }],
+      },
+      {
+        key: 'domain' as const,
+        name: POOL_LABELS.domain,
+        entries: [{ ip: 'cf.example.com', port: 443, remark: '', colo: '', latency: 0, speed: 0, source: 'domain' as const }],
+      },
+      {
+        key: 'manual' as const,
+        name: POOL_LABELS.manual,
+        entries: [
+          { ip: '1.2.3.4', port: 443, remark: 'IPv4_SJC圣何塞_12_35.5', colo: 'SJC', latency: 12, speed: 35.5, source: 'local' as const },
+          { ip: '1.2.3.5', port: 443, remark: '香港', colo: '', latency: 0, speed: 0, source: 'add' as const },
+        ],
+      },
+      {
+        key: 'api' as const,
+        name: POOL_LABELS.api,
+        entries: [
+          { ip: '38.59.227.174', port: 8443, remark: '🇩🇪 38.59.227.174:8443', colo: '', latency: 0, speed: 0, source: 'addapi' as const },
+          { ip: '38.59.227.175', port: 443, remark: '香港', colo: '', latency: 0, speed: 0, source: 'addapi' as const },
+        ],
+      },
+      {
+        key: 'csv' as const,
+        name: POOL_LABELS.csv,
+        entries: [{ ip: '104.16.9.9', port: 443, remark: '香港', colo: '', latency: 20, speed: 12, source: 'addcsv' as const }],
+      },
+    ]
+    const multiCtx: RenderContext = {
+      nodes: groups.flatMap((g) => g.entries),
+      groups,
+      config,
+      domain: 'cfpilot.example.com',
+      port: 443,
+      ports: [443],
+      protocol: 'vless',
+      transport: 'ws',
+    }
+    const expectedBase = [
+      '104.16.1.1 #1',
+      'cf.example.com #2',
+      'IPv4_SJC圣何塞_35.5 #3',
+      '香港 #4',
+      '🇩🇪 38.59.227.174:8443 #5',
+      '香港 #6',
+      '香港 #7',
+    ]
+
+    // 1) Base64 / v2ray
+    const b64Names = base64Decode(renderBase64(multiCtx))
+      .split('\n')
+      .map((l) => decodeURIComponent(l.split('#')[1] ?? ''))
+    expect(b64Names).toEqual(expectedBase.map((n) => `${n} WS`))
+
+    // 2) Clash：节点名无前缀且全局递增；策略组仍保留「优选IPv4」
+    const clashDoc = parseYaml(renderClash(multiCtx)) as {
+      proxies: Array<{ name: string }>
+      'proxy-groups': Array<{ name: string }>
+    }
+    expect(clashDoc.proxies.map((p) => p.name)).toEqual(expectedBase)
+    expect(clashDoc['proxy-groups'].map((g) => g.name)).toContain('优选IPv4')
+
+    // 3) sing-box：节点 tag 无前缀且全局递增；selector 分组名仍保留 5 个来源名
+    const sbDoc = JSON.parse(renderSingbox(multiCtx)) as {
+      outbounds: Array<{ type: string; tag: string; outbounds?: string[] }>
+    }
+    expect(sbDoc.outbounds.filter((o) => o.type === 'vless').map((o) => o.tag)).toEqual(expectedBase)
+    const sbSelectors = sbDoc.outbounds.filter((o) => o.type === 'selector').map((o) => o.tag)
+    expect(sbSelectors).toEqual(expect.arrayContaining(Object.values(POOL_LABELS)))
+
+    // 4) Surge：无来源前缀且全局递增
+    const surgeLines = renderSurge(multiCtx)
+      .split('\n')
+      .filter((l) => l.includes(' = vless,'))
+      .map((l) => l.split(' = ')[0])
+    expect(surgeLines).toEqual([
+      '104.16.1.1 1 WS',
+      'cf.example.com 2 WS',
+      'IPv4_SJC圣何塞_35.5 3 WS',
+      '香港 4 WS',
+      '🇩🇪 38.59.227.174:8443 5 WS',
+      '香港 6 WS',
+      '香港 7 WS',
+    ])
+  })
+
+  it('极端撞名场景（备注自带后缀导致同名）自动追加去重后缀，Clash/sing-box 不产出重复名', () => {
+    const dupCtx: RenderContext = {
+      nodes: [
+        { ip: '1.1.1.1', port: 443, remark: '香港', colo: '', latency: 0, speed: 0, source: 'add' },
+        { ip: '2.2.2.2', port: 443, remark: '香港 #1', colo: '', latency: 0, speed: 0, source: 'addapi' },
+        // 控制字符剥离后若仍产生完全一致的最终名，也必须去重
+        { ip: '3.3.3.3', port: 443, remark: '香港 #1', colo: '', latency: 0, speed: 0, source: 'addapi' },
+      ],
+      config: { ...config, subVariants: 'vless-ws,trojan' },
+      domain: 'cfpilot.example.com',
+      port: 443,
+      ports: [443],
+      protocol: 'both',
+      transport: 'ws',
+    }
+    // 再构造一个确实会产生同名的场景：node1 备注 `A` + Trojan → `A #1 Trojan`；node2 备注 `A #1` + WS（若 index 同）或 `A #1 Trojan`
+    const collideCtx: RenderContext = {
+      nodes: [
+        { ip: '1.1.1.1', port: 443, remark: 'A #2', colo: '', latency: 0, speed: 0, source: 'add' },
+        { ip: '2.2.2.2', port: 443, remark: 'A', colo: '', latency: 0, speed: 0, source: 'addapi' },
+      ],
+      config: { ...config, subVariants: 'vless-ws,trojan' },
+      domain: 'cfpilot.example.com',
+      port: 443,
+      ports: [443, 8443],
+      protocol: 'both',
+      transport: 'ws',
+    }
+    for (const c of [dupCtx, collideCtx]) {
+      const clashDoc = parseYaml(renderClash(c)) as { proxies: Array<{ name: string }> }
+      const clashNames = clashDoc.proxies.map((p) => p.name)
+      expect(new Set(clashNames.map((n) => n.toLowerCase())).size).toBe(clashNames.length)
+
+      const sbDoc = JSON.parse(renderSingbox(c)) as { outbounds: Array<{ tag: string }> }
+      const sbTags = sbDoc.outbounds.map((o) => o.tag)
+      expect(new Set(sbTags.map((t) => t.toLowerCase())).size).toBe(sbTags.length)
+    }
+
+    // 显式制造两个完全同名的节点（第 1 条备注 "foo #1:8443"，第 2 条备注 "foo" 不触发，改为利用 multi-port vs remark）：
+    // node0: remark "X #1:443" + port 8443 (非默认端口不展开) → "X #1:443 #1"
+    // 直接验证：node0 remark="X" + ports [443, 8443] + trojan → "X #1:443 Trojan"
+    // node1 remark="X #1:443" → "X #1:443 #2"（已不同）
+    // 真正同名的情况：同一条配置里通过特殊备注撞到自身或其它节点/保留组名（例如多端口含端口后缀）
+    const exactCollision: RenderContext = {
+      nodes: [
+        { ip: '1.1.1.1', port: 443, remark: 'A', colo: '', latency: 0, speed: 0, source: 'add' },
+      ],
+      groups: [
+        {
+          key: 'manual',
+          name: 'A #1',
+          entries: [{ ip: '1.1.1.1', port: 443, remark: 'A', colo: '', latency: 0, speed: 0, source: 'add' }],
+        },
+      ],
+      config,
+      domain: 'cfpilot.example.com',
+      port: 443,
+      ports: [443],
+      protocol: 'vless',
+      transport: 'ws',
+    }
+    const sbCollide = JSON.parse(renderSingbox(exactCollision)) as { outbounds: Array<{ type: string; tag: string }> }
+    const vlessTag = sbCollide.outbounds.find((o) => o.type === 'vless')!.tag
+    // 不能和 selector 组名 `A #1` 撞名
+    expect(vlessTag).toBe('A #1 (2)')
+    const allSbTags = sbCollide.outbounds.map((o) => o.tag)
+    expect(new Set(allSbTags.map((t) => t.toLowerCase())).size).toBe(allSbTags.length)
   })
 })
 

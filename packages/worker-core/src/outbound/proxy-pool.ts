@@ -9,6 +9,7 @@
  * 与 `cloudflare:sockets` 无关，且 IPv4 / 域名 / `[IPv6]:port` / 裸 IPv6
  * 四种形态已经写对、有单测覆盖 —— 在这里再抄一遍必然漂移。
  */
+import { isIpv4, isIpv6 } from '../protocols/address'
 import { splitHostPort } from './doh'
 import type { ProxyKind } from '../types'
 
@@ -56,6 +57,8 @@ export function parseProxyEntry(entry: string, defaultKind: ProxyKind = 'direct'
     if (scheme === 'socks5' || scheme === 'socks' || scheme === 'socks5h') kind = 'socks5'
     else if (scheme === 'https') kind = 'https'
     else if (scheme === 'http') kind = 'http'
+    else if (scheme === 'direct') kind = 'direct'
+    else return null
   }
   const at = rest.lastIndexOf('@')
   let credentials: { username?: string; password?: string } = {}
@@ -84,16 +87,11 @@ export function parseProxyEntry(entry: string, defaultKind: ProxyKind = 'direct'
   // 但端点是坏的，之后无论怎么拨都连不上，用户只会看到「代理不通」。
   const { host, port } = splitHostPort(rest, 0)
   if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return null
-  // 域名形式的 host 本身就是 SNI（IP 不行 —— 证书是签给域名的）
-  if (!serverName && kind === 'https' && !isIpv4Literal(host)) {
+  // 域名形式的 host 本身就是 SNI（IPv4/IPv6 字面量均不能做 TLS SNI）
+  if (!serverName && kind === 'https' && !isIpv4(host) && !isIpv6(host)) {
     serverName = host
   }
   return { host, port, kind, ...credentials, ...(serverName ? { serverName } : {}) }
-}
-
-/** 主机是否是 IPv4 字面量（不是域名） */
-function isIpv4Literal(host: string): boolean {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host)
 }
 
 /** 解析代理池文本（换行 / 逗号 / 分号分隔） */

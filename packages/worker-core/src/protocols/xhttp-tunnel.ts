@@ -378,16 +378,47 @@ export class XhttpOutboundTunnel {
       return true
     }
 
-    if (!this.activeWriter) {
-      const ok = await this.start()
-      if (!ok || this.closed) return false
+    // 重拨窗口内先等待 switchingPromise 完成再取新 activeWriter，避免直接 return false 误杀会话（C-4）
+    while (!this.closed) {
+      if (this.switchingPromise) {
+        const switched = await this.switchingPromise
+        if (!switched || this.closed) return false
+        continue
+      }
+      if (!this.activeWriter) {
+        const ok = await this.start()
+        if (!ok || this.closed) return false
+        if (!this.activeWriter) {
+          if (this.switchingPromise) continue
+          return false
+        }
+      }
+      break
     }
+    if (this.closed) return false
 
     const sink = this.activeWriter
     if (!sink) return false
     this.retainChunk(chunk)
 
-    await this.uplinkQueue.write(() => (!this.closed && this.activeWriter === sink ? sink : null), chunk)
+    try {
+      await this.uplinkQueue.write(() => (!this.closed && this.activeWriter === sink ? sink : null), chunk)
+    } catch (err) {
+      // 若写入失败发生在换路期间，或尚处零下行可重拨窗口，交给重拨流程自愈
+      if (this.closed) return false
+      if (this.switchingPromise || this.activeWriter !== sink) {
+        if (this.switchingPromise) {
+          const switched = await this.switchingPromise
+          return switched && !this.closed
+        }
+        return !this.closed
+      }
+      if (this.dlBytes === 0 && this.retainedBytes > 0) {
+        const switched = await this.triggerRedial('eof')
+        if (switched) return !this.closed
+      }
+      throw err
+    }
     return !this.closed
   }
 
@@ -451,6 +482,9 @@ export class XhttpOutboundTunnel {
           this.redialEndpointsTried += 1
           this.triedRelays.add(`${ep.ip}:${ep.port}`)
 
+          let newWriter: WritableStreamDefaultWriter<Uint8Array> | null = null
+          let newReader: ReadableStreamDefaultReader<Uint8Array> | null = null
+          let dialedRes: DialResult | null = null
           try {
             const res = await dial(
               buildDialOptions(
@@ -461,7 +495,9 @@ export class XhttpOutboundTunnel {
                   timeoutMs: Math.min(config.dialConnectMs ?? 5000, REDIAL_DIAL_TIMEOUT_MS),
                   resolvePreferred: false,
                   skipTargetPolicy: true,
+                  proxyMode: config.aggressiveRedial ? config.proxyMode : undefined,
                   relay: [],
+                  relayPool: undefined,
                   pinnedIps: undefined,
                   pinnedRelays: undefined,
                 }
@@ -473,25 +509,34 @@ export class XhttpOutboundTunnel {
               return false
             }
 
-            const newWriter = res.writable.getWriter()
-            const newReader = res.readable.getReader()
-            this.activeDial = { ...res, isRelay: true }
-            this.activeWriter = newWriter
-            this.activeReader = newReader
+            dialedRes = res
+            newWriter = res.writable.getWriter()
+            newReader = res.readable.getReader()
 
-            // 经同一 UplinkQueue 串行重放首包留存，保证与后续上行绝对有序
+            // 经同一 UplinkQueue 串行重放首包留存后再暴露新 writer/reader，保证与后续上行绝对有序
             const snapshot = [...this.retained]
+            const w = newWriter
+            const r = newReader
             await this.uplinkQueue.run(async () => {
               for (const buf of snapshot) {
-                if (this.closed || this.activeWriter !== newWriter) return
-                await newWriter.write(buf)
+                if (this.closed) return
+                await w.write(buf)
               }
+              if (this.closed) return
+              this.activeDial = { ...res, isRelay: true }
+              this.activeWriter = w
+              this.activeReader = r
             })
             if (this.closed) return false
 
             this.armStallTimer(nextGen, true)
             return true
           } catch {
+            if (dialedRes && this.activeWriter !== newWriter) {
+              try { newWriter?.releaseLock() } catch { /* ignore */ }
+              try { newReader?.releaseLock() } catch { /* ignore */ }
+              void closeDialResult(dialedRes)
+            }
             continue
           }
         }
@@ -545,11 +590,27 @@ export class XhttpOutboundTunnel {
       const dialSnap = this.activeDial
       if (!reader) return { kind: 'eof', reason: 'no reader' }
 
-      const { done, value } = await reader.read()
+      let done = false
+      let value: Uint8Array | undefined
+      try {
+        const res = await reader.read()
+        done = res.done
+        value = res.value
+      } catch (err) {
+        if (this.closed) return { kind: 'eof', reason: 'closed' }
+        // 按 reader 身份判定换路（H-9），避免重拨完成后旧 reader 取消/异常误杀新连接
+        if (this.switchingPromise || this.activeReader !== reader) continue
+        // 零下行 TCP RST 直接走自愈重拨（M-4）
+        if (this.dlBytes === 0 && this.retainedBytes > 0) {
+          const switched = await this.triggerRedial('eof')
+          if (switched) continue
+        }
+        throw err
+      }
       if (this.closed) return { kind: 'eof', reason: 'closed' }
 
-      // stallTimer 触发重拨期间取消了旧 reader，直接切入下一轮等待新 socket
-      if (this.switchingPromise) continue
+      // stallTimer / 其他路径触发重拨期间取消了旧 reader，按 reader 身份精确切换下一轮（H-9）
+      if (this.switchingPromise || this.activeReader !== reader) continue
 
       if (done) {
         if (this.dlBytes === 0 && this.retainedBytes > 0) {

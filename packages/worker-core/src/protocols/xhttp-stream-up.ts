@@ -7,10 +7,26 @@ type UploadHooks = {
   readonly report: (error: unknown) => void
 }
 
-const HEARTBEAT_MS = 30_000
 const ASSOCIATE_MS = 30_000
-/** 静态只读心跳帧：消除每 30 秒一次的堆分配与 GC 压力 */
-const STREAM_UP_HEARTBEAT = new Uint8Array(64).fill(0x58)
+/**
+ * 对齐 Xray `scStreamUpServerSecs: "20-80"` 与 `xPaddingBytes: "100-1000"`：
+ * 既压在 Cloudflare 100s 下行空闲掐断阈值以内，又消除固定周期/固定包长指纹，
+ * 且通过静态 1000B 缓冲区 `.subarray()` 实现零堆分配。
+ */
+const HEARTBEAT_MIN_MS = 20_000
+const HEARTBEAT_MAX_MS = 80_000
+const HEARTBEAT_MIN_BYTES = 100
+const HEARTBEAT_MAX_BYTES = 1000
+const STREAM_UP_HEARTBEAT_POOL = new Uint8Array(HEARTBEAT_MAX_BYTES).fill(0x58)
+
+function nextHeartbeatDelayMs(): number {
+  return HEARTBEAT_MIN_MS + Math.floor(Math.random() * (HEARTBEAT_MAX_MS - HEARTBEAT_MIN_MS + 1))
+}
+
+function nextHeartbeatChunk(): Uint8Array {
+  const len = HEARTBEAT_MIN_BYTES + Math.floor(Math.random() * (HEARTBEAT_MAX_BYTES - HEARTBEAT_MIN_BYTES + 1))
+  return STREAM_UP_HEARTBEAT_POOL.subarray(0, len)
+}
 
 /** Reads in the POST context; only bounded byte chunks pass to the GET context. */
 export class XhttpStreamUpload {
@@ -31,10 +47,10 @@ export class XhttpStreamUpload {
         responseController = controller
         const sendHeartbeat = (): void => {
           if (this.stopped) return
-          if ((controller.desiredSize ?? 0) > 0) controller.enqueue(STREAM_UP_HEARTBEAT)
-          heartbeat = setTimeout(sendHeartbeat, HEARTBEAT_MS)
+          if ((controller.desiredSize ?? 0) > 0) controller.enqueue(nextHeartbeatChunk())
+          heartbeat = setTimeout(sendHeartbeat, nextHeartbeatDelayMs())
         }
-        heartbeat = setTimeout(sendHeartbeat, HEARTBEAT_MS)
+        heartbeat = setTimeout(sendHeartbeat, nextHeartbeatDelayMs())
       },
       cancel: (reason) => {
         this.responseCancelled = true
@@ -44,7 +60,11 @@ export class XhttpStreamUpload {
       },
     })
     this.response = new Response(body, { status: 200, headers: {
-      'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no',
+      'Content-Type': 'application/octet-stream',
+      'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST',
     } })
     const abort = (): void => { this.hooks.close(request.signal.reason); this.stop() }
     request.signal.addEventListener('abort', abort, { once: true })

@@ -82,7 +82,8 @@ export function uuidToBytes(uuid: string): Uint8Array | null {
 export function vlessAuthFailed(bytes: Uint8Array, expectedUuid: string): boolean {
   if (bytes.byteLength < 17) return false
   const expected = uuidToBytes(expectedUuid)
-  if (!expected) return false
+  // 未配置或非法 UUID 一律 fail-closed（与 trojanAuthFailed 一致），避免空等握手超时
+  if (!expected) return true
   for (let i = 0; i < 16; i++) {
     if (bytes[1 + i] !== expected[i]) return true
   }
@@ -162,19 +163,26 @@ export function vlessFlow(addons: Uint8Array): string {
       let shift = 0
       let b = 0
       do {
-        if (i >= addons.byteLength) return ''
+        if (i >= addons.byteLength || shift > 28) return ''
         b = addons[i++]!
-        len |= (b & 0x7f) << shift
+        const digit = b & 0x7f
+        // 避免 32 位有符号位运算溢出出负长度导致 `i += len` 死循环（C-2）
+        if (shift === 28 && digit > 0x07) return ''
+        len += digit * 2 ** shift
         shift += 7
       } while (b & 0x80)
-      if (i + len > addons.byteLength) return ''
+      if (len < 0 || i + len > addons.byteLength) return ''
       if (field === 1 && len > 0) {
         return TEXT_DECODER.decode(addons.subarray(i, i + len))
       }
       i += len
     } else if (wire === 0) {
-      while (i < addons.byteLength && (addons[i++]! & 0x80) !== 0) {
-        /* 跳过 varint */
+      let count = 0
+      while (i < addons.byteLength) {
+        const b = addons[i++]!
+        count += 1
+        if ((b & 0x80) === 0) break
+        if (count >= 10) return ''
       }
     } else {
       // 不认识的 wire type：没必要继续冒险解析
@@ -225,8 +233,24 @@ export function parseVlessBuffer(bytes: Uint8Array, expectedUuid: string): Vless
   }
   const addonsLen = bytes[17]!
   let offset = 18 + addonsLen
-  if (bytes.byteLength < offset + 4) return null
+  if (bytes.byteLength < offset + 1) return null
+  const version = bytes[0]!
   const command = bytes[offset]!
+  // 非法版本或 Mux(0x03)/反向(0x04) 等无端口地址字段的命令：提前返回让 validateVlessHeader 立即拒绝（M-3）
+  if (version !== VLESS_VERSION || (command !== VLESS_COMMAND_TCP && command !== VLESS_COMMAND_UDP)) {
+    return {
+      header: {
+        version,
+        command,
+        port: 0,
+        hostname: '',
+        addressType: 0,
+        addons: bytes.subarray(18, 18 + addonsLen),
+      },
+      consumed: offset + 1,
+    }
+  }
+  if (bytes.byteLength < offset + 4) return null
   offset += 1
   const port = (bytes[offset]! << 8) | bytes[offset + 1]!
   offset += 2

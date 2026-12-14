@@ -243,14 +243,19 @@ export function hostPolicyFor(text: string, hostname: string): HostPolicy | unde
     const parsed = parseHostPolicyValue(line)
     if (!parsed) continue
     if (parsed.host === host) {
-      picked = parsed.policy
-      break
+      // 同域名拆成多行（如一行 stall:6000、一行 noredial）时合并全部策略
+      picked = { ...picked, ...parsed.policy }
+      continue
     }
     if (parsed.host.startsWith('*.')) {
       const suffix = parsed.host.slice(1)
-      if (host.endsWith(suffix) && suffix.length > wildcardLen) {
-        wildcard = parsed.policy
-        wildcardLen = suffix.length
+      if (host.endsWith(suffix)) {
+        if (suffix.length > wildcardLen) {
+          wildcard = { ...parsed.policy }
+          wildcardLen = suffix.length
+        } else if (suffix.length === wildcardLen) {
+          wildcard = { ...wildcard, ...parsed.policy }
+        }
       }
     }
   }

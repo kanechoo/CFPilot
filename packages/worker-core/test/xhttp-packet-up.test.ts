@@ -172,7 +172,7 @@ describe('XHTTP packet-up 端到端（mock 出站）', () => {
 })
 
 describe('XHTTP 订阅链接', () => {
-  it('使用 packet-up 且关闭 gRPC 头伪装', () => {
+  it('默认下发 packet-up 且不携带阻断流式全双工的 noGRPCHeader', () => {
     const ctx = {
       nodes: [{ ip: '1.2.3.4', port: 443, remark: '', colo: '', latency: 0, speed: 0, source: 'official' as const }],
       config: { ...DEFAULT_CONFIG, uuid: UUID, xhttpPath: '/xhttp', clientFingerprint: 'chrome' },
@@ -188,7 +188,7 @@ describe('XHTTP 订阅链接', () => {
     expect(url.searchParams.get('mode')).toBe('packet-up')
     expect(url.searchParams.get('alpn')).toBe('h2')
     const extra = JSON.parse(url.searchParams.get('extra') ?? '{}') as Record<string, unknown>
-    expect(extra.noGRPCHeader).toBe(true)
+    expect(extra.noGRPCHeader).toBeUndefined()
   })
 })
 

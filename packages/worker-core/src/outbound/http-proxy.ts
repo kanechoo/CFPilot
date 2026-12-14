@@ -29,6 +29,16 @@ export interface HttpProxyAuth {
   password?: string
 }
 
+/** UTF-8 安全的 Base64 编码，避免 btoa() 遇非 Latin-1 凭据抛出 InvalidCharacterError（M-9） */
+function encodeUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text)
+  let binary = ''
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]!)
+  }
+  return btoa(binary)
+}
+
 /** 在已建立的连接上完成 HTTP CONNECT 隧道握手 */
 export async function httpConnect(
   readable: ReadableStream<Uint8Array>,
@@ -51,11 +61,16 @@ export async function httpConnect(
   const target = hostname.includes(':') ? `[${hostname}]:${port}` : `${hostname}:${port}`
 
   try {
-    // 代理认证（RFC 7235 Basic），用 Proxy-Authorization 头。
-    const authHeader =
-      auth.username && auth.password
-        ? `Proxy-Authorization: Basic ${btoa(`${auth.username}:${auth.password}`)}`
-        : ''
+    // 代理认证（RFC 7235 Basic）：支持单边空凭据（仅用户名或仅密码）与 UTF-8 字符（M-9）
+    let authHeader = ''
+    if (auth.username || auth.password) {
+      const user = auth.username ?? ''
+      const pass = auth.password ?? ''
+      if (/[\r\n]/.test(user) || /[\r\n]/.test(pass)) {
+        throw new Error('HTTP 代理凭据包含非法换行符')
+      }
+      authHeader = `Proxy-Authorization: Basic ${encodeUtf8Base64(`${user}:${pass}`)}`
+    }
 
     const request = [
       `CONNECT ${target} HTTP/1.1`,
@@ -124,10 +139,13 @@ export async function httpConnect(
     const statusLine = text.split('\r\n')[0] ?? ''
     const match = /^HTTP\/1\.[01]\s+(\d{3})/.exec(statusLine)
     if (!match) throw new Error('HTTP 代理响应非法')
-    // ⚠️ 代理已经回了应答 ⇒ **代理本身是活的**，只是目标站不收这个出口。
-    // 标记成 TargetRejectedError，别让健康记忆把它当成坏节点。
-    if (match[1] !== '200') {
-      throw new TargetRejectedError(`HTTP 代理 CONNECT 失败：${match[1]}`)
+    const status = Number(match[1])
+    if (status !== 200) {
+      // 407 鉴权失败与 5xx 代理侧故障应参与冷却，其余 4xx 视为目标被拒不拉黑代理（M-9）
+      if (status === 407 || status >= 500) {
+        throw new Error(`HTTP 代理故障：${status}`)
+      }
+      throw new TargetRejectedError(`HTTP 代理 CONNECT 失败：${status}`)
     }
 
     return stream.release()

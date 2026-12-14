@@ -81,6 +81,7 @@ function probeBudgetLeft(now: number): number {
 export function resetProbeBudget(now = Date.now()): void {
   probeWindowStart = now
   probeWindowServed = 0
+  probeWindowWsAccepts = 0
 }
 
 /**

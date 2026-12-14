@@ -137,7 +137,7 @@ describe('订阅节点数按形态展开', () => {
     expect(yaml).toContain('network: xhttp')
     expect(yaml).toContain('xhttp-opts:')
     expect(yaml).toContain('mode: packet-up')
-    expect(yaml).toContain('no-grpc-header: true')
+    expect(yaml).not.toContain('no-grpc-header: true')
     expect(yaml).toContain('alpn: [h2]')
   })
 

@@ -131,6 +131,9 @@ for (const artifact of ARTIFACTS) {
     const words = [
       'noGRPCHeader',
       'maxConcurrency',
+      'maxConnections',
+      'max-concurrency',
+      'max-connections',
       'hMaxRequestTimes',
       'hMaxReusableSecs',
       'hKeepAlivePeriod',

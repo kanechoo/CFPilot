@@ -99,9 +99,13 @@ export function parseIpv6(host: string): number[] | null {
     const tailText = text.slice(doubleColon + 2)
     headGroups = headText ? headText.split(':') : []
     tailGroups = tailText ? tailText.split(':') : []
+    // RFC 4291：`::` 至少压缩 1 组 16-bit 字段，前后组数之和不得 >= 8
+    if (headGroups.length + tailGroups.length >= 8) return null
   } else {
     headGroups = text.split(':')
     tailGroups = []
+    // 无 `::` 时必须恰好 8 组（拒绝如 "1:2" 的截断字符串）
+    if (headGroups.length !== 8) return null
   }
 
   const total = headGroups.length + tailGroups.length

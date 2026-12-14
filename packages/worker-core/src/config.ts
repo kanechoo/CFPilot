@@ -10,6 +10,7 @@ import {
   normalizeNat64,
   normalizeRangeOrInt,
   normalizeXhttpAlpn,
+  normalizeXhttpKeepAlive,
   normalizeXhttpMode,
   normalizeXhttpPreset,
 } from './config-values'
@@ -46,9 +47,10 @@ export const DEFAULT_CONFIG: UserConfig = {
   xhttpAlpn: 'h2',
   xhttpXmux: true,
   xhttpMaxConcurrency: '8-16',
+  xhttpMaxConnections: '',
   xhttpHMaxRequestTimes: '600-850',
   xhttpHMaxReusableSecs: '1800-3000',
-  xhttpKeepAlive: 45,
+  xhttpKeepAlive: 0,
   xhttpMaxPostBytes: '262144-524288',
   xhttpMinPostIntervalMs: '30-50',
   xhttpPaddingBytes: '100-1000',
@@ -214,6 +216,10 @@ function normalizeConfigPath(value: string): string {
 
 /** 从环境变量构造默认配置 */
 export function configFromEnv(env: Env): UserConfig {
+  const envMaxConc = normalizeRangeOrInt(env.XHTTP_MAX_CONCURRENCY, '', 1, 100, true)
+  const envMaxConn = normalizeRangeOrInt(env.XHTTP_MAX_CONNECTIONS, '', 1, 64, true)
+  const xhttpMaxConcurrency = envMaxConc || (envMaxConn ? '' : DEFAULT_CONFIG.xhttpMaxConcurrency)
+  const xhttpMaxConnections = envMaxConc ? '' : envMaxConn
   return {
     uuid: text(env.UUID, ''),
     trojanPassword: text(env.TROJAN_PASSWORD, ''),
@@ -226,10 +232,11 @@ export function configFromEnv(env: Env): UserConfig {
     xhttpPreset: normalizeXhttpPreset(env.XHTTP_PRESET, DEFAULT_CONFIG.xhttpPreset),
     xhttpAlpn: normalizeXhttpAlpn(env.XHTTP_ALPN, DEFAULT_CONFIG.xhttpAlpn),
     xhttpXmux: bool(env.XHTTP_XMUX, DEFAULT_CONFIG.xhttpXmux),
-    xhttpMaxConcurrency: normalizeRangeOrInt(env.XHTTP_MAX_CONCURRENCY, DEFAULT_CONFIG.xhttpMaxConcurrency, 1, 100),
+    xhttpMaxConcurrency,
+    xhttpMaxConnections,
     xhttpHMaxRequestTimes: normalizeRangeOrInt(env.XHTTP_H_MAX_REQUEST_TIMES, DEFAULT_CONFIG.xhttpHMaxRequestTimes, 10, 10000),
     xhttpHMaxReusableSecs: normalizeRangeOrInt(env.XHTTP_H_MAX_REUSABLE_SECS, DEFAULT_CONFIG.xhttpHMaxReusableSecs, 60, 86400),
-    xhttpKeepAlive: clampNum(env.XHTTP_KEEP_ALIVE, DEFAULT_CONFIG.xhttpKeepAlive, 0, 120),
+    xhttpKeepAlive: normalizeXhttpKeepAlive(env.XHTTP_KEEP_ALIVE, DEFAULT_CONFIG.xhttpKeepAlive),
     xhttpMaxPostBytes: normalizeRangeOrInt(env.XHTTP_MAX_POST_BYTES, DEFAULT_CONFIG.xhttpMaxPostBytes, 16384, 10 * 1024 * 1024),
     xhttpMinPostIntervalMs: normalizeRangeOrInt(env.XHTTP_MIN_POST_INTERVAL_MS, DEFAULT_CONFIG.xhttpMinPostIntervalMs, 0, 5000),
     xhttpPaddingBytes: normalizeRangeOrInt(env.XHTTP_PADDING_BYTES, DEFAULT_CONFIG.xhttpPaddingBytes, 0, 4096, true),
@@ -252,10 +259,10 @@ export function configFromEnv(env: Env): UserConfig {
     nat64: normalizeNat64(text(env.NAT64, '')),
     concurrentDial: bool(env.TCP_CONCURRENT_DIAL, true),
     dataBudgetMB: clampNum(env.DATA_BUDGET_MB, DEFAULT_CONFIG.dataBudgetMB, 0, 102400),
-    dialConnectMs: num(env.DIAL_CONNECT_MS, DEFAULT_CONFIG.dialConnectMs),
-    dialBudgetMs: num(env.DIAL_BUDGET_MS, DEFAULT_CONFIG.dialBudgetMs),
-    dohBudgetMs: num(env.DOH_BUDGET_MS, DEFAULT_CONFIG.dohBudgetMs),
-    dialStallMs: num(env.DIAL_STALL_MS, DEFAULT_CONFIG.dialStallMs),
+    dialConnectMs: clampNum(env.DIAL_CONNECT_MS, DEFAULT_CONFIG.dialConnectMs, 1000, 20000),
+    dialBudgetMs: clampNum(env.DIAL_BUDGET_MS, DEFAULT_CONFIG.dialBudgetMs, 3000, 60000),
+    dohBudgetMs: clampNum(env.DOH_BUDGET_MS, DEFAULT_CONFIG.dohBudgetMs, 200, 5000),
+    dialStallMs: clampNum(env.DIAL_STALL_MS, DEFAULT_CONFIG.dialStallMs, 500, 15000),
     relayRedialMax: clampNum(env.RELAY_REDIAL_MAX, DEFAULT_CONFIG.relayRedialMax, 1, 8),
     resolvePreferred: bool(env.RESOLVE_PREFERRED, DEFAULT_CONFIG.resolvePreferred),
     aggressiveRedial: bool(env.AGGRESSIVE_REDIAL, DEFAULT_CONFIG.aggressiveRedial),
@@ -357,9 +364,14 @@ function mergePinnedHosts(fallback: string, user: string): string {
 }
 
 /** 合并配置：KV 覆盖环境变量覆盖默认值 */
-export function mergeConfig(base: UserConfig, override: Partial<UserConfig>): UserConfig {  const merged: UserConfig = { ...base }
+export function mergeConfig(base: UserConfig, override: Partial<UserConfig>): UserConfig {
+  const merged: UserConfig = { ...base }
+  let touchedMaxConc = false
+  let touchedMaxConn = false
   for (const [key, value] of Object.entries(override)) {
     if (value === undefined || value === null) continue
+    // 只接受已知配置字段，防止未知键或原型键混入 KV 落盘（M-15）
+    if (!Object.prototype.hasOwnProperty.call(DEFAULT_CONFIG, key)) continue
     if (
       key === 'dls' ||
       key === 'maxLatency' ||
@@ -419,9 +431,13 @@ export function mergeConfig(base: UserConfig, override: Partial<UserConfig>): Us
     } else if (key === 'xhttpAlpn') {
       merged.xhttpAlpn = normalizeXhttpAlpn(value, DEFAULT_CONFIG.xhttpAlpn)
     } else if (key === 'xhttpKeepAlive') {
-      merged.xhttpKeepAlive = clampNum(value, DEFAULT_CONFIG.xhttpKeepAlive, 0, 120)
+      merged.xhttpKeepAlive = normalizeXhttpKeepAlive(value, DEFAULT_CONFIG.xhttpKeepAlive)
     } else if (key === 'xhttpMaxConcurrency') {
-      merged.xhttpMaxConcurrency = normalizeRangeOrInt(value, DEFAULT_CONFIG.xhttpMaxConcurrency, 1, 100)
+      touchedMaxConc = true
+      merged.xhttpMaxConcurrency = normalizeRangeOrInt(value, '', 1, 100, true)
+    } else if (key === 'xhttpMaxConnections') {
+      touchedMaxConn = true
+      merged.xhttpMaxConnections = normalizeRangeOrInt(value, '', 1, 64, true)
     } else if (key === 'xhttpHMaxRequestTimes') {
       merged.xhttpHMaxRequestTimes = normalizeRangeOrInt(value, DEFAULT_CONFIG.xhttpHMaxRequestTimes, 10, 10000)
     } else if (key === 'xhttpHMaxReusableSecs') {
@@ -465,6 +481,20 @@ export function mergeConfig(base: UserConfig, override: Partial<UserConfig>): Us
     } else {
       ;(merged as unknown as Record<string, string>)[key] = String(value)
     }
+  }
+  // XMUX maxConcurrency 与 maxConnections 严格互斥（Xray-core / Mihomo 不可同时启用）：
+  // - 仅更新其中一项为非空时自动清空另一项，兼容部分 patch 与旧版配置导入；
+  // - 若两项同时非空（如异常 KV），回落保留 maxConcurrency；
+  // - 若两项同时为空，回落默认 maxConcurrency，保证订阅永不产出无调度上限的 XMUX。
+  if (touchedMaxConn && !touchedMaxConc && merged.xhttpMaxConnections) {
+    merged.xhttpMaxConcurrency = ''
+  } else if (touchedMaxConc && !touchedMaxConn && merged.xhttpMaxConcurrency) {
+    merged.xhttpMaxConnections = ''
+  }
+  if (merged.xhttpMaxConcurrency && merged.xhttpMaxConnections) {
+    merged.xhttpMaxConnections = ''
+  } else if (!merged.xhttpMaxConcurrency && !merged.xhttpMaxConnections) {
+    merged.xhttpMaxConcurrency = DEFAULT_CONFIG.xhttpMaxConcurrency
   }
   return merged
 }
@@ -603,7 +633,11 @@ export function stripFactoryOverlays(config: UserConfig): UserConfig {
         .map((l) => l.trim())
         .filter(Boolean)
     )
-  for (const key of ['pinnedHosts', 'relayPool'] as const) {
+  // 内置反代关闭时 mergeConfig 不再动态补回出厂行，此时绝不能把用户手填的同 IP 行剥掉（M-14）
+  const keysToStrip: Array<'pinnedHosts' | 'relayPool'> = config.useBuiltinRelay
+    ? ['pinnedHosts', 'relayPool']
+    : ['pinnedHosts']
+  for (const key of keysToStrip) {
     const factory = factoryLines(key)
     const lines = String(config[key] ?? '')
       .split('\n')
@@ -634,7 +668,8 @@ export async function readFreshConfig(store: Store, fallback: UserConfig): Promi
     if (!raw) return fallback
     const parsed = JSON.parse(raw) as unknown
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as UserConfig
+      // 与 fallback 合并补全缺省字段，防止部分 KV JSON 绕过跨字段校验（M-15）
+      return mergeConfig(fallback, parsed as Partial<UserConfig>)
     }
   } catch {
     // 读失败（键不存在 / 不是合法 JSON）→ 用兜底值

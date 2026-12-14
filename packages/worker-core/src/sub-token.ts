@@ -110,12 +110,30 @@ export async function loadSubSecret(store: Store): Promise<string> {
     if (!pendingSecret) pendingSecret = newSecret()
     return pendingSecret
   }
-  const fresh = newSecret()
+  // 键持续缺失超过传播窗口才写入 KV；复用窗口内已颁发的 pendingSecret，
+  // 避免前 90s 签出的订阅链接在写入瞬间全部 403 失效（H-5）
+  const fresh = pendingSecret ?? newSecret()
   await store.put(SUB_SECRET_KEY, fresh)
   subSecretAbsentSince = 0
   pendingSecret = fresh
   localSecret = fresh
   return fresh
+}
+
+/**
+ * 只读读取当前签名密钥（绝不触发 KV 写入）。
+ *
+ * 用于订阅热路径鉴权：未鉴权的 `/sub/v1.xxx` 探测请求不应触发 KV 写入配额消耗。
+ */
+export async function peekSubSecret(store: Store): Promise<string | null> {
+  const existing = (await store.get(SUB_SECRET_KEY))?.trim()
+  if (existing) {
+    subSecretAbsentSince = 0
+    pendingSecret = null
+    localSecret = existing
+    return existing
+  }
+  return localSecret ?? pendingSecret
 }
 
 /** 本隔离体已确认写入 KV 的密钥。 */

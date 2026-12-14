@@ -60,7 +60,7 @@ export const CF_OFFICIAL_IPV4_RANGES: ReadonlyArray<readonly [string, number]> =
  * 非官方公告、但本项目仍需降权的段。逐条注明来源，不静默保留。
  */
 const CF_IPV4_SUPPLEMENT: ReadonlyArray<readonly [string, number]> = [
-  ['104.31.0.0', 15], // 历史实测补充：官方公告到 104.27，ARIN 分配块到 104.31
+  ['104.28.0.0', 14], // 历史实测补充：覆盖 104.28 – 104.31 整块 ARIN 分配（原 104.31/15 漏掉 104.28–29，M-12）
   ['192.0.0.0', 24], // IANA 特殊用途段，历史上被一并降权
   ['192.0.2.0', 24], // TEST-NET-1（文档示例地址）
   ['192.88.99.0', 24], // 已弃用的 6to4 任播段
@@ -235,7 +235,8 @@ export function buildRouteCandidates(input: RouteInput): RouteCandidate[] {
   const out: RouteCandidate[] = []
   const seen = new Set<string>()
   const push = (c: RouteCandidate): void => {
-    const key = `${c.source}|${c.host}|${c.port}`
+    // 代理候选包含 via.kind，避免同 host:port 的 socks5/http/https/direct 混合代理互相去重误删（M-12）
+    const key = c.via ? `${c.source}|${c.via.kind}|${c.host}|${c.port}` : `${c.source}|${c.host}|${c.port}`
     if (seen.has(key)) return
     seen.add(key)
     out.push(c)

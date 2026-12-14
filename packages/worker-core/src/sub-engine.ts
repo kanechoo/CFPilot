@@ -20,10 +20,11 @@ import {
   normalizeClientFingerprint,
   normalizeRangeOrInt,
   normalizeXhttpAlpn,
+  normalizeXhttpKeepAlive,
   normalizeXhttpMode,
 } from './config-values'
 import { CpuBudget } from './budget'
-import { CF_IPV4_CIDRS, CURATED_OFFICIAL_IPS, PREFERRED_DOMAINS, coloLabel, countryOfColo, isKnownCountry } from './data/pools'
+import { CF_IPV4_CIDRS, COUNTRY_NAMES, CURATED_OFFICIAL_IPS, PREFERRED_DOMAINS, coloLabel, countryOfColo, isKnownCountry } from './data/pools'
 import { buildBuiltinRules, renderRouteSections, ROUTE_MAIN_GROUP } from './route-profile'
 
 export type { SubFormat }
@@ -429,7 +430,8 @@ export function parseCsvText(text: string, options: CsvParseOptions = {}): CsvPa
         if (isPort(numbers[0]!.raw.trim())) port = numbers[0]!.value
         speed = numbers[1]!.value
         latency = numbers[2]!.value
-      } else {
+      } else if (numbers.length >= 4) {
+        // 无数值列（numbers.length === 0）跳过，避免下标 -2 越界 500（C-3）
         latency = numbers[numbers.length - 2]!.value
         speed = numbers[numbers.length - 1]!.value
       }
@@ -461,14 +463,21 @@ export function parseCsvText(text: string, options: CsvParseOptions = {}): CsvPa
     }
 
     if (!ip) continue
-    const clean = cleanIpLine(ip.includes(':') && !ip.includes(' ') ? ip : `${ip}:${port}`)
+    // IPv6 在 CSV 中携带独立端口列时需用方括号包裹，避免丢端口（M-16）
+    const candidateText =
+      ip.includes(':') && !ip.includes(' ')
+        ? ip.startsWith('[')
+          ? ip
+          : `[${ip}]:${port}`
+        : `${ip}:${port}`
+    const clean = cleanIpLine(candidateText)
     if (!clean) continue
 
     // remark 优先级：城市 > 国家 > 机房码。
     // 社区通用约定：`nameIndex` 选择顺序（国家/城市/数据中心取第一个非空）。
     const remark = city || country || colo
-    // country 兜底：有国家列用国家列；否则按 colo 推断
-    const countryCode = country || countryOfColo(colo.toUpperCase())
+    // 保留 CSV 原始国家文本（如「美国」「香港」），国家筛选在 filterByCountries 中统一按 ISO-2 归一化（M-16）
+    const countryValue = country || countryOfColo(colo.toUpperCase())
 
     const entry: NodeEntry = {
       ip: clean.ip,
@@ -478,7 +487,7 @@ export function parseCsvText(text: string, options: CsvParseOptions = {}): CsvPa
       latency,
       speed,
       source: 'addcsv',
-      country: countryCode,
+      country: countryValue,
     }
     entries.push(entry)
   }
@@ -580,7 +589,10 @@ export function sampleFromCidrs(cidrs: readonly string[], count: number): string
     if (!ip || !isIpv4(ip)) continue
     const prefix = Number(prefixText)
     if (!Number.isInteger(prefix) || prefix < 8 || prefix > 32) continue
-    usable.push({ base: ipv4ToInt(ip), hostBits: 32 - prefix })
+    const hostBits = 32 - prefix
+    // 对 base 做网络掩码，防止非对齐 CIDR 采样越界到相邻网段（H-1）
+    const mask = hostBits === 32 ? 0 : (0xffffffff << hostBits) >>> 0
+    usable.push({ base: (ipv4ToInt(ip) & mask) >>> 0, hostBits })
   }
   if (usable.length === 0 || count <= 0) return []
 
@@ -691,12 +703,32 @@ export function parseCountryFilter(text: string): string[] {
   ]
 }
 
-/** 按国家筛选（只保留 colo 已知且匹配的条目；未知机房一律排除） */
+/** 中文国家名 → ISO-2 代码反向映射（支持 CSV 中写「香港」「日本」等中文名，M-16） */
+const COUNTRY_NAME_TO_CODE: Map<string, string> = (() => {
+  const map = new Map<string, string>()
+  for (const [code, name] of Object.entries(COUNTRY_NAMES)) {
+    map.set(name, code)
+    if (code === 'HK' || code === 'MO' || code === 'TW') {
+      map.set(`中国${name}`, code)
+    }
+  }
+  return map
+})()
+
+function normalizeCountryCode(raw: string): string {
+  const text = String(raw ?? '').trim()
+  if (!text) return ''
+  const upper = text.toUpperCase()
+  if (upper.length === 2 && isKnownCountry(upper)) return upper
+  return COUNTRY_NAME_TO_CODE.get(text) ?? ''
+}
+
+/** 按国家筛选（只保留 colo 或国家列已知且匹配的条目；未知机房一律排除） */
 export function filterByCountries(entries: NodeEntry[], countries: string[]): NodeEntry[] {
   if (countries.length === 0) return entries
-  const wanted = new Set(countries)
+  const wanted = new Set(countries.map((c) => normalizeCountryCode(c) || c.trim().toUpperCase()))
   return entries.filter((entry) => {
-    const country = entry.country || countryOfColo(entry.colo)
+    const country = normalizeCountryCode(entry.country ?? '') || countryOfColo(entry.colo)
     return country !== '' && wanted.has(country)
   })
 }
@@ -705,13 +737,10 @@ export function filterByCountries(entries: NodeEntry[], countries: string[]): No
 /* 合并                                                                */
 /* ------------------------------------------------------------------ */
 
-/** 池键 → 中文显示名 */
+/** 池键 → 中文显示名（用于面板概览来源统计与 sing-box 来源分组，不再拼入单条节点名前缀） */
 export const POOL_LABELS = {
   official: '官方优选IP',
   domain: '优选域名',
-  // 手动优选池的前缀只留「优选」两个字，族标记由**备注**提供
-  // （`IPv4_…` / `IPv6_…`），于是节点名变成 `优选IPv4_SJC圣何塞_12_35.5`。
-  // 这样族信息不用控制面再算一遍，数据面也只是字符串拼接。
   manual: '优选',
   api: '远程API',
   csv: '测速CSV',
@@ -1162,7 +1191,8 @@ export async function collectNodes(
     )
   }
 
-  // 国家筛选
+  // 国家筛选（保留截断后的候选作为 0 命中回退，避免撤销 candidateCap 保护，M-16）
+  const cappedGroups = groups
   if (countries.length > 0 && groups.length > 0) {
     const before = groups.reduce((n, g) => n + g.entries.length, 0)
     groups = groups
@@ -1170,8 +1200,8 @@ export async function collectNodes(
       .filter((g) => g.entries.length > 0)
     const after = groups.reduce((n, g) => n + g.entries.length, 0)
     if (after === 0) {
-      // 筛完为空：宁可回落也不要给用户一个空订阅
-      groups = buildGroups(sourceParts)
+      // 筛完为空：宁可回落也不要给用户一个空订阅（保留 candidateCap 截断）
+      groups = cappedGroups
       errors.push(
         `国家筛选（${countries.join('/')}）后无可用节点：随机优选 IP 的机房未知，请先跑一次本地优选再按国家筛选；已忽略该筛选`
       )
@@ -1325,7 +1355,7 @@ function resolveGroups(ctx: RenderContext): PoolGroup[] {
   return [{ key: 'official', name: '节点', entries: ctx.nodes }]
 }
 
-function nodeLabel(entry: NodeEntry, protocol: string, index: number, groupName = ''): string {
+function nodeLabel(entry: NodeEntry, protocol: string, index: number): string {
   const raw = entry.remark && !/^[\d.]+$/.test(entry.remark) ? entry.remark : entry.ip
   // 扫描器备注形如 `IPv4_SJC圣何塞_491_6.12`（族_机房_延迟_速度）。
   //
@@ -1344,11 +1374,25 @@ function nodeLabel(entry: NodeEntry, protocol: string, index: number, groupName 
   const code = entry.colo.toUpperCase()
   const hasColo = code !== '' && (base.toUpperCase().includes(code) || (label !== '' && base.includes(label)))
   const colo = label && entry.colo !== base && !hasColo ? ` ${label}` : ''
-  // 备注以族标记开头（`IPv4_` / `IPv6_`）时前缀直接贴上、**不留空格** ——
-  // 节点名就是 `优选IPv4_SJC圣何塞_35.5 #1`；其它池仍用空格分隔。
-  const tight = /^IPv[46]_/.test(base)
-  const prefix = groupName ? `${groupName}${tight ? '' : ' '}` : ''
-  return `${prefix}${base}${colo} #${index + 1}${protocol === 'trojan' ? ' Trojan' : ''}`
+  // 不拼来源前缀（官方优选IP / 优选域名 / 优选 / 远程API / 测速CSV），
+  // 由调用方按全订阅全局递增 index（#1, #2, …）编号并做撞名兜底。
+  return `${base}${colo} #${index + 1}${protocol === 'trojan' ? ' Trojan' : ''}`
+}
+
+/**
+ * 节点名撞名兜底：去掉来源前缀后，全局递增 `#1 / #2 / …` 常规情况下已唯一，
+ * 但若用户备注自带 `#序号`/后缀或撞到保留策略组名仍可能重名。
+ * Clash 与 sing-box 遇到重名节点/组名会整份订阅加载失败，这里按归一键判重并追加 `(2)`。
+ */
+function uniqueNodeName(raw: string, used: Set<string>, normalizeKey?: (name: string) => string): string {
+  const keyOf = normalizeKey ?? ((s: string) => s.toLowerCase())
+  let candidate = raw
+  let suffix = 2
+  while (used.has(keyOf(candidate))) {
+    candidate = `${raw} (${suffix++})`
+  }
+  used.add(keyOf(candidate))
+  return candidate
 }
 
 function hostForUri(ip: string): string {
@@ -1535,12 +1579,19 @@ function echParam(ctx: RenderContext): string {
 /**
  * 构造 Xray XHTTP `extra` JSON（纯字符串字面量拼接，满足 8000119 控制面 literals 脱敏）。
  *
- * 不能用 `JSON.stringify({ noGRPCHeader: true, xmux: { ... } })`：
+ * 不能用 `JSON.stringify({ xmux: { ... } })`：
  * 控制面脱敏只编码字符串字面量、不改写对象属性名，直接写对象字面量会把
- * `noGRPCHeader` / `xmux` / `maxConcurrency` 等明文留在 `control.js` 产物里。
+ * `xmux` / `maxConcurrency` / `maxConnections` 等明文留在 `control.js` 产物里。
+ *
+ * ⚠️ 绝不要下发 `noGRPCHeader: true`：
+ *   - 在 Xray-core（`splithttp/config.go:FillStreamRequest`）与 Mihomo（`xhttp/config.go:FillStreamRequest`）中，
+ *     只有 `stream-one` / `stream-up` 会检查 `NoGRPCHeader`，默认发送 `Content-Type: application/grpc`；
+ *   - Cloudflare HTTP/2 边缘对普通 POST 会缓冲请求体等待 EOF，导致 `stream-one` / `stream-up` 全双工死锁连不上；
+ *     正是 `Content-Type: application/grpc` 指示边缘关闭请求体缓冲、即时流式透传给 Worker；
+ *   - `packet-up` 走 `FillPacketRequest`，根本不发送 `application/grpc`，设 `noGRPCHeader` 无效且多余。
  */
 export function buildXhttpExtraJson(config: UserConfig, mode: 'packet-up' | 'stream-one' | 'stream-up'): string {
-  const parts: string[] = ['"noGRPCHeader":true']
+  const parts: string[] = []
   const padding = normalizeRangeOrInt(config.xhttpPaddingBytes, '100-1000', 0, 4096, true)
   if (padding) {
     parts.push(`"xPaddingBytes":${JSON.stringify(padding)}`)
@@ -1550,19 +1601,17 @@ export function buildXhttpExtraJson(config: UserConfig, mode: 'packet-up' | 'str
     const minInterval = normalizeRangeOrInt(config.xhttpMinPostIntervalMs, '30-50', 0, 5000)
     parts.push(`"scMaxEachPostBytes":${JSON.stringify(maxPost)}`)
     parts.push(`"scMinPostsIntervalMs":${JSON.stringify(minInterval)}`)
-    parts.push('"scMaxBufferedPosts":32')
-  } else if (mode === 'stream-up') {
-    parts.push('"scStreamUpServerSecs":"20-80"')
   }
   if (config.xhttpXmux !== false) {
-    const maxConc = normalizeRangeOrInt(config.xhttpMaxConcurrency, '8-16', 1, 100)
+    const maxConn = normalizeRangeOrInt(config.xhttpMaxConnections, '', 1, 64, true)
+    const maxConc = maxConn ? '' : normalizeRangeOrInt(config.xhttpMaxConcurrency, '8-16', 1, 100)
     const maxReq = normalizeRangeOrInt(config.xhttpHMaxRequestTimes, '600-850', 10, 10000)
     const maxSecs = normalizeRangeOrInt(config.xhttpHMaxReusableSecs, '1800-3000', 60, 86400)
-    const rawKa = Number(config.xhttpKeepAlive)
-    const keepAlive =
-      Number.isFinite(rawKa) && (rawKa === 0 || (rawKa >= 10 && rawKa <= 120)) ? Math.round(rawKa) : 45
+    const keepAlive = normalizeXhttpKeepAlive(config.xhttpKeepAlive, 0)
     const xmuxParts = [
-      `"maxConcurrency":${JSON.stringify(maxConc)}`,
+      maxConn
+        ? `"maxConnections":${JSON.stringify(maxConn)}`
+        : `"maxConcurrency":${JSON.stringify(maxConc)}`,
       '"cMaxReuseTimes":"64-128"',
       `"hMaxRequestTimes":${JSON.stringify(maxReq)}`,
       `"hMaxReusableSecs":${JSON.stringify(maxSecs)}`,
@@ -1570,7 +1619,7 @@ export function buildXhttpExtraJson(config: UserConfig, mode: 'packet-up' | 'str
     ]
     parts.push(`"xmux":{${xmuxParts.join(',')}}`)
   }
-  return `{${parts.join(',')}}`
+  return parts.length > 0 ? `{${parts.join(',')}}` : ''
 }
 
 /** 生成 VLESS 分享链接 */
@@ -1593,11 +1642,15 @@ export function vlessUri(
     const alpn = normalizeXhttpAlpn(ctx.config.xhttpAlpn, 'h2')
     params.set('mode', mode)
     params.set('alpn', alpn)
-    const fp = normalizeClientFingerprint(ctx.config.clientFingerprint, 'chrome')
-    if (fp) params.set('fp', fp)
-    params.set('extra', buildXhttpExtraJson(ctx.config, mode))
+    // 开启 ECH 时不下发 uTLS fp（与 Clash 同口径，避免 ECH + uTLS 握手必败，M-16）
+    if (!ctx.config.ech) {
+      const fp = normalizeClientFingerprint(ctx.config.clientFingerprint, 'chrome')
+      if (fp) params.set('fp', fp)
+    }
+    const extra = buildXhttpExtraJson(ctx.config, mode)
+    if (extra) params.set('extra', extra)
   }
-  const name = encodeURIComponent(label ?? nodeLabel(entry, 'vless', ctx.nodes.indexOf(entry)))
+  const name = encodeURIComponent(label ?? nodeLabel(entry, 'vless', Math.max(0, ctx.nodes.indexOf(entry))))
   // 协议名运行时拼接：产物里不留完整的协议 URI 特征串（部署期静态特征查杀）
   const scheme = ['vle', 'ss'].join('')
   return `${scheme}://${ctx.config.uuid}@${hostForUri(entry.ip)}:${entry.port}?${params.toString()}${echParam(ctx)}#${name}`
@@ -1611,7 +1664,7 @@ export function trojanUri(entry: NodeEntry, ctx: RenderContext, label?: string):
   params.set('type', 'ws')
   params.set('host', ctx.domain)
   params.set('path', ctx.config.trojanPath)
-  const name = encodeURIComponent(label ?? nodeLabel(entry, 'trojan', ctx.nodes.indexOf(entry)))
+  const name = encodeURIComponent(label ?? nodeLabel(entry, 'trojan', Math.max(0, ctx.nodes.indexOf(entry))))
   const scheme = ['tro', 'jan'].join('')
   return `${scheme}://${encodeURIComponent(ctx.config.trojanPassword)}@${hostForUri(entry.ip)}:${entry.port}?${params.toString()}${echParam(ctx)}#${name}`
 }
@@ -1707,21 +1760,25 @@ export function renderClash(ctx: RenderContext): string {
     return fp ? [`    client-fingerprint: ${yamlFingerprint(fp)}`] : []
   }
 
+  const usedNames = new Set<string>(['cfpilot', '自动选择', '故障转移', '优选ipv4', '优选ipv6'])
+  const clashNameKey = (s: string): string => s.replace(/[\u0000-\u001f\u007f]/g, '').toLowerCase()
+  let globalIndex = 0
+
   for (const group of resolveGroups(ctx)) {
-    group.entries.forEach((entry, index) => {
-      // 分组名由 nodeLabel 自己拼（族标记开头时不留空格 → `优选IPv4_…`）
-      const baseLabel = nodeLabel(entry, 'vless', index, group.name)
+    for (const entry of group.entries) {
+      const baseLabel = nodeLabel(entry, 'vless', globalIndex++)
       const bucket = entry.ip.includes(':') ? familyNames.v6 : familyNames.v4
       // 端口展开：勾了多个端口时每个端口生成一份，label 加后缀区分
       for (const port of portsForEntry(entry, ctx)) {
         const portSuffix = ctx.ports.length > 1 ? `:${port}` : ''
         const label = `${baseLabel}${portSuffix}`
         if (wantVless) {
-          allNames.push(label)
-          bucket.push(label)
+          const wsLabel = uniqueNodeName(label, usedNames, clashNameKey)
+          allNames.push(wsLabel)
+          bucket.push(wsLabel)
           proxies.push(
             [
-              `  - name: ${yamlQuote(label)}`,
+              `  - name: ${yamlQuote(wsLabel)}`,
               `    type: vless`,
               `    uuid: ${ctx.config.uuid}`,
               `    server: ${entry.ip}`,
@@ -1740,10 +1797,9 @@ export function renderClash(ctx: RenderContext): string {
         }
         if (wantXhttp) {
           // VLESS + XHTTP（mihomo 1.19+）：network: xhttp + xhttp-opts（含面向 CF 调优的 reuse-settings）。
-          const xhttpLabel = `${label} XHTTP`
+          const xhttpLabel = uniqueNodeName(`${label} XHTTP`, usedNames, clashNameKey)
           const xMode = normalizeXhttpMode(ctx.config.xhttpMode)
           const xAlpn = normalizeXhttpAlpn(ctx.config.xhttpAlpn, 'h2')
-          const alpnList = xAlpn.split(',').join(', ')
           const xPad = normalizeRangeOrInt(ctx.config.xhttpPaddingBytes, '100-1000', 0, 4096, true)
           const xPostBytes = normalizeRangeOrInt(
             ctx.config.xhttpMaxPostBytes,
@@ -1751,27 +1807,29 @@ export function renderClash(ctx: RenderContext): string {
             16384,
             10 * 1024 * 1024
           )
+          const xMinInterval = normalizeRangeOrInt(ctx.config.xhttpMinPostIntervalMs, '30-50', 0, 5000)
           const xOptLines = [
             `    xhttp-opts:`,
             `      path: ${yamlQuote(ctx.config.xhttpPath)}`,
             `      host: ${ctx.domain}`,
             `      mode: ${xMode}`,
-            `      no-grpc-header: true`,
           ]
           if (xPad) xOptLines.push(`      x-padding-bytes: ${yamlQuote(xPad)}`)
           if (xMode === 'packet-up') {
             xOptLines.push(`      sc-max-each-post-bytes: ${yamlQuote(xPostBytes)}`)
+            xOptLines.push(`      sc-min-posts-interval-ms: ${yamlQuote(xMinInterval)}`)
           }
           if (ctx.config.xhttpXmux !== false) {
-            const maxConc = normalizeRangeOrInt(ctx.config.xhttpMaxConcurrency, '8-16', 1, 100)
+            const maxConn = normalizeRangeOrInt(ctx.config.xhttpMaxConnections, '', 1, 64, true)
+            const maxConc = maxConn ? '' : normalizeRangeOrInt(ctx.config.xhttpMaxConcurrency, '8-16', 1, 100)
             const maxReq = normalizeRangeOrInt(ctx.config.xhttpHMaxRequestTimes, '600-850', 10, 10000)
             const maxSecs = normalizeRangeOrInt(ctx.config.xhttpHMaxReusableSecs, '1800-3000', 60, 86400)
-            const rawKa = Number(ctx.config.xhttpKeepAlive)
-            const keepAlive =
-              Number.isFinite(rawKa) && (rawKa === 0 || (rawKa >= 10 && rawKa <= 120)) ? Math.round(rawKa) : 45
+            const keepAlive = normalizeXhttpKeepAlive(ctx.config.xhttpKeepAlive, 0)
             xOptLines.push(
               `      reuse-settings:`,
-              `        max-concurrency: ${yamlQuote(maxConc)}`,
+              maxConn
+                ? `        max-connections: ${yamlQuote(maxConn)}`
+                : `        max-concurrency: ${yamlQuote(maxConc)}`,
               `        c-max-reuse-times: "64-128"`,
               `        h-max-request-times: ${yamlQuote(maxReq)}`,
               `        h-max-reusable-secs: ${yamlQuote(maxSecs)}`,
@@ -1790,7 +1848,7 @@ export function renderClash(ctx: RenderContext): string {
               `    network: xhttp`,
               `    tls: true`,
               `    servername: ${ctx.domain}`,
-              `    alpn: [${alpnList}]`,
+              `    alpn: [${xAlpn}]`,
               ...fingerprintLines(),
               ...echLines(),
               ...xOptLines,
@@ -1798,7 +1856,7 @@ export function renderClash(ctx: RenderContext): string {
           )
         }
         if (wantTrojan) {
-          const trojanLabel = `${label} Trojan`
+          const trojanLabel = uniqueNodeName(`${label} Trojan`, usedNames, clashNameKey)
           allNames.push(trojanLabel)
           bucket.push(trojanLabel)
           proxies.push(
@@ -1821,7 +1879,7 @@ export function renderClash(ctx: RenderContext): string {
           )
         }
       }
-    })
+    }
   }
 
   lines.push('# CFPilot 自动生成订阅')
@@ -1869,9 +1927,16 @@ export function renderClash(ctx: RenderContext): string {
   //
   // ⚠️ 必须在写 proxy-groups **之前**算好：ini 里定义的组要并进
   // proxy-groups 段（Clash 要求所有组都在这个键下）。
+  const extraRouteGroups: string[] = []
+  if (allNames.length > 0) {
+    extraRouteGroups.push('故障转移')
+    if (familyNames.v4.length > 0) extraRouteGroups.push('优选IPv4')
+    if (familyNames.v6.length > 0) extraRouteGroups.push('优选IPv6')
+  }
   const route = renderRouteSections(ctx.routeProfile ?? '', {
     mainGroup: ROUTE_MAIN_GROUP,
-    autoGroup: '自动选择',
+    autoGroup: allNames.length > 0 ? '自动选择' : ROUTE_MAIN_GROUP,
+    extraGroups: extraRouteGroups,
   })
 
   lines.push('proxies:')
@@ -1882,13 +1947,17 @@ export function renderClash(ctx: RenderContext): string {
   lines.push('  - name: "CFPilot"')
   lines.push('    type: select')
   lines.push('    proxies:')
-  lines.push('      - "自动选择"')
-  lines.push('      - "故障转移"')
-  // 族分组挂在主手动分组之下：想只走 IPv6（或只走 IPv4）时直接选它
-  if (familyNames.v4.length > 0) lines.push('      - "优选IPv4"')
-  if (familyNames.v6.length > 0) lines.push('      - "优选IPv6"')
-  if (allNames.length === 0) lines.push('      []')
-  else for (const name of allNames) lines.push(`      - ${yamlQuote(name)}`)
+  if (allNames.length === 0) {
+    // 空节点池回落 DIRECT，避免在块序列后追加 `[]` 破坏 YAML 且杜绝悬空组引用（H-6）
+    lines.push('      - DIRECT')
+  } else {
+    lines.push('      - "自动选择"')
+    lines.push('      - "故障转移"')
+    // 族分组挂在主手动分组之下：想只走 IPv6（或只走 IPv4）时直接选它
+    if (familyNames.v4.length > 0) lines.push('      - "优选IPv4"')
+    if (familyNames.v6.length > 0) lines.push('      - "优选IPv6"')
+    for (const name of allNames) lines.push(`      - ${yamlQuote(name)}`)
+  }
   if (allNames.length > 0) {
     lines.push('')
     lines.push('  - name: "自动选择"')
@@ -2014,36 +2083,45 @@ export function renderSingbox(ctx: RenderContext): string {
     ...utlsField(),
   })
 
-  for (const group of resolveGroups(ctx)) {
+  const resolvedGroups = resolveGroups(ctx)
+  const usedTags = new Set<string>(['direct', 'cfpilot', ...resolvedGroups.map((g) => g.name.toLowerCase())])
+  let globalIndex = 0
+
+  for (const group of resolvedGroups) {
     const members: string[] = []
-    group.entries.forEach((entry, index) => {
-      const baseLabel = `${group.name} ${nodeLabel(entry, 'vless', index, '')}`
+    for (const entry of group.entries) {
+      const baseLabel = nodeLabel(entry, 'vless', globalIndex++)
       for (const port of portsForEntry(entry, ctx)) {
         const portSuffix = ctx.ports.length > 1 ? `:${port}` : ''
         const label = `${baseLabel}${portSuffix}`
-        const trojanTag = `${label} Trojan`
-        if (wantVless) members.push(label)
-        if (wantTrojan) members.push(trojanTag)
-        if (wantVless) outbounds.push({
-          type: 'vless',
-          tag: label,
-          server: entry.ip,
-          server_port: port,
-          uuid: ctx.config.uuid,
-          tls: tlsField(),
-          transport: { type: 'ws', path: ctx.config.wsPath, headers: { Host: ctx.domain } },
-        })
-        if (wantTrojan) outbounds.push({
-          type: 'trojan',
-          tag: trojanTag,
-          server: entry.ip,
-          server_port: port,
-          password: ctx.config.trojanPassword,
-          tls: tlsField(),
-          transport: { type: 'ws', path: ctx.config.trojanPath, headers: { Host: ctx.domain } },
-        })
+        if (wantVless) {
+          const vlessTag = uniqueNodeName(label, usedTags)
+          members.push(vlessTag)
+          outbounds.push({
+            type: 'vless',
+            tag: vlessTag,
+            server: entry.ip,
+            server_port: port,
+            uuid: ctx.config.uuid,
+            tls: tlsField(),
+            transport: { type: 'ws', path: ctx.config.wsPath, headers: { Host: ctx.domain } },
+          })
+        }
+        if (wantTrojan) {
+          const trojanTag = uniqueNodeName(`${label} Trojan`, usedTags)
+          members.push(trojanTag)
+          outbounds.push({
+            type: 'trojan',
+            tag: trojanTag,
+            server: entry.ip,
+            server_port: port,
+            password: ctx.config.trojanPassword,
+            tls: tlsField(),
+            transport: { type: 'ws', path: ctx.config.trojanPath, headers: { Host: ctx.domain } },
+          })
+        }
       }
-    })
+    }
     if (members.length > 0) groupTags.push({ tag: group.name, members })
   }
 
@@ -2106,6 +2184,15 @@ function safeSurgeName(raw: string, used: Set<string>): string {
   return candidate
 }
 
+/** Surge 参数值安全转义：含逗号、分号、井号、注释或引号时用双引号包裹，剥离换行（M-16） */
+function surgeParamValue(raw: string): string {
+  const safe = String(raw ?? '').replace(/[\r\n]/g, '')
+  if (/[,;#"'\s]|\/\//.test(safe)) {
+    return `"${safe.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+  }
+  return safe
+}
+
 /** 生成单条 Surge [Proxy] 声明（仅 VLESS-WS / Trojan-WS）。 */
 function surgeProxy(
   name: string,
@@ -2118,12 +2205,12 @@ function surgeProxy(
   const host = entry.ip.replace(/^\[|\]$/g, '')
   const rawPath = variant === 'trojan' ? ctx.config.trojanPath : ctx.config.wsPath
   const path = rawPath && rawPath.startsWith('/') ? rawPath : `/${rawPath || ''}`
-  const ws = `ws=true, ws-path=${path}` +
-    (ctx.domain ? `, sni=${ctx.domain}, ws-headers=Host:${ctx.domain}` : '')
+  const ws = `ws=true, ws-path=${surgeParamValue(path)}` +
+    (ctx.domain ? `, sni=${surgeParamValue(ctx.domain)}, ws-headers=${surgeParamValue(`Host:${ctx.domain}`)}` : '')
   // Trojan 始终走 TLS，不需要 tls=true；sni 才是证书校验名。
   return variant === 'trojan'
-    ? `${name} = trojan, ${host}, ${port}, password=${ctx.config.trojanPassword}, ${ws}`
-    : `${name} = vless, ${host}, ${port}, username=${ctx.config.uuid}, ${ws}, tls=true`
+    ? `${name} = trojan, ${host}, ${port}, password=${surgeParamValue(ctx.config.trojanPassword)}, ${ws}`
+    : `${name} = vless, ${host}, ${port}, username=${surgeParamValue(ctx.config.uuid)}, ${ws}, tls=true`
 }
 
 /**
@@ -2135,14 +2222,15 @@ function surgeProxy(
 export function renderSurge(ctx: RenderContext): string {
   // 只下发 WS 形态：XHTTP 并非所有 Surge 版本都稳定支持，先保证 profile 能导入。
   const variants = resolveSubVariants(ctx.config.subVariants, ctx.config, WS_ONLY_VARIANTS)
-  const used = new Set<string>()
+  const used = new Set<string>(['cfpilot', 'cfpilot auto'])
   const proxies: string[] = []
   const names: string[] = []
+  let globalIndex = 0
 
   for (const group of resolveGroups(ctx)) {
-    group.entries.forEach((entry, index) => {
+    for (const entry of group.entries) {
+      const base = nodeLabel(entry, 'vless', globalIndex++)
       for (const port of portsForEntry(entry, ctx)) {
-        const base = nodeLabel(entry, 'vless', index, group.name)
         const portSuffix = ctx.ports.length > 1 ? `:${port}` : ''
         for (const variant of variants) {
           const protocolSuffix = variant === 'trojan' ? ' Trojan' : ' WS'
@@ -2151,7 +2239,7 @@ export function renderSurge(ctx: RenderContext): string {
           proxies.push(surgeProxy(name, variant, entry, port, ctx))
         }
       }
-    })
+    }
   }
 
   const groups: string[] = []
@@ -2188,20 +2276,22 @@ export function renderSurge(ctx: RenderContext): string {
 export function renderBase64(ctx: RenderContext): string {
   const links: string[] = []
   const variants = resolveSubVariants(ctx.config.subVariants, ctx.config)
+  const usedNames = new Set<string>()
+  let globalIndex = 0
   for (const group of resolveGroups(ctx)) {
-    group.entries.forEach((entry, index) => {
-      const baseLabel = nodeLabel(entry, 'vless', index, group.name)
+    for (const entry of group.entries) {
+      const baseLabel = nodeLabel(entry, 'vless', globalIndex++)
       for (const port of portsForEntry(entry, ctx)) {
         const portSuffix = ctx.ports.length > 1 ? `:${port}` : ''
         const label = `${baseLabel}${portSuffix}`
         const ported = { ...entry, port }
         for (const variant of variants) {
-          if (variant === 'vless-ws') links.push(vlessUri(ported, ctx, 'ws', `${label} WS`))
-          else if (variant === 'vless-xhttp') links.push(vlessUri(ported, ctx, 'xhttp', `${label} XHTTP`))
-          else links.push(trojanUri(ported, ctx, `${label} Trojan`))
+          if (variant === 'vless-ws') links.push(vlessUri(ported, ctx, 'ws', uniqueNodeName(`${label} WS`, usedNames)))
+          else if (variant === 'vless-xhttp') links.push(vlessUri(ported, ctx, 'xhttp', uniqueNodeName(`${label} XHTTP`, usedNames)))
+          else links.push(trojanUri(ported, ctx, uniqueNodeName(`${label} Trojan`, usedNames)))
         }
       }
-    })
+    }
   }
   return base64Encode(links.join('\n'))
 }

@@ -108,13 +108,14 @@ interface XhttpSession {
   id: string
   mode: 'packet-up' | 'stream-up' | undefined
   streamUpload: XhttpStreamUpload | undefined
-  closeWaiters: Array<() => void>
+  closeWaiters: Array<(reason: unknown) => void>
   createdAt: number
   lastUploadAt: number
   lastDownlinkAt: number
   lastActivityAt: number
   header: VlessHeader | undefined
   countedPendingAssoc: boolean
+  unauthReservedBytes: number
   headerWaiters: Array<(header: VlessHeader | null) => void>
   tunnel: XhttpOutboundTunnel | null
   window: SeqRingWindow
@@ -137,11 +138,16 @@ const SWEEP_INTERVAL_MS = 5_000
 const PACKET_MAX_BYTES = 10 * 1024 * 1024
 /** seq=0 认证前首包硬上限：256 KiB */
 const UNAUTH_FIRST_CHUNK_MAX_BYTES = 256 * 1024
+/** 未鉴权乱序 seq>=1 单包上限（512 KiB，覆盖客户端默认 scMaxEachPostBytes，防 4 包占满 32 MiB 账本） */
+const UNAUTH_PENDING_CHUNK_MAX_BYTES = 512 * 1024
+/** 全实例未鉴权乱序暂存总预算上限：4 MiB（保留 28 MiB 给已鉴权会话，H-16） */
+const UNAUTH_GLOBAL_MEMORY_BUDGET = 4 * 1024 * 1024
 
 /** Isolate 级 32 MiB 内存账本：packet-up / stream-up 窗口与首包留存共享上限 */
 const xhttpLedger = createIsolateMemoryLedger(XHTTP_ISOLATE_MEMORY_BUDGET)
 const sweepState = { at: 0 }
 const pendingAssocState = { count: 0 }
+const unauthBufferState = { bytes: 0 }
 
 /** 供 /__diag 读取的 XHTTP 实时内存与会话水位 */
 export function xhttpSessionStats(): {
@@ -167,6 +173,7 @@ export function clearXhttpSessions(): void {
   xhttpLedger.reset()
   sweepState.at = 0
   pendingAssocState.count = 0
+  unauthBufferState.bytes = 0
 }
 
 function isSessionIdle(session: XhttpSession, now: number): boolean {
@@ -191,7 +198,7 @@ function sweepIdleSessions(now: number, force: boolean): void {
     if (
       value.closed ||
       isSessionIdle(value, now) ||
-      (!value.header && now - value.createdAt > 30 * 60_000)
+      (!value.header && now - value.createdAt > SESSION_ASSOCIATE_MS)
     ) {
       closeSession(key, value)
     }
@@ -240,6 +247,7 @@ function getOrCreateSession(
     lastActivityAt: now,
     header: undefined,
     countedPendingAssoc: true,
+    unauthReservedBytes: 0,
     headerWaiters: [],
     tunnel: null,
     window: new SeqRingWindow(xhttpLedger, PACKET_MAX_BUFFERED),
@@ -267,10 +275,17 @@ function decrementPendingAssoc(session: XhttpSession): void {
   pendingAssocState.count = Math.max(0, pendingAssocState.count - 1)
 }
 
+function releaseUnauthBudget(session: XhttpSession): void {
+  if (session.unauthReservedBytes <= 0) return
+  unauthBufferState.bytes = Math.max(0, unauthBufferState.bytes - session.unauthReservedBytes)
+  session.unauthReservedBytes = 0
+}
+
 function closeSession(id: string, session: XhttpSession, reason: unknown = 'session closed'): void {
   if (session.closed) return
   session.closed = true
   decrementPendingAssoc(session)
+  releaseUnauthBudget(session)
 
   for (const waiter of session.headerWaiters) {
     try {
@@ -284,12 +299,9 @@ function closeSession(id: string, session: XhttpSession, reason: unknown = 'sess
   session.signalResolve = null
   session.streamUpload?.stop()
 
-  for (const resolve of session.closeWaiters) resolve()
+  // 由拥有下行 GET I/O 上下文的 closeWaiters 关闭 tunnel（避免非 DO 跨请求关闭 socket，M-6）
+  for (const resolve of session.closeWaiters) resolve(reason)
   session.closeWaiters = []
-
-  if (session.mode !== 'stream-up' && session.tunnel) {
-    void session.tunnel.close(reason)
-  }
 
   session.window.clearAll()
   XHTTP_SESSIONS.delete(id)
@@ -321,6 +333,7 @@ function waitForHeader(session: XhttpSession, timeoutMs: number): Promise<VlessH
 function publishHeader(session: XhttpSession, header: VlessHeader): void {
   session.header = header
   decrementPendingAssoc(session)
+  releaseUnauthBudget(session)
   const waiters = session.headerWaiters
   session.headerWaiters = []
   for (const waiter of waiters) {
@@ -404,45 +417,38 @@ async function handlePacketUpChunk(
 ): Promise<Response | null> {
   XHTTP_COUNTERS.packetUpChunks += 1
   const trafficLimit = (config.dataBudgetMB || 0) * 1024 * 1024
-  const session = getOrCreateSession(sessionId, trafficLimit, 'upload', seq === 0)
-  if (!session) {
-    recordXhttpDiagnostics(sessionId, { kind: 'session-limit', message: '会话数已达上限', candidate: '' }, '会话数已达上限')
-    return null
-  }
-  if (session.closed) return null
-  if (session.mode === 'stream-up') return null
-  if (!session.mode) {
-    session.mode = 'packet-up'
-    XHTTP_COUNTERS.packetUpSessions += 1
-  }
 
-  const isFirstChunk = seq === 0 && !session.header
-  const declared = Number(request.headers.get('content-length') ?? '')
-  const limit = isFirstChunk ? UNAUTH_FIRST_CHUNK_MAX_BYTES : PACKET_MAX_BYTES
-  if (Number.isFinite(declared) && declared > limit) {
-    if (isFirstChunk) closeSession(sessionId, session, 'packet-too-large')
-    recordXhttpDiagnostics(sessionId, { kind: 'packet-too-large', message: '分包超出上限', candidate: '' }, '分包超出上限')
-    return null
-  }
+  // seq === 0 必须先读取并完成 VLESS 鉴权，再创建会话（H-16 / M-5）：
+  // 防止未鉴权 seq=0 绕过 SESSION_MAX_PENDING_ASSOC，并消除双 seq=0 并发竞态。
+  if (seq === 0) {
+    const existing = XHTTP_SESSIONS.get(sessionId)
+    if (existing && (existing.closed || existing.mode === 'stream-up')) return null
 
-  // readBodyLimited 已返回全新独占 Uint8Array，后续入窗无需再做 body.slice() 拷贝
-  const body = await readBodyLimited(request, limit)
-  if (!body) {
-    if (isFirstChunk) closeSession(sessionId, session, 'packet-too-large')
-    recordXhttpDiagnostics(
-      sessionId,
-      { kind: 'packet-too-large', message: '分包超出上限或读取失败', candidate: '' },
-      '分包超出上限或读取失败'
-    )
-    return null
-  }
+    const declared = Number(request.headers.get('content-length') ?? '')
+    if (Number.isFinite(declared) && declared > UNAUTH_FIRST_CHUNK_MAX_BYTES) {
+      if (existing && !existing.header) closeSession(sessionId, existing, 'packet-too-large')
+      recordXhttpDiagnostics(sessionId, { kind: 'packet-too-large', message: '分包超出上限', candidate: '' }, '分包超出上限')
+      return null
+    }
 
-  let payload: Uint8Array
-  if (isFirstChunk) {
+    const body = await readBodyLimited(request, UNAUTH_FIRST_CHUNK_MAX_BYTES)
+    if (!body) {
+      const cur = XHTTP_SESSIONS.get(sessionId)
+      if (cur && !cur.header) closeSession(sessionId, cur, 'packet-too-large')
+      recordXhttpDiagnostics(
+        sessionId,
+        { kind: 'packet-too-large', message: '分包超出上限或读取失败', candidate: '' },
+        '分包超出上限或读取失败'
+      )
+      return null
+    }
+
     const parsed = parseVlessBuffer(body, config.uuid)
     if (!parsed) {
       const mismatch = vlessAuthFailed(body, config.uuid)
-      closeSession(sessionId, session, 'header-invalid')
+      // 仅关闭尚未鉴权的会话；已鉴权会话不受伪造重复 seq=0 干扰（M-5）
+      const cur = XHTTP_SESSIONS.get(sessionId)
+      if (cur && !cur.header) closeSession(sessionId, cur, 'header-invalid')
       recordXhttpDiagnostics(
         sessionId,
         {
@@ -454,36 +460,118 @@ async function handlePacketUpChunk(
       )
       return null
     }
+
     const reject = validateVlessHeader(parsed.header)
     if (reject) {
-      closeSession(sessionId, session, reject)
+      const cur = XHTTP_SESSIONS.get(sessionId)
+      if (cur && !cur.header) closeSession(sessionId, cur, reject)
       recordXhttpDiagnostics(sessionId, { kind: 'header-unsupported', message: reject, candidate: '' }, '协议头不支持：' + reject)
       return null
     }
+
     const isTcp = parsed.header.command === VLESS_COMMAND_TCP
     const isUdpDns =
       parsed.header.command === VLESS_COMMAND_UDP &&
       config.udpDns === 'doh' &&
       parsed.header.port === 53
     if (!isTcp && !isUdpDns) {
-      closeSession(sessionId, session, 'unsupported UDP')
+      const cur = XHTTP_SESSIONS.get(sessionId)
+      if (cur && !cur.header) closeSession(sessionId, cur, 'unsupported UDP')
       recordXhttpDiagnostics(sessionId, { kind: 'udp-unsupported', message: 'XHTTP 暂不支持非 DNS 的 UDP', candidate: '' }, 'UDP 命令不受支持')
       return null
+    }
+
+    const session = getOrCreateSession(sessionId, trafficLimit, 'upload', true)
+    if (!session) {
+      recordXhttpDiagnostics(sessionId, { kind: 'session-limit', message: '会话数已达上限', candidate: '' }, '会话数已达上限')
+      return null
+    }
+    if (session.closed || session.mode === 'stream-up') return null
+    if (!session.mode) {
+      session.mode = 'packet-up'
+      XHTTP_COUNTERS.packetUpSessions += 1
+    }
+    // 并发重传的合法 seq=0：不覆盖已发布 header/targetLabel，幂等返回 200 ACK（M-5）
+    if (session.header) {
+      return new Response(null, { status: 200, headers: buildPacketAckHeaders() })
     }
 
     publishHeader(session, parsed.header)
     session.targetLabel = `${parsed.header.hostname}:${parsed.header.port}`
     const rest = body.subarray(parsed.consumed)
-    // 仅当剩余载荷远小于原缓冲区时才瘦身复制，其余直接零拷贝入槽
-    payload =
+    const payload =
       parsed.consumed > 0 && rest.byteLength > 0 && rest.byteLength * 2 < body.byteLength
         ? rest.slice()
         : rest
-  } else {
-    payload = body
+
+    const verdict = session.window.put(0, payload)
+    if (verdict === 'duplicate') {
+      return new Response(null, { status: 200, headers: buildPacketAckHeaders() })
+    }
+    if (verdict === 'out-of-window') {
+      XHTTP_COUNTERS.outOfWindowRejects += 1
+      closeSession(sessionId, session, 'out-of-window')
+      recordXhttpDiagnostics(sessionId, { kind: 'seq-out-of-window', message: '分包序号越窗（seq=0）', candidate: '' }, '分包序号超出滑动窗口')
+      return null
+    }
+    if (verdict === 'full') {
+      closeSession(sessionId, session, 'pending-full')
+      recordXhttpDiagnostics(sessionId, { kind: 'pending-full', message: '分包缓存已满', candidate: '' }, '分包缓存已满')
+      return null
+    }
+    if (verdict === 'memory-full') {
+      closeSession(sessionId, session, 'retain-full')
+      recordXhttpDiagnostics(sessionId, { kind: 'retain-full', message: '暂存超限', candidate: '' }, '暂存超限')
+      return null
+    }
+
+    notifyChunk(session)
+    return new Response(null, { status: 200, headers: buildPacketAckHeaders() })
   }
 
-  const verdict = session.window.put(seq, payload)
+  // seq >= 1 分包
+  const session = getOrCreateSession(sessionId, trafficLimit, 'upload', false)
+  if (!session) {
+    recordXhttpDiagnostics(sessionId, { kind: 'session-limit', message: '会话数已达上限', candidate: '' }, '会话数已达上限')
+    return null
+  }
+  if (session.closed) return null
+  if (session.mode === 'stream-up') return null
+  if (!session.mode) {
+    session.mode = 'packet-up'
+    XHTTP_COUNTERS.packetUpSessions += 1
+  }
+
+  const unauthenticated = !session.header
+  const declared = Number(request.headers.get('content-length') ?? '')
+  const limit = unauthenticated ? UNAUTH_PENDING_CHUNK_MAX_BYTES : PACKET_MAX_BYTES
+  if (Number.isFinite(declared) && declared > limit) {
+    recordXhttpDiagnostics(sessionId, { kind: 'packet-too-large', message: '分包超出上限', candidate: '' }, '分包超出上限')
+    return null
+  }
+
+  // readBodyLimited 已返回全新独占 Uint8Array，后续入窗无需再做 body.slice() 拷贝
+  const body = await readBodyLimited(request, limit)
+  // await 期间会话可能已被关闭（closeSession 已释放窗口并从 Map 删除），必须二次检查防永久泄漏全局账本（C-5）
+  if (session.closed || XHTTP_SESSIONS.get(sessionId) !== session) return null
+  if (!body) {
+    recordXhttpDiagnostics(
+      sessionId,
+      { kind: 'packet-too-large', message: '分包超出上限或读取失败', candidate: '' },
+      '分包超出上限或读取失败'
+    )
+    return null
+  }
+
+  // 未鉴权乱序包受独立全局 4 MiB 上限约束，防止未鉴权 POST 耗尽 32 MiB Isolate 账本（H-16）
+  const stillUnauth = !session.header
+  if (stillUnauth && unauthBufferState.bytes + body.byteLength > UNAUTH_GLOBAL_MEMORY_BUDGET) {
+    closeSession(sessionId, session, 'retain-full')
+    recordXhttpDiagnostics(sessionId, { kind: 'retain-full', message: '未鉴权暂存超限', candidate: '' }, '未鉴权暂存超限')
+    return null
+  }
+
+  const verdict = session.window.put(seq, body)
   if (verdict === 'duplicate') {
     return new Response(null, { status: 200, headers: buildPacketAckHeaders() })
   }
@@ -502,6 +590,11 @@ async function handlePacketUpChunk(
     closeSession(sessionId, session, 'retain-full')
     recordXhttpDiagnostics(sessionId, { kind: 'retain-full', message: '暂存超限', candidate: '' }, '暂存超限')
     return null
+  }
+
+  if (stillUnauth && body.byteLength > 0) {
+    session.unauthReservedBytes += body.byteLength
+    unauthBufferState.bytes += body.byteLength
   }
 
   notifyChunk(session)
@@ -524,7 +617,7 @@ async function handleSessionDownlink(
   session.downlinkStarted = true
 
   const headerReady = waitForHeader(session, SESSION_ASSOCIATE_MS)
-  const sessionClosed = new Promise<void>((resolve) => {
+  const sessionClosed = new Promise<unknown>((resolve) => {
     session.closeWaiters.push(resolve)
   })
 
@@ -564,7 +657,7 @@ async function handleSessionDownlink(
     finish(request.signal.reason, 'cancel')
     return null
   }
-  void sessionClosed.then(() => finish('session closed', 'eof'))
+  void sessionClosed.then((reason) => finish(reason ?? 'session closed', 'eof'))
 
   const combined = new ReadableStream<Uint8Array>(
     {

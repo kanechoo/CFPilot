@@ -26,27 +26,30 @@ describe('XHTTP packet-up 的 isolate 级暂存预算', () => {
     clearXhttpSessions()
   })
 
-  it('未鉴权的分包不能无限占用 isolate 内存（超预算必须被拒）', async () => {
-    // seq >= 1 不需要 VLESS 头 —— 任何人都能塞字节。
-    // 单包上限 10MB，isolate 总预算 32MB ⇒ 第 4 个 10MB 包必须被拒。
-    const chunk = new Uint8Array(10 * 1024 * 1024)
-    for (const id of ['s1', 's2', 's3']) {
-      const res = await handleXhttp(postChunk(id, 1, chunk), baseConfig, [])
+  it('未鉴权的分包不能无限占用 isolate 内存（单包超 512KB 与总预算超 4MB 均必须被拒，H-16）', async () => {
+    // seq >= 1 在 seq=0 鉴权前进入未鉴权乱序通道：
+    // 单包硬上限 512 KiB（10 MiB 立即被拒），全局未鉴权总预算 4 MiB（第 9 个 512 KiB 包必须被拒）。
+    const oversized = new Uint8Array(10 * 1024 * 1024)
+    expect(await handleXhttp(postChunk('big', 1, oversized), baseConfig, [])).toBeNull()
+
+    const chunk = new Uint8Array(512 * 1024)
+    for (let i = 1; i <= 8; i++) {
+      const res = await handleXhttp(postChunk(`s${i}`, 1, chunk), baseConfig, [])
       expect(res!.status).toBe(200)
     }
-    // 第四个必然超 32MB 总预算
-    const over = await handleXhttp(postChunk('s4', 1, chunk), baseConfig, [])
+    // 第 9 个必然超 4 MiB 未鉴权全局总预算
+    const over = await handleXhttp(postChunk('s9', 1, chunk), baseConfig, [])
     // 中性页：超预算也不回显 503 明文（铁律 33）
     expect(over).toBeNull()
   })
 
   it('会话关闭后额度归还，新会话不会被永久拒绝', async () => {
-    const chunk = new Uint8Array(10 * 1024 * 1024)
-    for (const id of ['a', 'b', 'c']) {
-      await handleXhttp(postChunk(id, 1, chunk), baseConfig, [])
+    const chunk = new Uint8Array(512 * 1024)
+    for (let i = 1; i <= 8; i++) {
+      await handleXhttp(postChunk(`a${i}`, 1, chunk), baseConfig, [])
     }
-    // 第四个被拒（超预算）
-    const rejected = await handleXhttp(postChunk('d', 1, chunk), baseConfig, [])
+    // 第 9 个被拒（超 4 MiB 未鉴权总预算）
+    const rejected = await handleXhttp(postChunk('a9', 1, chunk), baseConfig, [])
     expect(rejected).toBeNull()
     // 清掉会话（额度归还）后再来一次就能过
     clearXhttpSessions()

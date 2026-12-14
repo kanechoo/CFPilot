@@ -763,6 +763,7 @@ export async function handleWebSocket(
   let retainedBytes = 0
 
   const retain = (bytes: Uint8Array): boolean => {
+    if (closed) return false
     if (bytes.byteLength === 0 || downlinkBytes > 0) return true // 通路已确认，无需留存
     if (retainedBytes + bytes.byteLength > MAX_RELAY_BUFFER_BYTES) {
       closeWith(1009, '未确认通路的上行数据过多')
@@ -988,25 +989,40 @@ export async function handleWebSocket(
     closeWith(1013, reason)
   }
 
+  /** 后台任务提交：无 ctx 时直接触发而不因可选链短路跳过调用（H-12） */
+  const runBackground = (promise: Promise<unknown>): void => {
+    if (ctx) ctx.waitUntil(promise)
+    else void promise
+  }
+
   /** 上行：客户端 → 出站（经串行链，顺序 = 调用顺序） */
   const pumpUp = async (bytes: Uint8Array): Promise<void> => {
     const sink = writer
-    if (!sink) return
+    if (!sink || closed) return
     try {
       // 执行时若 writer 已被换掉（反代重拨），就跳过这一段：
       // 重拨只在「下行未收到任何字节」时发生，此时 `retained` 包含上述全部字节，
       // 新连接会整体重放它们 —— 再写一遍就是重复发送。
       await uplink.write(() => (writer === sink ? sink : null), bytes)
     } catch (err) {
-      // ⚠️ 写失败必须留痕：此前这里只 cleanup()，`/__diag` 看不到任何记录，
-      // 真机上表现为「close 1000 done + 0 字节下行」，看起来像目标站没响应，
-      // 实际上是我们自己的出站写入被拒绝（对端已关闭 / 流已 errored）。
+      // ⚠️ 写失败必须留痕，且绝不能在零下行阶段直接 cleanup() 清空 retained（H-13）：
+      // 若尚在零下行窗口且有可重放留存，走反代自愈重拨；否则明确 closeWith(1011)。
       recordDiagnostics(
         target ? `${target.hostname}:${target.port}` : '未建立出站',
         [],
         `上行写入失败：${String(err)}`
       )
-      cleanup()
+      if (closed || writer !== sink) return
+      if (
+        downlinkBytes === 0 &&
+        retainedBytes > 0 &&
+        relayRedialCount < config.relayRedialMax &&
+        !redialStarted
+      ) {
+        runBackground(redialViaRelay('eof'))
+        return
+      }
+      closeWith(1011, `上行写入失败：${String(err)}`)
     }
   }
 
@@ -1269,7 +1285,6 @@ export async function handleWebSocket(
     }
 
     const establishedWriter = dialed.writable.getWriter()
-    writer = establishedWriter
     recordRoute(`${parsed.hostname}:${parsed.port}`, dialed, 'initial')
 
     // 通用做法：把协议头之后已收到的数据补写。
@@ -1277,11 +1292,8 @@ export async function handleWebSocket(
     // 首帧的负载仍在 `buffer` 里（协议头与它是连续字节，≤ `MAX_HEADER_BYTES`）；
     // 拨号期间到达的后续帧在 `pendingUplink` 里（见 message 处理器的 `if (!writer)` 分支）。
     //
-    // ⚠️ 「首包 + 暂存帧」必须写在**同一个串行任务**里：拆成两次排队时，
-    // 两者之间到达的新帧会插到暂存帧前面，TLS 分片一换序就是 bad_record_mac。
-    //
-    // 用 slice 而不是 subarray：subarray 与 `buffer` 共享底层 ArrayBuffer，
-    // 留存期间整块（最多 64KB 握手缓冲）都无法回收；这里只复制负载本身。
+    // ⚠️ 必须推迟到首包 + 暂存帧排空后再开放 `writer`（与 redialViaRelay 一致，H-11），
+    // 否则微任务窗口内到达的新帧会插到 pendingUplink 之前写入 retained，重拨时 TLS 密文乱序。
     const payload =
       buffer.byteLength > parsed.headerLength ? buffer.slice(parsed.headerLength) : new Uint8Array(0)
     buffer = new Uint8Array(0)
@@ -1293,19 +1305,34 @@ export async function handleWebSocket(
           await establishedWriter.write(payload)
         }
         await drainPendingUplink(establishedWriter)
+        if (closed) return
+        writer = establishedWriter
+        // 补写期间可能又有新帧进了暂存区
+        await drainPendingUplink(establishedWriter)
       })
     } catch (err) {
-      // 与 `pumpUp` 一致：写失败视为出站不可用，交给清理 + 下行泵走重拨判定。
-      // 同样必须留痕（否则真机上只看到 close 1000 + 0 字节，无法与「目标站不回数据」区分）。
+      // 写失败不直接 cleanup() 清空 retained（H-13）：零下行且有留存时走反代自愈，否则明确关闭且不起泵
       recordDiagnostics(
         `${parsed.hostname}:${parsed.port}`,
         [],
         `上行首包写入失败：${String(err)}`
       )
-      cleanup()
+      if (closed) return
+      if (
+        downlinkBytes === 0 &&
+        retainedBytes > 0 &&
+        relayRedialCount < config.relayRedialMax &&
+        !redialStarted
+      ) {
+        runBackground(redialViaRelay('eof'))
+        return
+      }
+      closeWith(1011, `上行首包写入失败：${String(err)}`)
+      return
     }
 
-    ctx?.waitUntil(pumpDown())
+    if (closed) return
+    runBackground(pumpDown())
   }
 
   /**
@@ -1578,11 +1605,7 @@ export async function handleWebSocket(
         // 才回第一个字节，实测常在 1.2~2.5s。窗口过窄会把**健康**入口判成假活，
         // 触发 `penalizeRelayEndpoint` 熔断 —— 同一会话的后续连接就被迫换出口 IP，
         // 正是「评论 403」的成因。这里给一个不依赖配置的 2s 下限。
-        // ⚠️ 确认窗口不能只取静默窗口的一半：反代要「第三方中转 → 目标站」
-        // 才回第一个字节，实测常在 1.2~2.5s。窗口过窄会把**健康**入口判成假活，
-        // 触发 `penalizeRelayEndpoint` 熔断 —— 同一会话的后续连接就被迫换出口 IP，
-        // 正是「评论 403」的成因。这里给一个不依赖配置的 2s 下限。
-        ctx?.waitUntil(pumpDown(Math.max(2000, effectiveStallMs(true))))
+        runBackground(pumpDown(Math.max(2000, effectiveStallMs(true))))
         return
       } catch (err) {
         recordDiagnostics(
@@ -1625,12 +1648,14 @@ export async function handleWebSocket(
   let inboundChain: Promise<void> = Promise.resolve()
 
   const handleMessage = async (data: unknown): Promise<void> => {
+    if (closed) return
     // ⚠️ 不能再直接 `new Uint8Array(data as ArrayBuffer)`：CF 运行时下
     // event.data 也可能是 Blob，那样会得到长度 0 的视图、每条消息被
     // 静默丢弃（101 成功但隧道全 -1）。复用 stream.ts 的四分支归一化。
     const normalized = normalizeWsMessage(data)
     const bytes = normalized instanceof Promise ? await normalized : normalized
-    if (!bytes || bytes.byteLength === 0) return
+    // 异步归一化（Blob）期间连接可能已关闭并执行过 cleanup()，必须二次判空防全局内存额度永久泄漏（C-6）
+    if (closed || !bytes || bytes.byteLength === 0) return
     // 收到任意首字节即解除首包等待；established 之后不再重启这个定时器
     clearFirstPacketTimer()
 

@@ -46,12 +46,14 @@ export interface Env {
   XHTTP_MODE?: string
   /** XHTTP 场景预设：cf-fast | cdn-compat | stream-split | custom */
   XHTTP_PRESET?: string
-  /** XHTTP ALPN 协商列表：h2 | h3 | h3,h2 */
+  /** XHTTP ALPN 协商值：h2 | h3（Xray/Mihomo 仅在单值 h3 时启用 HTTP/3） */
   XHTTP_ALPN?: string
   /** 是否在订阅中下发面向 Cloudflare 调优的 XMUX 参数 */
   XHTTP_XMUX?: string
-  /** XMUX 单连接并发流区间（如 8-16） */
+  /** XMUX 单连接并发流区间（如 8-16，与 XHTTP_MAX_CONNECTIONS 互斥） */
   XHTTP_MAX_CONCURRENCY?: string
+  /** XMUX 最大底层连接数区间（如 2-4，与 XHTTP_MAX_CONCURRENCY 互斥） */
+  XHTTP_MAX_CONNECTIONS?: string
   /** XMUX 单 H2/H3 连接最大请求次数（如 600-850） */
   XHTTP_H_MAX_REQUEST_TIMES?: string
   /** XMUX 单连接最长复用秒数（如 1800-3000） */
@@ -144,7 +146,8 @@ export type ProxyKind = 'direct' | 'socks5' | 'http' | 'https'
 
 export type XhttpMode = 'packet-up' | 'stream-one' | 'stream-up'
 export type XhttpPreset = 'cf-fast' | 'cdn-compat' | 'stream-split' | 'custom'
-export type XhttpAlpn = 'h2' | 'h3' | 'h3,h2'
+/** XHTTP ALPN 协商值（Xray-core / Mihomo 源码硬性要求仅单值 h3 时启用 QUIC HTTP/3） */
+export type XhttpAlpn = 'h2' | 'h3'
 
 export interface UserConfig {
   /** VLESS UUID */
@@ -161,17 +164,19 @@ export interface UserConfig {
   xhttpMode: XhttpMode
   /** XHTTP 场景预设档位（面板快捷配置与默认值） */
   xhttpPreset: XhttpPreset
-  /** XHTTP 订阅下发 ALPN（h2 / h3 / h3,h2） */
+  /** XHTTP 订阅下发 ALPN（h2 / h3；h3 仅建议配合 packet-up 使用） */
   xhttpAlpn: XhttpAlpn
   /** 是否在订阅中下发面向 Cloudflare 调优的 XMUX 参数 */
   xhttpXmux: boolean
-  /** XMUX maxConcurrency 区间（如 "8-16"） */
+  /** XMUX maxConcurrency 区间（如 "8-16"，多线程测速可设为 "1"；与 xhttpMaxConnections 互斥，留空表示改用后者） */
   xhttpMaxConcurrency: string
+  /** XMUX maxConnections 区间（如 "2-4"；与 xhttpMaxConcurrency 互斥，留空表示使用前者） */
+  xhttpMaxConnections: string
   /** XMUX hMaxRequestTimes 区间（如 "600-850"，避开 CF 1000 req GOAWAY） */
   xhttpHMaxRequestTimes: string
   /** XMUX hMaxReusableSecs 区间（如 "1800-3000"） */
   xhttpHMaxReusableSecs: string
-  /** XMUX hKeepAlivePeriod 秒数（0 关闭，推荐 45，避开 CF 100s 空闲超时） */
+  /** XMUX hKeepAlivePeriod 秒数（0 自动：H2 45s / H3 10s；-1 关闭保活；10~120 自定义秒数） */
   xhttpKeepAlive: number
   /** packet-up scMaxEachPostBytes 区间（如 "262144-524288"） */
   xhttpMaxPostBytes: string

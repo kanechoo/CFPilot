@@ -133,14 +133,69 @@ const IPV4_RULES: ReadonlyArray<readonly [string, number, BlockedTargetKind, str
   ['240.0.0.0', 4, 'reserved', '保留地址'],
 ]
 
-function checkIpv4(ip: string): BlockedTarget | null {
-  const value = ipv4ToInt(ip)
-  if (value === null) return null
+function checkIpv4Int(value: number): BlockedTarget | null {
   for (const [base, prefix, kind, reason] of IPV4_RULES) {
     const baseValue = ipv4ToInt(base)
     if (baseValue === null) continue
     const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0
-    if ((value & mask) === (baseValue & mask)) return { kind, reason }
+    if (((value & mask) >>> 0) === ((baseValue & mask) >>> 0)) return { kind, reason }
+  }
+  return null
+}
+
+function checkIpv4(ip: string): BlockedTarget | null {
+  const value = ipv4ToInt(ip)
+  if (value === null) return null
+  return checkIpv4Int(value)
+}
+
+/**
+ * 解析非规范 IPv4 变形（POSIX inet_aton 语义：八进制 `012.0.0.1`、十六进制 `0x7f.0.0.1` / `0x7f000001`、
+ * 短写法 `127.1` / `10.1`、纯整数 `2130706433`），同时兼顾纯十进制解析器对前导零（如 `010.0.0.1`）的理解（M-2）。
+ */
+function checkRelaxedIpv4(host: string): BlockedTarget | null {
+  const parts = host.split('.')
+  if (parts.length < 1 || parts.length > 4) return null
+  if (!parts.every((p) => /^(?:0[xX][0-9a-fA-F]+|\d+)$/.test(p))) return null
+
+  const candidates: number[] = []
+  const parseWithOctal = (octal: boolean): number | null => {
+    const nums: number[] = []
+    for (const p of parts) {
+      let n: number
+      if (/^0[xX]/.test(p)) {
+        n = Number.parseInt(p.slice(2), 16)
+      } else if (octal && p.length > 1 && p.startsWith('0')) {
+        if (!/^[0-7]+$/.test(p)) return null
+        n = Number.parseInt(p, 8)
+      } else {
+        n = Number.parseInt(p, 10)
+      }
+      if (!Number.isSafeInteger(n) || n < 0) return null
+      nums.push(n)
+    }
+    if (nums.length === 1) {
+      return nums[0]! <= 0xffffffff ? nums[0]! >>> 0 : null
+    }
+    if (nums.length === 2) {
+      if (nums[0]! > 0xff || nums[1]! > 0xffffff) return null
+      return (((nums[0]! << 24) >>> 0) | nums[1]!) >>> 0
+    }
+    if (nums.length === 3) {
+      if (nums[0]! > 0xff || nums[1]! > 0xff || nums[2]! > 0xffff) return null
+      return (((nums[0]! << 24) >>> 0) | (nums[1]! << 16) | nums[2]!) >>> 0
+    }
+    if (nums[0]! > 0xff || nums[1]! > 0xff || nums[2]! > 0xff || nums[3]! > 0xff) return null
+    return (((nums[0]! << 24) >>> 0) | (nums[1]! << 16) | (nums[2]! << 8) | nums[3]!) >>> 0
+  }
+
+  const octalVal = parseWithOctal(true)
+  if (octalVal !== null) candidates.push(octalVal)
+  const decVal = parseWithOctal(false)
+  if (decVal !== null && decVal !== octalVal) candidates.push(decVal)
+  for (const val of candidates) {
+    const hit = checkIpv4Int(val)
+    if (hit) return hit
   }
   return null
 }
@@ -159,23 +214,26 @@ function checkIpv6(ip: string): BlockedTarget | null {
   const clean = (ip.split('%')[0] ?? '').toLowerCase()
   if (!clean.includes(':')) return null
 
-  // 统一归一化成 8 个分组再判 —— 文本形态有无数种写法
-  // （`::` 压缩、大小写、十六进制尾巴、内嵌点分 IPv4），
-  // 按字符串判必然被变形绕过；按分组判只有一种写法。
-  //
-  // 解析不了就放行：这里的目标是「快速失败 + 明确原因」，
-  // 不是安全边界（运行时本就连不到内网，见文件头注释）。
   const groups = parseIpv6(clean)
   if (!groups) return null
 
   const headZero = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0
 
-  // IPv4 映射地址：`::ffff:1.2.3.4` 与**十六进制写法** `::ffff:7f00:1`。
-  //
-  // ⚠️ 旧实现只认点分尾巴，于是 `::ffff:7f00:1`（=127.0.0.1）、
-  // `::ffff:a9fe:a9fe`（=169.254.169.254 云元数据）全部放行 ——
-  // 换个写法就绕过去了。按分组判没有这个问题。
+  // IPv4 映射地址：`::ffff:1.2.3.4` 与十六进制写法 `::ffff:7f00:1`
   if (headZero && groups[5] === 0xffff) {
+    const inner = checkIpv4(groupsToIpv4(groups))
+    return inner ?? null
+  }
+
+  // RFC 2765 SIIT IPv4-translated：`::ffff:0:0/96`（如 `::ffff:0:127.0.0.1`）（M-2）
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0xffff &&
+    groups[5] === 0
+  ) {
     const inner = checkIpv4(groupsToIpv4(groups))
     return inner ?? null
   }
@@ -193,16 +251,35 @@ function checkIpv6(ip: string): BlockedTarget | null {
     return inner ?? null
   }
 
-  // NAT64 知名前缀 `64:ff9b::/96`：内嵌的 IPv4 可能是私网 / 环回
-  //（`64:ff9b::10.0.0.1`、`64:ff9b::7f00:1` 都能直达内网语义）
+  // NAT64 知名前缀 `64:ff9b::/96`（RFC 6052）
   if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0) {
     const inner = checkIpv4(groupsToIpv4(groups))
+    if (inner) return inner
+  }
+
+  // NAT64 本地使用前缀 `64:ff9b:1::/48`（RFC 8215）（M-2）
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups[2] === 0x0001) {
+    return { kind: 'private', reason: '本地 NAT64 私有网段' }
+  }
+
+  // 6to4 `2002::/16`（RFC 3056）：第 2~3 组内嵌 IPv4（如 `2002:7f00:0001::`）（M-2）
+  if (groups[0] === 0x2002) {
+    const inner = checkIpv4Int((((groups[1]! << 16) >>> 0) | groups[2]!) >>> 0)
+    if (inner) return inner
+  }
+
+  // Teredo `2001::/32`（RFC 4380）：低 32 位为按位取反的 IPv4
+  if (groups[0] === 0x2001 && groups[1] === 0x0000) {
+    const inverted = ((((groups[6]! << 16) >>> 0) | groups[7]!) ^ 0xffffffff) >>> 0
+    const inner = checkIpv4Int(inverted)
     if (inner) return inner
   }
 
   const head = groups[0] ?? 0
   if ((head & 0xfe00) === 0xfc00) return { kind: 'ula', reason: 'IPv6 唯一本地地址' }
   if ((head & 0xffc0) === 0xfe80) return { kind: 'link-local', reason: 'IPv6 链路本地地址' }
+  // 已废弃的站点本地地址 `fec0::/10`（RFC 3879）（M-2）
+  if ((head & 0xffc0) === 0xfec0) return { kind: 'private', reason: 'IPv6 站点本地地址' }
   if ((head & 0xff00) === 0xff00) return { kind: 'multicast', reason: 'IPv6 组播地址' }
   return null
 }
@@ -216,11 +293,13 @@ const INTERNAL_SUFFIXES = ['.local', '.internal'] as const
  * 只处理字面量 IP 与固定的内网域名后缀；普通域名一律放行（不预解析）。
  */
 export function blockedTarget(hostname: string): BlockedTarget | null {
-  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  // 去掉首尾空白、IPv6 方括号及 FQDN 尾点（如 `localhost.`、`127.0.0.1.`）（M-2）
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
   if (host === '') return null
 
   if (host.includes(':')) return checkIpv6(host)
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return checkIpv4(host)
+  const relaxed = checkRelaxedIpv4(host)
+  if (relaxed) return relaxed
 
   // RFC 6761：`*.localhost` 一律解析到环回
   if (host === 'localhost' || host.endsWith('.localhost')) {

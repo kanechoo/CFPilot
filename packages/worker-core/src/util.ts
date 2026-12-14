@@ -69,11 +69,13 @@ export async function sha256Hex(input: string): Promise<string> {
   return out
 }
 
-/** 恒定时间字符串比较 */
+/** 恒定时间字符串比较（不因长度不等提前返回而泄露密钥长度） */
 export function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false
-  let diff = 0
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  const len = Math.max(a.length, b.length)
+  let diff = a.length ^ b.length
+  for (let i = 0; i < len; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0)
+  }
   return diff === 0
 }
 

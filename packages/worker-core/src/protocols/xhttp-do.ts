@@ -15,11 +15,9 @@ import { handleXhttp, parseXhttpRoute } from './xhttp'
 
 export class EdgeSessionHub {
   constructor(
-    private readonly state: unknown,
+    private readonly state: { waitUntil?(promise: Promise<unknown>): void } | undefined,
     private readonly env: Env
-  ) {
-    void this.state
-  }
+  ) {}
 
   async fetch(request: Request): Promise<Response> {
     try {
@@ -27,8 +25,12 @@ export class EdgeSessionHub {
       const url = new URL(request.url)
       const route = parseXhttpRoute(url.pathname, runtime.xhttpBase)
       if (!route || !runtime.config.enableXhttp) return neutralPage(200)
+      const ctx =
+        typeof this.state?.waitUntil === 'function'
+          ? { waitUntil: (promise: Promise<unknown>) => this.state!.waitUntil!(promise) }
+          : undefined
       return (
-        (await handleXhttp(request, runtime.config, runtime.proxies, undefined, route)) ??
+        (await handleXhttp(request, runtime.config, runtime.proxies, ctx, route)) ??
         neutralPage(200)
       )
     } catch {

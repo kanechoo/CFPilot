@@ -20,8 +20,8 @@
 import { getConnect } from './dial'
 import { orderRelayCandidatesFor } from './relay'
 
-/** 探测目标的 SNI（任意 Cloudflare 自营站点都可以，这里选最简短的）。 */
-let TRACE_SNI = 'www.cloudflare.com'
+/** 探测目标的默认 SNI（任意 Cloudflare 自营站点都可以，这里选最简短的）。 */
+const DEFAULT_TRACE_SNI = 'www.cloudflare.com'
 /** 探测路径（`/cdn-cgi/trace` 返回纯文本键值对）。 */
 const TRACE_PATH = '/cdn-cgi/trace'
 /** 单条入口的握手 + 首字节预算（ms）。 */
@@ -71,6 +71,36 @@ export function clearRelayTraceCache(): void {
   inflight.clear()
 }
 
+function sanitizeSni(sni: string): string {
+  const cleaned = String(sni ?? '').trim()
+  if (!cleaned || /[\r\n\s\u0000-\u001f\u007f]/.test(cleaned) || cleaned.length > 253) {
+    return DEFAULT_TRACE_SNI
+  }
+  return cleaned
+}
+
+function sanitizePath(path: string): string {
+  const cleaned = String(path ?? '').trim()
+  if (!cleaned || !cleaned.startsWith('/') || /[\r\n\s\u0000-\u001f\u007f]/.test(cleaned)) {
+    return TRACE_PATH
+  }
+  return cleaned
+}
+
+async function raceWithTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), Math.max(1, ms))
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 function parseTrace(text: string): { colo: string; ip: string; loc: string } {
   const out = { colo: '', ip: '', loc: '' }
   for (const raw of String(text ?? '').split(NL)) {
@@ -84,118 +114,29 @@ function parseTrace(text: string): { colo: string; ip: string; loc: string } {
   return out
 }
 
-/** 经一条反代入口取一次 trace；失败返回 null（不抛错）。 */
-const stages: string[] = []
-
+/** 经一条反代入口取一次 trace；失败返回 null（不抛错，消除全局状态竞态/泄漏与 CRLF 注入，M-19）。 */
 async function probeOne(
   ip: string,
   port: number,
   deadline: number,
-  wantPath = TRACE_PATH
+  traceSni: string,
+  wantPath: string
 ): Promise<{ colo: string; ip: string; loc: string } | null> {
   let socket: { close(): Promise<void> } | null = null
+  let readTimer: ReturnType<typeof setTimeout> | null = null
   try {
     const connect = await getConnect()
-    // 临时验证：确认这次调用确实收到了门牌号语义的端口（排除外层参数被覆盖）
-    stages.push('args:' + port + ':' + TRACE_SNI + ':' + wantPath)
     const budget = Math.max(500, Math.min(TRACE_ATTEMPT_TIMEOUT_MS, deadline - Date.now()))
-    // ⚠️ expectedServerHostname 必须同时放进 connect() 的选项（见 dial.ts 的 connectWithTimeout）：
-    // 只传给 startTls() 时 SNI 不会出现在 ClientHello 里，SNI 路由型入口直接 RST。
-    // 临时验证：接受明文探测（tcp 阶段），不传 SNI 时保持原语义
-    const plain = port >= 100000 && port < 200000
-    // 临时验证：门牌号语义
-    //   100xxx = 明文探测；200xxx = 运行时终结 TLS（secureTransport:'on'）；
-    //   300xxx = 明文 + 直接写 HTTP（验证写入链路）；否则 starttls + SNI
-    const direct = port >= 200000 && port < 300000
-    const httpPlain = port >= 300000 && port < 350000
-    const tcpOnly = port >= 350000 && port < 400000
-    const httpTls = port >= 500000 && port < 550000
-    const realPort = (plain
-      ? port - 100000
-      : direct
-        ? port - 200000
-        : httpPlain
-          ? port - 300000
-          : tcpOnly
-            ? port - 350000
-            : httpTls
-              ? port - 500000
-              : port) as unknown as number
-    // 临时验证：参照 ws 入口的写法，去掉 expectedServerHostname，再单独试一遍
-    const mode = port >= 400000 && port < 500000 ? 'strip' : 'normal'
-    const realPort2 =
-      mode === 'strip' ? ((port - 400000) as unknown as number) : realPort
     const raw = connect(
-      { hostname: ip, port: realPort2 },
-      plain || httpPlain || tcpOnly
-        ? undefined
-        : httpTls
-          ? { secureTransport: 'on', expectedServerHostname: TRACE_SNI }
-          : mode === 'strip'
-            ? { secureTransport: 'starttls' }
-          : { secureTransport: direct ? 'on' : 'starttls', expectedServerHostname: TRACE_SNI },
+      { hostname: ip, port },
+      { secureTransport: 'starttls', expectedServerHostname: traceSni }
     )
     socket = raw as unknown as { close(): Promise<void> }
-    const opened = await Promise.race([
-      (raw as unknown as { opened: Promise<unknown> }).opened.then(() => true).catch(() => false),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), budget)),
-    ])
-    if (!opened) {
-      try {
-        void (raw as unknown as { close(): Promise<void> }).close()
-      } catch {
-        /* 已关闭 */
-      }
-      throw new Error('tcp ' + ip)
-    }
-    if (plain || tcpOnly) {
-      return { colo: 'PLAIN', ip: ip, loc: '' }
-    }
-    if (httpPlain || httpTls) {
-      const w = (raw as unknown as { writable: WritableStream<Uint8Array> }).writable.getWriter()
-      await w.write(
-        new TextEncoder().encode(
-          `GET /cdn-cgi/trace HTTP/1.1${CRLF}Host: ${TRACE_SNI}${CRLF}User-Agent: curl/8${CRLF}Connection: close${CRLF}${CRLF}`
-        )
-      )
-      w.releaseLock()
-      const rd = (raw as unknown as { readable: ReadableStream<Uint8Array> }).readable.getReader()
-      const chunk = await Promise.race([
-        rd.read(),
-        new Promise<{ value?: Uint8Array; done: boolean }>((resolve, reject) =>
-          setTimeout(() => reject(new Error('plain-http timeout')), budget)
-        ),
-      ])
-      const got = chunk.value ? new TextDecoder().decode(chunk.value) : ''
-      try {
-        rd.releaseLock()
-      } catch {
-        /* 已释放 */
-      }
-      return got.length > 0 ? { colo: 'HTTP:' + got.slice(0, 24).replace(/[\r\n]/g, '.'), ip, loc: '' } : null
-    }
-    if (direct) {
-      const writer = (raw as unknown as { writable: WritableStream<Uint8Array> }).writable.getWriter()
-      await writer.write(
-        new TextEncoder().encode(
-          `GET / HTTP/1.1${CRLF}Host: ${TRACE_SNI}${CRLF}User-Agent: Mozilla/5.0${CRLF}Connection: close${CRLF}${CRLF}`
-        )
-      )
-      writer.releaseLock()
-      const reader = (raw as unknown as { readable: ReadableStream<Uint8Array> }).readable.getReader()
-      const first = await Promise.race([
-        reader.read(),
-        new Promise<{ value?: Uint8Array; done: boolean }>((resolve, reject) =>
-          setTimeout(() => reject(new Error('direct timeout')), budget)
-        ),
-      ])
-      try {
-        reader.releaseLock()
-      } catch {
-        /* 已释放 */
-      }
-      return first.value && first.value.byteLength > 0 ? { colo: 'DIRECT', ip, loc: '' } : null
-    }
+    await raceWithTimeout(
+      (raw as unknown as { opened: Promise<unknown> }).opened,
+      budget,
+      `tcp ${ip}`
+    )
     const started = Date.now()
     const secure = (raw as unknown as {
       startTls?(options?: { expectedServerHostname?: string }): {
@@ -204,89 +145,67 @@ async function probeOne(
         opened: Promise<unknown>
         close(): Promise<void>
       }
-    }).startTls?.({ expectedServerHostname: TRACE_SNI })
+    }).startTls?.({ expectedServerHostname: traceSni })
     if (!secure) return null
     socket = secure
     const remaining = Math.max(500, budget - (Date.now() - started))
-    // 临时验证：TLS 阶段结果单独记入探针结果
-    stages.push('stl:' + TRACE_SNI.slice(0, 12) + ':' + remaining)
-    await Promise.race([
-      secure.opened,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('starttls timeout')), remaining)),
-    ])
-    stages.push('tls-ok:' + ip)
-    stages.push('sock:' + String((secure as unknown as { secureTransport?: string }).secureTransport) + ':' + String((raw as unknown as { secureTransport?: string }).secureTransport))
+    await raceWithTimeout(secure.opened, remaining, 'starttls timeout')
+
     const writer = secure.writable.getWriter()
-    // 临时验证：用最终 SNI 作为 Host 头（starttls 后对端按 SNI 路由，Host 必须一致）
-    await writer.write(
-      new TextEncoder().encode(
-        `GET ${wantPath} HTTP/1.1${CRLF}Host: ${TRACE_SNI}${CRLF}User-Agent: Mozilla/5.0${CRLF}Accept: text/plain${CRLF}Connection: close${CRLF}${CRLF}`
+    try {
+      await writer.write(
+        new TextEncoder().encode(
+          `GET ${wantPath} HTTP/1.1${CRLF}Host: ${traceSni}${CRLF}User-Agent: Mozilla/5.0${CRLF}Accept: text/plain${CRLF}Connection: close${CRLF}${CRLF}`
+        )
       )
-    )
-    writer.releaseLock()
-    stages.push('write-ok')
-    const wr = secure.writable
-    stages.push('writable:' + String((wr as unknown as { closed?: boolean }).closed))
+    } finally {
+      try {
+        writer.releaseLock()
+      } catch {
+        /* 已释放 */
+      }
+    }
+
     const reader = secure.readable.getReader()
     let text = ''
-    try {
-      const wt = (secure as unknown as { writable: WritableStream<Uint8Array> }).writable
-      const probeW = wt.getWriter()
-      probeW.releaseLock()
-      stages.push('w-ok')
-      void probeW
-    } catch (e) {
-      stages.push('w-err:' + String((e as Error).message).slice(0, 40))
-    }
-    // 临时验证：读取阶段必须有自己的超时，否则对端不回数据时整次探测挂到运行时超时
-    const readStarted = Date.now()
-    stages.push('read-start:' + (Date.now() - started))
-    const readTimer = setTimeout(() => {
-      stages.push('read-timeout:' + (Date.now() - readStarted))
+    const decoder = new TextDecoder()
+    readTimer = setTimeout(() => {
       try {
         void secure.close()
       } catch {
         /* 已关闭 */
       }
-    }, Math.max(1500, Math.min(6000, remaining)))
-    for (;;) {
-      stages.push('read-call:' + (Date.now() - readStarted))
-      const { value, done } = await reader.read()
-      stages.push('read-done:' + (Date.now() - readStarted) + ':' + (done ? 1 : 0))
-      if (done) break
-      if (value?.byteLength) text += new TextDecoder().decode(value)
-      if (text.includes('colo=') || text.length > 16384) {
-        try {
-          reader.releaseLock()
-        } catch {
-          /* 已释放 */
-        }
-        break
+    }, Math.max(500, Math.min(TRACE_ATTEMPT_TIMEOUT_MS, remaining)))
+    try {
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        if (value?.byteLength) text += decoder.decode(value, { stream: true })
+        if (text.includes('colo=') || text.length > 16384) break
+      }
+    } finally {
+      try {
+        reader.releaseLock()
+      } catch {
+        /* 已释放 */
       }
     }
-    clearTimeout(readTimer)
-    try {
-      void secure.close()
-    } catch {
-      /* 已关闭 */
-    }
-    stages.push('body:' + text.length + ':' + text.slice(0, 48).replace(/[\r\n]/g, '.'))
-    stages.push('host:' + TRACE_SNI)
+
     const body = text.indexOf(CRLF + CRLF)
     const parsed = parseTrace(body >= 0 ? text.slice(body + 4) : text)
-    stages.push('raw-head:' + JSON.stringify(text.slice(0, 64)))
     if (wantPath !== TRACE_PATH) return text.length > 0 ? { ...parsed, colo: parsed.colo || 'ANY' } : null
     return parsed.colo ? parsed : null
-  } catch (err) {
-    stages.push(String((err as Error)?.message ?? err))
+  } catch {
+    return null
+  } finally {
+    if (readTimer) clearTimeout(readTimer)
     if (socket) {
       try {
-        void socket.close()
+        void Promise.resolve(socket.close()).catch(() => undefined)
       } catch {
         /* 已关闭 */
       }
     }
-    return null
   }
 }
 
@@ -302,10 +221,10 @@ export async function probeRelayTrace(
   sni = '',
   path = ''
 ): Promise<RelayTraceProbe> {
-  const wantSni = String(sni ?? '').trim()
-  if (wantSni) TRACE_SNI = wantSni
-  const bucket =
-    (String(edgeColo ?? '').trim().toUpperCase() || 'UNK') + '|' + TRACE_SNI + '|' + (path || TRACE_PATH)
+  const traceSni = sanitizeSni(sni)
+  const wantPath = sanitizePath(path)
+  const coloKey = String(edgeColo ?? '').trim().toUpperCase()
+  const bucket = `${coloKey || 'UNK'}|${traceSni}|${wantPath}`
   const now = Date.now()
   const hit = cache.get(bucket)
   if (hit) {
@@ -315,14 +234,15 @@ export async function probeRelayTrace(
   const running = inflight.get(bucket)
   if (running) return await running
   const run = (async (): Promise<RelayTraceProbe> => {
-    stages.length = 0
-    const candidates = orderRelayCandidatesFor(entries, TRACE_SNI).slice(0, TRACE_MAX_ENTRIES)
+    const candidates = orderRelayCandidatesFor(entries, traceSni).slice(0, TRACE_MAX_ENTRIES)
     const okEntries: string[] = []
     const colos = new Set<string>()
     const deadline = Date.now() + TRACE_ATTEMPT_TIMEOUT_MS
     for (let i = 0; i < candidates.length; i += TRACE_BATCH_SIZE) {
       const batch = candidates.slice(i, i + TRACE_BATCH_SIZE)
-      const results = await Promise.all(batch.map((e) => probeOne(e.ip, e.port, deadline, path || TRACE_PATH)))
+      const results = await Promise.all(
+        batch.map((e) => probeOne(e.ip, e.port, deadline, traceSni, wantPath))
+      )
       for (let j = 0; j < batch.length; j += 1) {
         const r = results[j]
         if (!r) continue
@@ -331,11 +251,11 @@ export async function probeRelayTrace(
       }
     }
     return {
-      colo: bucket === 'UNK' ? '' : bucket,
+      colo: coloKey,
       reachable: okEntries.length,
       probed: candidates.length,
       entries: okEntries,
-      colos: [...colos, ...stages.slice(0, 12)],
+      colos: [...colos],
       cached: false,
       at: new Date().toISOString(),
     }

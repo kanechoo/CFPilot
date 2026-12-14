@@ -202,7 +202,9 @@ export async function ensureBootstrap(
       }
       panelPath = bootstrapState.pendingPanelPath
     } else {
-      panelPath = normalizePath(`${PANEL_PATH_DEFAULT}-${randomAlnum(6)}`)
+      // 宽限期满落盘时复用窗口内已展示过的 pendingPanelPath，避免用户首次打开的地址瞬间 404（H-5）
+      panelPath =
+        bootstrapState.pendingPanelPath ?? normalizePath(`${PANEL_PATH_DEFAULT}-${randomAlnum(6)}`)
       await store.put(PANEL_PATH_KEY, panelPath)
       bootstrapState.panelAbsentSince = 0
       bootstrapState.pendingPanelPath = null
@@ -267,9 +269,10 @@ export async function ensureBootstrap(
       passwordHash = bootstrapState.pendingPasswordHash
       generatedPassword = bootstrapState.pendingGeneratedPassword
     } else {
-      const password = `cfp-${randomHex(8)}`
-      const salt = randomHex(8)
-      passwordHash = await hashPassword(password, salt)
+      // 宽限期满落盘时复用窗口内已展示过的临时密码与哈希，避免第 91s 锁死面板（H-5）
+      const password = bootstrapState.pendingGeneratedPassword ?? `cfp-${randomHex(8)}`
+      passwordHash =
+        bootstrapState.pendingPasswordHash ?? (await hashPassword(password, randomHex(8)))
       await store.put(ADMIN_PW_HASH_KEY, passwordHash)
       generatedPassword = password
       await store.put(ADMIN_PW_PLAIN_KEY, password)

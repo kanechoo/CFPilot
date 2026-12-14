@@ -30,6 +30,7 @@ import type { ProxyKind } from './types'
 import {
   isRangeOrInt,
   isXhttpAlpn,
+  isXhttpKeepAlive,
   isXhttpMode,
   isXhttpPreset,
   normalizeClientFingerprint,
@@ -288,16 +289,30 @@ export function validateConfigPatch(patch: Record<string, unknown>): FieldError[
     errors.push({ field: 'xhttpPreset', message: 'xhttpPreset 必须是 cf-fast、cdn-compat、stream-split 或 custom' })
   }
   if (has('xhttpAlpn') && !isXhttpAlpn(patch.xhttpAlpn)) {
-    errors.push({ field: 'xhttpAlpn', message: 'xhttpAlpn 必须是 h2、h3 或 h3,h2' })
+    errors.push({ field: 'xhttpAlpn', message: 'xhttpAlpn 必须是 h2 或 h3（Xray/Mihomo 仅在单值 h3 时启用 HTTP/3）' })
   }
-  if (has('xhttpKeepAlive')) {
-    const ka = Number(patch.xhttpKeepAlive)
-    if (!Number.isInteger(ka) || (ka !== 0 && (ka < 10 || ka > 120))) {
-      errors.push({ field: 'xhttpKeepAlive', message: 'xhttpKeepAlive 必须是 0（关闭）或 10~120 秒之间的整数' })
+  if (has('xhttpKeepAlive') && !isXhttpKeepAlive(patch.xhttpKeepAlive)) {
+    errors.push({
+      field: 'xhttpKeepAlive',
+      message: 'xhttpKeepAlive 必须是 0（自动：H2 45s / H3 10s）、-1（关闭）或 10~120 秒之间的整数',
+    })
+  }
+  const hasMaxConc = has('xhttpMaxConcurrency')
+  const hasMaxConn = has('xhttpMaxConnections')
+  const maxConcText = hasMaxConc ? String(patch.xhttpMaxConcurrency ?? '').trim() : ''
+  const maxConnText = hasMaxConn ? String(patch.xhttpMaxConnections ?? '').trim() : ''
+  if (hasMaxConc && maxConcText !== '' && !isRangeOrInt(maxConcText, 1, 100)) {
+    errors.push({ field: 'xhttpMaxConcurrency', message: 'xhttpMaxConcurrency 必须是 1~100 范围内的整数或区间（如 8-16，留空表示改用 maxConnections）' })
+  }
+  if (hasMaxConn && maxConnText !== '' && !isRangeOrInt(maxConnText, 1, 64)) {
+    errors.push({ field: 'xhttpMaxConnections', message: 'xhttpMaxConnections 必须是 1~64 范围内的整数或区间（如 2-4，留空表示改用 maxConcurrency）' })
+  }
+  if (hasMaxConc && hasMaxConn) {
+    if (maxConcText !== '' && maxConnText !== '') {
+      errors.push({ field: 'xhttpMaxConnections', message: 'xhttpMaxConcurrency 与 xhttpMaxConnections 互斥，不能同时设置' })
+    } else if (maxConcText === '' && maxConnText === '') {
+      errors.push({ field: 'xhttpMaxConcurrency', message: 'xhttpMaxConcurrency 与 xhttpMaxConnections 不能同时为空，请至少设置其中一项' })
     }
-  }
-  if (has('xhttpMaxConcurrency') && !isRangeOrInt(String(patch.xhttpMaxConcurrency ?? ''), 1, 100)) {
-    errors.push({ field: 'xhttpMaxConcurrency', message: 'xhttpMaxConcurrency 必须是 1~100 范围内的整数或区间（如 8-16）' })
   }
   if (has('xhttpHMaxRequestTimes') && !isRangeOrInt(String(patch.xhttpHMaxRequestTimes ?? ''), 10, 10000)) {
     errors.push({ field: 'xhttpHMaxRequestTimes', message: 'xhttpHMaxRequestTimes 必须是 10~10000 范围内的整数或区间（如 600-850）' })

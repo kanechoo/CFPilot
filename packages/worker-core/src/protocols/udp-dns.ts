@@ -265,6 +265,147 @@ export class DnsUdpSession {
     return -1
   }
 
+  /**
+   * 判断偏移 `offset` 处的 DNS NAME（含其递归引用的压缩指针链）是否指向 `safeBefore` 及之后。
+   * 只有落入首个被删 AAAA 及之后的指针才会因报文左移而错位或悬空；
+   * 指向 `[0, safeBefore)`（如 Question 段 `0xc0 0x0c`）的指针偏移不变，可直接原样保留。
+   */
+  private nameNeedsExpand(packet: Uint8Array, offset: number, safeBefore: number): boolean | null {
+    let pos = offset
+    let jumps = 0
+    while (pos < packet.byteLength) {
+      const len = packet[pos]!
+      if (len === 0) return false
+      if ((len & 0xc0) === 0xc0) {
+        if (pos + 2 > packet.byteLength) return null
+        const ptr = ((len & 0x3f) << 8) | packet[pos + 1]!
+        if (ptr >= packet.byteLength || ++jumps > 128) return null
+        if (ptr >= safeBefore) return true
+        pos = ptr
+        continue
+      }
+      if ((len & 0xc0) !== 0 || len > 63 || pos + 1 + len > packet.byteLength) return null
+      pos += 1 + len
+    }
+    return null
+  }
+
+  /**
+   * 解压 DNS NAME（按需展开受删除 AAAA 影响的 RFC 1035 `0xc0 xx` 压缩指针），
+   * 返回线格式字节与结束偏移。未受偏移影响的指针原样保留以兼容紧凑报文（H-14）。
+   */
+  private expandName(
+    packet: Uint8Array,
+    offset: number,
+    safeBefore: number
+  ): { bytes: Uint8Array; next: number } | null {
+    const needs = this.nameNeedsExpand(packet, offset, safeBefore)
+    if (needs === null) return null
+    if (!needs) {
+      const next = this.skipName(packet, offset)
+      if (next < 0) return null
+      return { bytes: packet.subarray(offset, next), next }
+    }
+    const out: number[] = []
+    let pos = offset
+    let nextAfter = -1
+    let jumps = 0
+    while (pos < packet.byteLength) {
+      const len = packet[pos]!
+      if (len === 0) {
+        out.push(0)
+        if (out.length > 255) return null
+        return { bytes: new Uint8Array(out), next: nextAfter >= 0 ? nextAfter : pos + 1 }
+      }
+      if ((len & 0xc0) === 0xc0) {
+        if (pos + 2 > packet.byteLength) return null
+        const ptr = ((len & 0x3f) << 8) | packet[pos + 1]!
+        if (ptr >= packet.byteLength || ++jumps > 128) return null
+        if (nextAfter < 0) nextAfter = pos + 2
+        pos = ptr
+        continue
+      }
+      if ((len & 0xc0) !== 0 || len > 63 || pos + 1 + len > packet.byteLength) return null
+      if (out.length + 1 + len > 255) return null
+      out.push(len)
+      for (let i = 0; i < len; i++) out.push(packet[pos + 1 + i]!)
+      pos += 1 + len
+    }
+    return null
+  }
+
+  /** 按 RFC 1035 / RFC 3597 解压已知含域名压缩指针的 RR RDATA，未知类型原样保留 */
+  private expandRdata(
+    packet: Uint8Array,
+    type: number,
+    start: number,
+    end: number,
+    safeBefore: number
+  ): Uint8Array | null {
+    const singleNameTypes = new Set([2, 3, 4, 5, 7, 8, 9, 12, 39]) // NS, MD, MF, CNAME, MB, MG, MR, PTR, DNAME
+    if (singleNameTypes.has(type)) {
+      const n = this.expandName(packet, start, safeBefore)
+      return n && n.next === end ? n.bytes : null
+    }
+    if (type === 15 || type === 18 || type === 21 || type === 36) {
+      // MX, AFSDB, RT, KX: 2-byte prefix + domain name
+      if (start + 2 > end) return null
+      const n = this.expandName(packet, start + 2, safeBefore)
+      if (!n || n.next !== end) return null
+      const out = new Uint8Array(2 + n.bytes.byteLength)
+      out.set(packet.subarray(start, start + 2), 0)
+      out.set(n.bytes, 2)
+      return out
+    }
+    if (type === 6) {
+      // SOA: MNAME + RNAME + 20 bytes
+      const mname = this.expandName(packet, start, safeBefore)
+      if (!mname) return null
+      const rname = this.expandName(packet, mname.next, safeBefore)
+      if (!rname || rname.next + 20 !== end) return null
+      const out = new Uint8Array(mname.bytes.byteLength + rname.bytes.byteLength + 20)
+      out.set(mname.bytes, 0)
+      out.set(rname.bytes, mname.bytes.byteLength)
+      out.set(packet.subarray(rname.next, end), mname.bytes.byteLength + rname.bytes.byteLength)
+      return out
+    }
+    if (type === 14 || type === 17) {
+      // MINFO, RP: 2 domain names
+      const n1 = this.expandName(packet, start, safeBefore)
+      if (!n1) return null
+      const n2 = this.expandName(packet, n1.next, safeBefore)
+      if (!n2 || n2.next !== end) return null
+      const out = new Uint8Array(n1.bytes.byteLength + n2.bytes.byteLength)
+      out.set(n1.bytes, 0)
+      out.set(n2.bytes, n1.bytes.byteLength)
+      return out
+    }
+    if (type === 33) {
+      // SRV: 6-byte priority/weight/port + target
+      if (start + 6 > end) return null
+      const target = this.expandName(packet, start + 6, safeBefore)
+      if (!target || target.next !== end) return null
+      const out = new Uint8Array(6 + target.bytes.byteLength)
+      out.set(packet.subarray(start, start + 6), 0)
+      out.set(target.bytes, 6)
+      return out
+    }
+    if (type === 26) {
+      // PX: 2-byte pref + MAP822 + MAPX400
+      if (start + 2 > end) return null
+      const n1 = this.expandName(packet, start + 2, safeBefore)
+      if (!n1) return null
+      const n2 = this.expandName(packet, n1.next, safeBefore)
+      if (!n2 || n2.next !== end) return null
+      const out = new Uint8Array(2 + n1.bytes.byteLength + n2.bytes.byteLength)
+      out.set(packet.subarray(start, start + 2), 0)
+      out.set(n1.bytes, 2)
+      out.set(n2.bytes, 2 + n1.bytes.byteLength)
+      return out
+    }
+    return packet.subarray(start, end)
+  }
+
   private filterAaaa(packet: Uint8Array): Uint8Array {
     if (packet.byteLength < 12) return packet
     const qd = (packet[4]! << 8) | packet[5]!
@@ -280,25 +421,16 @@ export class DnsUdpSession {
       if (pos < 0 || pos + 4 > packet.byteLength) return packet
       pos += 4
     }
+    const rrSectionStart = pos
 
-    /**
-     * ⚠️ 必须**预分配与原件等长**的缓冲再按 writePos 追加：
-     * 早前用 `packet.slice(0, pos)` 建定长数组，随后 `out.set(rr, out.byteLength)`
-     * 写入必然抛 `RangeError`，被 resolve() 的 catch 吞成 SERVFAIL ——
-     * 于是**任何含 A / CNAME 记录的正常应答都变成 SERVFAIL**。
-     */
-    const out = new Uint8Array(packet.byteLength)
-    out.set(packet.subarray(0, pos), 0)
-    let writePos = pos
-    let removed = 0
-    // 三个区段**按索引**遍历 —— 用记录数（an/ns/ar）的值相等来区分区段不可靠
+    // 先快速扫描一遍：无 AAAA 时零拷贝直通原报文，同时校验全部 RR 边界并记录首个被删偏移
     const counts = [an, ns, ar]
-    const kept = [0, 0, 0]
+    let removed = 0
+    let firstRemovedOffset = packet.byteLength
     for (let sec = 0; sec < 3; sec++) {
       const total = counts[sec]!
       for (let r = 0; r < total; r++) {
         const rrStart = pos
-        // 每条 RR = NAME + TYPE2 + CLASS2 + TTL4 + RDLEN2 + RDATA
         const afterName = this.skipName(packet, pos)
         if (afterName < 0 || afterName + 10 > packet.byteLength) return packet
         const type = (packet[afterName]! << 8) | packet[afterName + 1]!
@@ -306,24 +438,64 @@ export class DnsUdpSession {
         const rrEnd = afterName + 10 + rdlen
         if (rrEnd > packet.byteLength) return packet
         if (type === 28) {
+          if (removed === 0) firstRemovedOffset = rrStart
           removed += 1
-        } else {
-          const len = rrEnd - rrStart
-          out.set(packet.subarray(rrStart, rrEnd), writePos)
-          writePos += len
-          kept[sec]! += 1
         }
         pos = rrEnd
       }
     }
     if (removed === 0) return packet
+
+    // 存在被删 AAAA：重建保留 RR，并对指向 >= firstRemovedOffset 的域名压缩指针做解压（H-14）
+    const parts: Uint8Array[] = [packet.slice(0, rrSectionStart)]
+    let totalBytes = rrSectionStart
+    const kept = [0, 0, 0]
+    pos = rrSectionStart
+    for (let sec = 0; sec < 3; sec++) {
+      const total = counts[sec]!
+      for (let r = 0; r < total; r++) {
+        const rrStart = pos
+        const afterName = this.skipName(packet, pos)
+        if (afterName < 0 || afterName + 10 > packet.byteLength) return packet
+        const type = (packet[afterName]! << 8) | packet[afterName + 1]!
+        const rdlen = (packet[afterName + 8]! << 8) | packet[afterName + 9]!
+        const rdataStart = afterName + 10
+        const rrEnd = rdataStart + rdlen
+        if (rrEnd > packet.byteLength) return packet
+        pos = rrEnd
+        if (type === 28) continue
+
+        const expandedName = this.expandName(packet, rrStart, firstRemovedOffset)
+        if (!expandedName || expandedName.next !== afterName) return packet
+        const expandedRdata = this.expandRdata(packet, type, rdataStart, rrEnd, firstRemovedOffset)
+        if (!expandedRdata || expandedRdata.byteLength > 0xffff) return packet
+
+        const rrMeta = new Uint8Array(10)
+        rrMeta.set(packet.subarray(afterName, afterName + 8), 0)
+        rrMeta[8] = (expandedRdata.byteLength >> 8) & 0xff
+        rrMeta[9] = expandedRdata.byteLength & 0xff
+
+        const rrSize = expandedName.bytes.byteLength + 10 + expandedRdata.byteLength
+        if (totalBytes + rrSize > MAX_PACKET) return packet
+        parts.push(expandedName.bytes, rrMeta, expandedRdata)
+        totalBytes += rrSize
+        kept[sec]! += 1
+      }
+    }
+
+    const out = new Uint8Array(totalBytes)
+    let writePos = 0
+    for (const part of parts) {
+      out.set(part, writePos)
+      writePos += part.byteLength
+    }
     out[6] = (kept[0]! >> 8) & 0xff
     out[7] = kept[0]! & 0xff
     out[8] = (kept[1]! >> 8) & 0xff
     out[9] = kept[1]! & 0xff
     out[10] = (kept[2]! >> 8) & 0xff
     out[11] = kept[2]! & 0xff
-    return out.subarray(0, writePos)
+    return out
   }
 
   /** 加 2 字节长度前缀后回写 */

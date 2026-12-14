@@ -22,6 +22,7 @@ function makeConfig(over: Partial<UserConfig> = {}): UserConfig {
     xhttpAlpn: 'h2',
     xhttpXmux: true,
     xhttpMaxConcurrency: '8-16',
+    xhttpMaxConnections: '',
     xhttpHMaxRequestTimes: '600-850',
     xhttpHMaxReusableSecs: '1800-3000',
     xhttpKeepAlive: 45,

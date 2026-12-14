@@ -77,11 +77,14 @@ export function isEndpointCooled(key: string, now: number): boolean {
  * 绝不能在 `cooldownUntil === 0` 时按「<= now」删 —— 那会把「只失败过一次、
  * 还没到阈值」的记录一起抹掉，阈值永远不会被触发（见 HealthState.lastFailAt）。
  */
-function prune(now: number): void {
+function prune(now: number, keepKey?: string): void {
+  // ⚠️ 冷却刚过期时不立刻删记录（H-3）：半开试探紧接着再失败时必须保留原 fails 计数，
+  // 才能立刻重进冷却并翻倍退避（30s → 60s → … → 5min）。仅在冷却已过且距上次失败达到 FAIL_DECAY_MS 时清理。
   for (const [key, state] of HEALTH) {
-    const cooled = state.cooldownUntil > 0 && state.cooldownUntil <= now
+    if (key === keepKey) continue
+    const cooldownDone = state.cooldownUntil <= now
     const stale = now - state.lastFailAt >= FAIL_DECAY_MS
-    if (cooled || stale) HEALTH.delete(key)
+    if (cooldownDone && stale) HEALTH.delete(key)
   }
   while (HEALTH.size >= MAX_ENTRIES) {
     const oldest = HEALTH.keys().next().value
@@ -95,8 +98,10 @@ function prune(now: number): void {
  */
 export function recordEndpointFailure(key: string, now: number, targetRejected: boolean): void {
   if (targetRejected) return
-  prune(now)
-  const state = HEALTH.get(key) ?? { fails: 0, cooldownUntil: 0, lastFailAt: 0 }
+  const existing = HEALTH.get(key)
+  const fresh = existing && now - existing.lastFailAt < FAIL_DECAY_MS ? existing : undefined
+  prune(now, fresh ? key : undefined)
+  const state = fresh ?? { fails: 0, cooldownUntil: 0, lastFailAt: 0 }
   state.fails += 1
   state.lastFailAt = now
   if (state.fails >= FAIL_THRESHOLD) {

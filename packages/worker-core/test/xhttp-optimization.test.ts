@@ -7,7 +7,7 @@ import type { Env, UserConfig } from '../src/types'
 const dialMock = vi.hoisted(() => vi.fn<(...args: readonly unknown[]) => Promise<DialResult>>())
 vi.mock('../src/outbound/dial', () => ({ dial: dialMock }))
 
-const { DEFAULT_CONFIG, mergeConfig } = await import('../src/config')
+const { DEFAULT_CONFIG, configFromEnv, mergeConfig } = await import('../src/config')
 const { validateConfigPatch } = await import('../src/config-validate')
 const { buildConfigExport, pickImportable } = await import('../src/config-transfer')
 const { vlessUri, renderClash } = await import('../src/sub-engine')
@@ -389,42 +389,57 @@ describe('Tier 2 可选 Durable Object 路由与静态资源短路', () => {
   })
 })
 
-describe('控制面 XHTTP 高级配置、ALPN h3,h2、校验与导出导入', () => {
-  it('校验并正确渲染 ALPN h3,h2 与关闭 XMUX 时的订阅输出', () => {
+describe('控制面 XHTTP 高级配置、单值 ALPN h3、hKeepAlivePeriod 语义与导出导入', () => {
+  it('校验单值 ALPN（拒绝 h3,h2）与 hKeepAlivePeriod（0 自动 / -1 关闭 / 10~120），并验证旧值平滑回落', () => {
     expect(validateConfigPatch({
-      xhttpPreset: 'cf-fast',
-      xhttpMode: 'stream-one',
-      xhttpAlpn: 'h3,h2',
+      xhttpPreset: 'cdn-compat',
+      xhttpMode: 'packet-up',
+      xhttpAlpn: 'h3',
       xhttpXmux: true,
       xhttpMaxConcurrency: '16-32',
       xhttpHMaxRequestTimes: '600-850',
       xhttpHMaxReusableSecs: '1800-3000',
-      xhttpKeepAlive: 45,
+      xhttpKeepAlive: 0,
       xhttpMaxPostBytes: '262144-524288',
       xhttpMinPostIntervalMs: '30-50',
       xhttpPaddingBytes: '100-1000',
     })).toEqual([])
+    // -1 表示显式关闭保活（对齐 Xray/Mihomo 源码）
+    expect(validateConfigPatch({ xhttpKeepAlive: -1 })).toEqual([])
+    expect(validateConfigPatch({ xhttpKeepAlive: 45 })).toEqual([])
 
+    // Xray/Mihomo 仅在单值 alpn=["h3"] 时走 QUIC H3，拒绝无效的 h3,h2
+    expect(validateConfigPatch({ xhttpAlpn: 'h3,h2' })).toHaveLength(1)
     expect(validateConfigPatch({ xhttpAlpn: 'http/1.1' })).toHaveLength(1)
     expect(validateConfigPatch({ xhttpKeepAlive: 5 })).toHaveLength(1)
+    expect(validateConfigPatch({ xhttpKeepAlive: -2 })).toHaveLength(1)
     expect(validateConfigPatch({ xhttpMaxConcurrency: '50-10' })).toHaveLength(1)
+
+    // 旧 KV 中若残留 "h3,h2"，mergeConfig 平滑回落到 h2；-1 保留不被钳制到 0
+    const legacy = mergeConfig(DEFAULT_CONFIG, {
+      xhttpAlpn: 'h3,h2' as unknown as UserConfig['xhttpAlpn'],
+      xhttpKeepAlive: -1,
+    })
+    expect(legacy.xhttpAlpn).toBe('h2')
+    expect(legacy.xhttpKeepAlive).toBe(-1)
 
     const cfg = mergeConfig(DEFAULT_CONFIG, {
       uuid: UUID,
       enableXhttp: true,
       subVariants: 'vless-xhttp',
-      xhttpPreset: 'cf-fast',
-      xhttpMode: 'stream-one',
-      xhttpAlpn: 'h3,h2',
-      xhttpXmux: false,
+      xhttpPreset: 'cdn-compat',
+      xhttpMode: 'packet-up',
+      xhttpAlpn: 'h3',
+      xhttpXmux: true,
+      xhttpKeepAlive: -1,
       xhttpPaddingBytes: '',
     })
 
     const exported = buildConfigExport(cfg, 0)
     expect(pickImportable(exported.config)).toMatchObject({
-      xhttpPreset: 'cf-fast',
-      xhttpAlpn: 'h3,h2',
-      xhttpXmux: false,
+      xhttpPreset: 'cdn-compat',
+      xhttpAlpn: 'h3',
+      xhttpKeepAlive: -1,
     })
 
     const ctx: RenderContext = {
@@ -437,15 +452,159 @@ describe('控制面 XHTTP 高级配置、ALPN h3,h2、校验与导出导入', ()
       transport: 'xhttp',
     }
     const uri = new URL(vlessUri(ctx.nodes[0]!, ctx, 'xhttp', 'node'))
-    expect(uri.searchParams.get('alpn')).toBe('h3,h2')
-    expect(JSON.parse(uri.searchParams.get('extra') ?? '{}')).toEqual({ noGRPCHeader: true })
+    expect(uri.searchParams.get('alpn')).toBe('h3')
+    const extra = JSON.parse(uri.searchParams.get('extra') ?? '{}') as Record<string, unknown>
+    expect(extra).toEqual({
+      scMaxEachPostBytes: '262144-524288',
+      scMinPostsIntervalMs: '30-50',
+      xmux: {
+        maxConcurrency: '8-16',
+        cMaxReuseTimes: '64-128',
+        hMaxRequestTimes: '600-850',
+        hMaxReusableSecs: '1800-3000',
+        hKeepAlivePeriod: -1,
+      },
+    })
 
     const clash = parse(renderClash(ctx)) as { proxies: Array<Record<string, unknown>> }
     expect(clash.proxies[0]).toMatchObject({
       network: 'xhttp',
-      alpn: ['h3', 'h2'],
-      'xhttp-opts': { mode: 'stream-one', 'no-grpc-header': true },
+      alpn: ['h3'],
+      'xhttp-opts': {
+        mode: 'packet-up',
+        'sc-max-each-post-bytes': '262144-524288',
+        'sc-min-posts-interval-ms': '30-50',
+        'reuse-settings': {
+          'h-keep-alive-period': -1,
+        },
+      },
     })
-    expect((clash.proxies[0]!['xhttp-opts'] as Record<string, unknown>)['reuse-settings']).toBeUndefined()
+    const opts = clash.proxies[0]!['xhttp-opts'] as Record<string, unknown>
+    expect(opts['no-grpc-header']).toBeUndefined()
+
+    // stream-one 且关闭 padding 与 xmux → 省略空 extra
+    const bareCtx: RenderContext = {
+      ...ctx,
+      config: mergeConfig(cfg, { xhttpMode: 'stream-one', xhttpXmux: false, xhttpPaddingBytes: '' }),
+    }
+    const bareUri = new URL(vlessUri(ctx.nodes[0]!, bareCtx, 'xhttp', 'bare'))
+    expect(bareUri.searchParams.get('extra')).toBeNull()
+  })
+
+  it('XMUX maxConcurrency 与 maxConnections 严格互斥（校验、env、merge、导入导出与 Xray/Clash 订阅）', () => {
+    // 1) 校验：二选一通过，同时填或同时空报错，越界报错
+    expect(validateConfigPatch({ xhttpMaxConcurrency: '', xhttpMaxConnections: '2-4' })).toEqual([])
+    expect(validateConfigPatch({ xhttpMaxConcurrency: '8-16', xhttpMaxConnections: '' })).toEqual([])
+    expect(validateConfigPatch({ xhttpMaxConnections: '4' })).toEqual([])
+    expect(validateConfigPatch({ xhttpMaxConcurrency: '8-16', xhttpMaxConnections: '2-4' })).toHaveLength(1)
+    expect(validateConfigPatch({ xhttpMaxConcurrency: '', xhttpMaxConnections: '' })).toHaveLength(1)
+    expect(validateConfigPatch({ xhttpMaxConnections: '0' })).toHaveLength(1)
+    expect(validateConfigPatch({ xhttpMaxConnections: '65' })).toHaveLength(1)
+    expect(validateConfigPatch({ xhttpMaxConnections: '6-2' })).toHaveLength(1)
+
+    // 2) 环境变量互斥解析
+    const fromConnEnv = configFromEnv({ XHTTP_MAX_CONNECTIONS: '2-4' })
+    expect(fromConnEnv.xhttpMaxConnections).toBe('2-4')
+    expect(fromConnEnv.xhttpMaxConcurrency).toBe('')
+    const fromBothEnv = configFromEnv({ XHTTP_MAX_CONCURRENCY: '16-32', XHTTP_MAX_CONNECTIONS: '2-4' })
+    expect(fromBothEnv.xhttpMaxConcurrency).toBe('16-32')
+    expect(fromBothEnv.xhttpMaxConnections).toBe('')
+    const fromBadConnEnv = configFromEnv({ XHTTP_MAX_CONNECTIONS: 'bad' })
+    expect(fromBadConnEnv.xhttpMaxConcurrency).toBe('8-16')
+    expect(fromBadConnEnv.xhttpMaxConnections).toBe('')
+
+    // 3) 部分 patch 合并自动清理对侧字段（含旧配置导入场景）与异常 KV 兜底
+    const switchedToConn = mergeConfig(DEFAULT_CONFIG, { xhttpMaxConnections: '2-4' })
+    expect(switchedToConn.xhttpMaxConnections).toBe('2-4')
+    expect(switchedToConn.xhttpMaxConcurrency).toBe('')
+    const switchedBackToConc = mergeConfig(switchedToConn, { xhttpMaxConcurrency: '16-32' })
+    expect(switchedBackToConc.xhttpMaxConcurrency).toBe('16-32')
+    expect(switchedBackToConc.xhttpMaxConnections).toBe('')
+    const corruptedBoth = mergeConfig(DEFAULT_CONFIG, { xhttpMaxConcurrency: '8-16', xhttpMaxConnections: '4' })
+    expect(corruptedBoth.xhttpMaxConcurrency).toBe('8-16')
+    expect(corruptedBoth.xhttpMaxConnections).toBe('')
+    const corruptedEmpty = mergeConfig(DEFAULT_CONFIG, { xhttpMaxConcurrency: '', xhttpMaxConnections: '' })
+    expect(corruptedEmpty.xhttpMaxConcurrency).toBe('8-16')
+    expect(corruptedEmpty.xhttpMaxConnections).toBe('')
+
+    // 4) 导出与导入保留 maxConnections
+    const connCfg = mergeConfig(DEFAULT_CONFIG, {
+      uuid: UUID,
+      enableXhttp: true,
+      subVariants: 'vless-xhttp',
+      xhttpMaxConnections: '2-4',
+    })
+    const exported = buildConfigExport(connCfg, 0)
+    expect(pickImportable(exported.config)).toMatchObject({
+      xhttpMaxConcurrency: '',
+      xhttpMaxConnections: '2-4',
+    })
+
+    // 5) Xray URI 与 Clash YAML 仅下发 maxConnections / max-connections，不下发 maxConcurrency
+    const ctx: RenderContext = {
+      config: connCfg,
+      nodes: [{ ip: '1.2.3.4', port: 443, remark: '', colo: '', latency: 0, speed: 0, source: 'official' }],
+      domain: 'edge.example.com',
+      port: 443,
+      ports: [443],
+      protocol: 'vless',
+      transport: 'xhttp',
+    }
+    const uri = new URL(vlessUri(ctx.nodes[0]!, ctx, 'xhttp', 'conn-node'))
+    const extra = JSON.parse(uri.searchParams.get('extra') ?? '{}') as { xmux: Record<string, unknown> }
+    expect(extra.xmux.maxConnections).toBe('2-4')
+    expect(extra.xmux.maxConcurrency).toBeUndefined()
+
+    const clash = parse(renderClash(ctx)) as { proxies: Array<{ 'xhttp-opts': { 'reuse-settings': Record<string, unknown> } }> }
+    const reuse = clash.proxies[0]!['xhttp-opts']['reuse-settings']
+    expect(reuse['max-connections']).toBe('2-4')
+    expect(reuse['max-concurrency']).toBeUndefined()
+  })
+
+  it('stream-up 服务端心跳使用 20-80s 随机周期与 100-1000B 零分配随机负载并带完整 CORS 头', async () => {
+    vi.useFakeTimers()
+    const sock = makeMockSocket({ chunks: [new Uint8Array([1, 2])], autoClose: false })
+    dialMock.mockResolvedValue(sock.result)
+
+    let upCtrl: ReadableStreamDefaultController<Uint8Array> | undefined
+    const upBody = new ReadableStream<Uint8Array>({
+      start(c) {
+        upCtrl = c
+        c.enqueue(buildVlessPacket())
+      },
+    })
+    const upRes = (await handleXhttp(
+      new Request('https://worker.test/xhttp/hb-sid', {
+        method: 'POST',
+        body: upBody,
+        duplex: 'half',
+      } as RequestInit),
+      makeConfig(),
+      []
+    ))!
+    expect(upRes.headers.get('Access-Control-Allow-Origin')).toBe('*')
+    expect(upRes.headers.get('Access-Control-Allow-Methods')).toBe('GET, POST')
+
+    // 关联 GET 下行，避免 30s 未关联超时关闭上传流
+    const downRes = (await handleXhttp(
+      new Request('https://worker.test/xhttp/hb-sid', { method: 'GET' }),
+      makeConfig(),
+      []
+    ))!
+    const downReader = downRes.body!.getReader()
+    expect((await downReader.read()).value).toEqual(new Uint8Array([0, 0]))
+
+    const reader = upRes.body!.getReader()
+    const firstRead = reader.read()
+    await vi.advanceTimersByTimeAsync(80_000)
+    const { done, value } = await firstRead
+    expect(done).toBe(false)
+    expect(value!.byteLength).toBeGreaterThanOrEqual(100)
+    expect(value!.byteLength).toBeLessThanOrEqual(1000)
+    expect(value!.every((b) => b === 0x58)).toBe(true)
+
+    upCtrl!.close()
+    await reader.cancel('done')
+    await downReader.cancel('done')
   })
 })

@@ -113,6 +113,8 @@ export async function parseTrojan(
 
   const commandByte = await stream.readExactly(1)
   if (!commandByte) return null
+  const command = commandByte[0]!
+  if (command !== TROJAN_COMMAND_TCP && command !== TROJAN_COMMAND_UDP) return null
 
   // 地址字段 = 类型字节 + 地址内容
   const address = await readAddressFromStream(stream, false)
@@ -156,6 +158,7 @@ export function parseTrojanBuffer(
   let offset = 58
   if (bytes.byteLength < offset + 2) return null
   const command = bytes[offset]!
+  if (command !== TROJAN_COMMAND_TCP && command !== TROJAN_COMMAND_UDP) return null
   offset += 1
   const addressType = bytes[offset]!
   offset += 1

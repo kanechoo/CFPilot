@@ -70,6 +70,7 @@ const MAX_COOLDOWN_MS = 5 * 60_000
  * 按插入顺序 FIFO 淘汰（与 `endpoint-health.ts` 的容量口径一致，但不合并两套模块 ——
  * 代理有「目标站拒绝 = 节点是活的」这条独立语义，合并只会让判定漂移）。
  */
+const FAIL_DECAY_MS = 10 * 60_000
 const MAX_ENTRIES = 256
 
 interface HealthState {
@@ -77,21 +78,20 @@ interface HealthState {
   fails: number
   /** 冷却到什么时候（毫秒时间戳） */
   cooldownUntil: number
+  /** 最后一次失败时刻（用于半开指数退避保留与长期不活跃衰减，H-3） */
+  lastFailAt: number
 }
 
 /** isolate 级的健康记忆 */
 const HEALTH = new Map<string, HealthState>()
 
-/**
- * 清理「冷却已过期」的条目，并守住容量上限。
- *
- * ⚠️ 只删 `cooldownUntil > 0 && <= now`（已进过冷却且已过期）。
- * 不足阈值的记录 `cooldownUntil === 0`，按 `<= now` 删会把计数打回 1，
- * 阈值永远触发不了 —— 与 `endpoint-health.ts` 的 prune 同一类错误，不要改成两套口径。
- */
-function prune(now: number): void {
+function prune(now: number, keepKey?: string): void {
+  // 冷却刚过期时不立刻删记录（H-3）：半开试探再失败需沿用 fails 翻倍退避
   for (const [key, state] of HEALTH) {
-    if (state.cooldownUntil > 0 && state.cooldownUntil <= now) HEALTH.delete(key)
+    if (key === keepKey) continue
+    if (state.cooldownUntil <= now && now - state.lastFailAt >= FAIL_DECAY_MS) {
+      HEALTH.delete(key)
+    }
   }
   while (HEALTH.size >= MAX_ENTRIES) {
     const oldest = HEALTH.keys().next().value
@@ -118,9 +118,12 @@ export function isProxyInCooldown(p: ProxyIdentity, now: number): boolean {
  */
 export function recordProxyFailure(p: ProxyIdentity, now: number): void {
   const key = proxyHealthKey(p)
-  prune(now)
-  const state = HEALTH.get(key) ?? { fails: 0, cooldownUntil: 0 }
+  const existing = HEALTH.get(key)
+  const fresh = existing && now - existing.lastFailAt < FAIL_DECAY_MS ? existing : undefined
+  prune(now, fresh ? key : undefined)
+  const state = fresh ?? { fails: 0, cooldownUntil: 0, lastFailAt: 0 }
   state.fails += 1
+  state.lastFailAt = now
   if (state.fails >= FAIL_THRESHOLD) {
     const over = state.fails - FAIL_THRESHOLD
     const cooldown = Math.min(MAX_COOLDOWN_MS, BASE_COOLDOWN_MS * 2 ** over)

@@ -151,8 +151,7 @@ export interface ResolveEndpointOptions {
 
 /** 判断是否 IPv4 / IPv6 字面量 */
 export function isIpLiteral(host: string): boolean {
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return true
-  return host.includes(':') && /^[0-9a-fA-F:.]+$/.test(host)
+  return isIpv4(host) || isIpv6(host)
 }
 
 /**
@@ -163,10 +162,15 @@ export function isIpLiteral(host: string): boolean {
  */
 export function splitHostPort(text: string, defaultPort: number): { host: string; port: number } {
   const value = text.trim()
+  const validPort = (raw: string | undefined): number => {
+    if (raw === undefined) return defaultPort
+    const n = Number(raw)
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : defaultPort
+  }
   // [IPv6]:port
   const bracketed = /^\[([^\]]+)\](?::(\d+))?$/.exec(value)
   if (bracketed) {
-    return { host: bracketed[1]!, port: Number(bracketed[2] ?? defaultPort) }
+    return { host: bracketed[1]!, port: validPort(bracketed[2]) }
   }
   // 裸 IPv6（无括号，含多个冒号）→ 整体是主机名
   if (value.includes(':') && value.split(':').length > 2) {
@@ -175,9 +179,8 @@ export function splitHostPort(text: string, defaultPort: number): { host: string
   const at = value.lastIndexOf(':')
   if (at < 0) return { host: value, port: defaultPort }
   const host = value.slice(0, at)
-  const port = Number(value.slice(at + 1))
   if (!host) return { host: value, port: defaultPort }
-  return { host, port: Number.isInteger(port) && port > 0 ? port : defaultPort }
+  return { host, port: validPort(value.slice(at + 1)) }
 }
 
 /**
@@ -234,13 +237,14 @@ interface QueryOutcome {
   authoritative: boolean
 }
 
-/** 依次尝试所有 DoH 提供商；任一给出权威应答（哪怕为空）即停止 */
+/** 依次尝试指定 DoH 提供商列表；任一给出权威应答（哪怕为空）即停止 */
 async function queryAll(
   name: string,
   type: 'TXT' | 'A' | 'AAAA',
-  opts: ResolveEndpointOptions = {}
+  opts: ResolveEndpointOptions = {},
+  providers: readonly string[] = DOH_PROVIDERS
 ): Promise<QueryOutcome> {
-  for (const provider of DOH_PROVIDERS) {
+  for (const provider of providers) {
     // 预算耗尽后不再发起新查询（已在飞的不受控，但至少不新增）
     if (opts.deadline !== undefined && Date.now() >= opts.deadline) break
     const perQuery = opts.timeoutMs ?? DOH_TIMEOUT_MS
@@ -298,8 +302,8 @@ async function queryAllA(name: string, opts: ResolveEndpointOptions): Promise<Qu
     }
   }
   if (authoritative) return { records: merged, authoritative: true }
-  // 两家境外 DoH 都网络失败 → 回落原有串行链路（后续国内 DoH 兜底）
-  return await queryAll(name, 'A', opts)
+  // 两家境外 DoH 都网络失败 → 仅回落剩余国内 DoH，不再重查前两家（M-10）
+  return await queryAll(name, 'A', opts, DOH_PROVIDERS.slice(2))
 }
 
 /**
@@ -371,7 +375,9 @@ export async function resolveEndpointIps(
   if (!target) return []
   if (isIpLiteral(target)) return [{ hostname: target, port }]
 
-  const key = `${target}:${port}`
+  const normalized = target.toLowerCase()
+  // 缓存键含小写域名与 skipTxt 标志，避免大小写分裂及 skipTxt=true/false 串扰（M-10）
+  const key = `${normalized}:${port}:${opts.skipTxt ? 'notxt' : 'txt'}`
   const hit = cache.get(key)
   if (hit && Date.now() - hit.at < entryTtl(hit)) {
     // 命中即移到末尾，让「最久没用」排在最前，淘汰时近似 LRU

@@ -34,7 +34,7 @@ import {
   recordProxySuccess,
   TargetRejectedError,
 } from './proxy-health'
-import { isIpv4 } from '../protocols/address'
+import { formatIpv6, isIpv4, parseIpv6 } from '../protocols/address'
 import { canSwitchToBuiltinRelay, prefersDirectOutbound } from '../protocols/relay-guard'
 import { resolveEndpointIps } from './doh'
 import {
@@ -298,14 +298,16 @@ const DEFAULT_DIAL_BUDGET_MS = 15_000
  */
 const DOH_FAST_BUDGET_MS = 1200
 
-/** IPv4 → NAT64 合成地址 */
+/** IPv4 → NAT64 合成地址（严格要求 /96 前缀且低 32 位为 0，规范压缩输出，M-13） */
 export function nat64Address(ipv4: string, prefix: string): string | null {
   if (!isIpv4(ipv4)) return null
+  const cleanPrefix = String(prefix ?? '').trim().replace(/\/96$/, '')
+  const groups = parseIpv6(cleanPrefix)
+  if (!groups || groups[6] !== 0 || groups[7] !== 0) return null
   const parts = ipv4.split('.').map((p) => Number(p))
-  const high = ((parts[0]! << 8) | parts[1]!).toString(16)
-  const low = ((parts[2]! << 8) | parts[3]!).toString(16)
-  const clean = prefix.replace(/:+$/, '')
-  return `${clean}::${high}:${low}`
+  groups[6] = (parts[0]! << 8) | parts[1]!
+  groups[7] = (parts[2]! << 8) | parts[3]!
+  return formatIpv6(groups)
 }
 
 export interface SocketLike {
@@ -959,7 +961,8 @@ export async function dial(options: DialOptions): Promise<DialResult> {
   // 拿真实落点追加在后面（pinned 仍排最前，冷却到期后会自动回到首选）。
   const pinnedAllCooled =
     pinnedActive &&
-    pinned.every((p) => isEndpointCooled(endpointKey('direct', p.ip, p.port), Date.now()))
+    // pinned 候选在 buildRouteCandidates 中 source='optimized'，健康键须对齐 'optimized'（H-4）
+    pinned.every((p) => isEndpointCooled(endpointKey('optimized', p.ip, p.port), Date.now()))
   /** 是否成功解析出目标域名（用于判断「域名直连」是否值得优先） */
   let resolvedTarget = pinnedActive
   if (options.resolvePreferred && (!pinnedActive || pinnedAllCooled)) {
@@ -1125,9 +1128,8 @@ export async function dial(options: DialOptions): Promise<DialResult> {
           recordEndpointSuccess(healthKey)
           return result
         } catch (err) {
-          // ⚠️ 「目标站拒绝」不计入失败统计 —— 那说明代理是活的
-          // （`TargetRejectedError`），把它记成坏节点会误伤。
-          if (!(err instanceof TargetRejectedError)) {
+          // ⚠️ 「目标站拒绝」与「本次拨号总预算耗尽」均不计入代理失败统计（M-11）
+          if (!(err instanceof TargetRejectedError) && !(err instanceof DialBudgetError)) {
             recordProxyFailure(candidate.via, Date.now())
           }
           throw err
@@ -1343,13 +1345,12 @@ export async function dial(options: DialOptions): Promise<DialResult> {
     // ⚠️ 用**哈希环**而不是「表内下标哈希」：动态清单由 CI 每天重排重选，
     // 下标哈希会让清单每一次增删都让同一域名的出口整体漂移（见
     // `orderRelayCandidatesFor` 的注释）。
-    let sticky = orderRelayCandidatesFor(restRelay, options.hostname)[0]!
+    const ring = orderRelayCandidatesFor(restRelay, options.hostname)
+    let sticky = ring[0]!
     const now = Date.now()
-    // P2 #14： sticky 若在本 isolate 已连续失败并处于冷却，顺延到第一个
-    // 未冷却的入口。冷却是 isolate 级内存，**只有确认失败过才偏置** ——
-    // 正常请求仍走确定性的 sticky，不会额外引入出口漂移。
+    // P2 #14：sticky 若在本 isolate 已连续失败并处于冷却，沿哈希环顺延到下一个未冷却入口
     if (isEndpointCooled(endpointKey('relay', sticky.ip, sticky.port), now)) {
-      const alt = restRelay.find(
+      const alt = ring.find(
         (r) => !isEndpointCooled(endpointKey('relay', r.ip, r.port), now)
       )
       if (alt) sticky = alt
@@ -1368,7 +1369,7 @@ export async function dial(options: DialOptions): Promise<DialResult> {
       // 兜底列表按健康做**稳定排序**：冷却中的排后，但不删任何候选
       // （窗口化 ≠ 截断，§1.31）。
       const rest = sortByEndpointHealth(
-        restRelay.filter((r) => r !== sticky),
+        ring.filter((r) => r !== sticky),
         (r) => endpointKey('relay', r.ip, r.port),
         Date.now()
       )
@@ -1454,8 +1455,7 @@ export async function dial(options: DialOptions): Promise<DialResult> {
     } catch (err) {
       const viaRelay = await dialRelayFallback()
       if (viaRelay) return viaRelay
-      const viaFallback = await dialFallback()
-      if (viaFallback) return viaFallback
+      // 绝不调用 dialFallback()：fallback 中包含降权的 direct / optimized 候选，会泄漏原生 CF 出口（H-2）
       throw err
     }
   }

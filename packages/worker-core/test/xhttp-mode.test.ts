@@ -81,42 +81,49 @@ describe('XHTTP subscription modes', () => {
     expect(uri.searchParams.get('alpn')).toBe('h2')
     const extra = JSON.parse(uri.searchParams.get('extra') ?? '{}') as Record<string, unknown>
     expect(extra).toMatchObject({
-      noGRPCHeader: true,
       xPaddingBytes: '100-1000',
       xmux: {
         maxConcurrency: '8-16',
         cMaxReuseTimes: '64-128',
         hMaxRequestTimes: '600-850',
         hMaxReusableSecs: '1800-3000',
-        hKeepAlivePeriod: 45,
+        hKeepAlivePeriod: 0,
       },
     })
+    // stream-one/stream-up 必须保留默认 Content-Type: application/grpc，避免 CF 缓冲上行 POST 死锁
+    expect(extra.noGRPCHeader).toBeUndefined()
+    // server-only 字段不污染客户端 extra
+    expect(extra.scMaxBufferedPosts).toBeUndefined()
+    expect(extra.scStreamUpServerSecs).toBeUndefined()
     if (mode === 'packet-up') {
       expect(extra.scMaxEachPostBytes).toBe('262144-524288')
       expect(extra.scMinPostsIntervalMs).toBe('30-50')
-      expect(extra.scMaxBufferedPosts).toBe(32)
-    } else if (mode === 'stream-up') {
-      expect(extra.scStreamUpServerSecs).toBe('20-80')
     }
 
-    const document: unknown = parse(renderClash(ctx))
+    const document = parse(renderClash(ctx)) as { proxies: Array<Record<string, unknown>> }
     expect(document).toMatchObject({
       proxies: [{
         network: 'xhttp',
         alpn: ['h2'],
         'xhttp-opts': {
           mode,
-          'no-grpc-header': true,
           'x-padding-bytes': '100-1000',
+          ...(mode === 'packet-up'
+            ? {
+                'sc-max-each-post-bytes': '262144-524288',
+                'sc-min-posts-interval-ms': '30-50',
+              }
+            : {}),
           'reuse-settings': {
             'max-concurrency': '8-16',
             'c-max-reuse-times': '64-128',
             'h-max-request-times': '600-850',
             'h-max-reusable-secs': '1800-3000',
-            'h-keep-alive-period': 45,
+            'h-keep-alive-period': 0,
           },
         },
       }],
     })
+    expect((document.proxies[0]!['xhttp-opts'] as Record<string, unknown>)['no-grpc-header']).toBeUndefined()
   })
 })

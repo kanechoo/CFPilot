@@ -191,9 +191,11 @@ export async function routeDataPlane(
     )
   }
 
-  // 明显静态资源（/favicon.ico、/robots.txt 等）与普通根路径 GET 在读取 KV 配置之前直接短路，省 KV 读与 CPU
+  // 明显静态资源（/favicon.ico、/robots.txt 等）与普通根路径 GET/HEAD 在读取 KV 配置之前直接短路，省 KV 读与 CPU
+  // 仅限 GET/HEAD：避免静态后缀的 xhttpPath（如 POST /assets/app.js）被误拦（M-7）
   const isWsUpgrade = request.headers.get('Upgrade')?.toLowerCase() === 'websocket'
-  if (!isWsUpgrade && (DATA_STATIC_ASSET.test(url.pathname) || (url.pathname === '/' && request.method === 'GET'))) {
+  const isStaticMethod = request.method === 'GET' || request.method === 'HEAD'
+  if (!isWsUpgrade && isStaticMethod && (DATA_STATIC_ASSET.test(url.pathname) || url.pathname === '/')) {
     return null
   }
 
@@ -330,6 +332,20 @@ export async function routeDataPlane(
       // Tier 2 可选 Durable Object 锚点：仅对跨请求模式（packet-up / stream-up）按 sessionId 路由；
       // stream-one 永不经过 DO，零额外开销直通。
       if (xhttpRoute.kind !== 'stream-one' && env.XHTTP_HUB) {
+        const validMethod =
+          xhttpRoute.kind === 'packet-up'
+            ? request.method === 'POST'
+            : request.method === 'GET' || request.method === 'POST'
+        if (!validMethod) return null
+        const declared = Number(request.headers.get('content-length') ?? '')
+        if (
+          xhttpRoute.kind === 'packet-up' &&
+          xhttpRoute.seq === 0 &&
+          Number.isFinite(declared) &&
+          declared > 256 * 1024
+        ) {
+          return null
+        }
         XHTTP_COUNTERS.doRoutedRequests += 1
         const id = env.XHTTP_HUB.idFromName(xhttpRoute.sessionId)
         return await env.XHTTP_HUB.get(id).fetch(request)

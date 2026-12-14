@@ -335,15 +335,30 @@ export async function handleApi(
 
     // ---- 写「自定义反代入口池」（在 CONFIG 里）----
     if (toRelay) {
-      if (incoming.length === 0) {
+      // 反代入口池不认 `#备注`（resolveRelayEntry 与 isRelayEntry 均按纯地址校验），
+      // 回填前剥离备注并去重，防止写坏 relayPool 且砖化后续 PUT /api/v1/config（H-7）。
+      const cleanRelayLines: string[] = []
+      const cleanSeen = new Set<string>()
+      for (const line of incoming) {
+        const bare = line.split('#')[0]!.trim()
+        if (!bare) continue
+        const key = keyOf(bare)
+        if (cleanSeen.has(key)) continue
+        cleanSeen.add(key)
+        cleanRelayLines.push(bare)
+      }
+      if (cleanRelayLines.length === 0) {
         return error('没有可识别的反代入口', 400)
       }
       const limit = MAX_RELAY_POOL_ENTRIES
-      const accepted = incoming.slice(0, limit)
-      const overLimit = incoming.length - accepted.length
-      const current = (config.relayPool ?? '')
+      const accepted = cleanRelayLines.slice(0, limit)
+      const overLimit = cleanRelayLines.length - accepted.length
+
+      // 先读 KV 最新配置再做 append 合并，避免 15s 陈旧缓存覆盖用户刚保存的反代池（H-7）
+      const freshConfig = await readFreshConfig(store, config)
+      const current = (stripFactoryOverlays(freshConfig).relayPool ?? '')
         .split('\n')
-        .map((l) => l.trim())
+        .map((l) => l.split('#')[0]!.trim())
         .filter(Boolean)
       let merged: string[]
       let added = accepted.length
@@ -362,11 +377,6 @@ export async function handleApi(
       }
       if (merged.length > limit) merged = merged.slice(0, limit)
 
-      // ⚠️ **重新读一次 CONFIG** 再合并。
-      //
-      // config 是 15 秒缓存的（见 getConfig），拿缓存里的旧值写回去，
-      // 会把用户刚在面板上改的东西覆盖掉。这里读 KV 的最新值。
-      const freshConfig = await readFreshConfig(store, config)
       if (append) {
         // 增量：走合并（出厂兜底条目由 saveConfig 剥离，不固化进 KV）
         await saveConfig(store, mergeConfig(freshConfig, { relayPool: merged.join('\n') }))
@@ -489,6 +499,7 @@ export async function handleApi(
         'https://github.com/xmwengxing/CFPilot/releases/download/kernel-latest/cfpilot-kernel-VERSION',
         { signal: AbortSignal.timeout(6000) }
       )
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const manifest = (await res.json()) as { seq?: number; build?: string }
       latestSeq = manifest.seq ?? 0
       latestBuild = manifest.build ?? ''

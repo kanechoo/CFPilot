@@ -77,8 +77,9 @@ const SENSITIVE = new RegExp(
     'vless|trojan|xhttp|socks\\d?h?|socks5|websocket|sec-websocket|cfpilot|proxyip|' +
     EXTERNAL_NAMES[0] +
     '|clash|vmess|shadowsocks|proxy-|packet-up|stream-one|stream-up|noGRPCHeader|' +
-    'xmux|maxConcurrency|cMaxReuseTimes|hMaxRequestTimes|hMaxReusableSecs|hKeepAlivePeriod|' +
+    'xmux|maxConcurrency|maxConnections|max-concurrency|max-connections|cMaxReuseTimes|hMaxRequestTimes|hMaxReusableSecs|hKeepAlivePeriod|' +
     'scMaxEachPostBytes|scMinPostsIntervalMs|scMaxBufferedPosts|scStreamUpServerSecs|' +
+    'sc-max-each-post-bytes|sc-min-posts-interval-ms|' +
     'xPaddingBytes|xhttp-opts|reuse-settings|' +
     'CONNECT |优选|反代|代理|节点|订阅|测速|探针|诊断|网段|面板|分流|握手|头解析|解析失败|暂不支持|需要 WebSocket|需要 POST',
   'i'
@@ -208,24 +209,54 @@ async function desensitize(src, options) {
     edits.push({ start: node.getStart(sf), end: node.getEnd(), text })
   }
 
-  function handleTemplate(node) {
-    // 含替换的模板：只要有 quasi 敏感，就把整段模板改写成字符串拼接
-    if (node.head.text.length > MAX_LITERAL_CHARS) return
-    const parts = [JSON.stringify(node.head.text)]
-    let anySensitive = isSensitive(node.head.text)
+  function handleTemplate(node, parent) {
+    // 带标签模板（如 tag`...${x}`）不能改写成字符串拼接，仅递归脱敏插值表达式
+    const isTagged = Boolean(parent && ts.isTaggedTemplateExpression(parent) && parent.template === node)
+    const encodeQuasi = (text) =>
+      text.length <= MAX_LITERAL_CHARS && isSensitive(text) ? sfx(text) : JSON.stringify(text)
+    let anySensitive = node.head.text.length <= MAX_LITERAL_CHARS && isSensitive(node.head.text)
     for (const span of node.templateSpans) {
-      parts.push(code.slice(span.expression.getStart(sf), span.expression.getEnd()))
-      if (isSensitive(span.literal.text)) anySensitive = true
-      parts.push(JSON.stringify(span.literal.text))
+      if (span.literal.text.length <= MAX_LITERAL_CHARS && isSensitive(span.literal.text)) {
+        anySensitive = true
+      }
     }
-    if (!anySensitive) return
-    const finalParts = parts.map((p) => {
-      if (!p.startsWith('"')) return p
-      let decoded
-      try { decoded = JSON.parse(p) } catch { return p }
-      return isSensitive(decoded) ? sfx(decoded) : p
-    })
-    edits.push({ start: node.getStart(sf), end: node.getEnd(), text: finalParts.join('+') })
+
+    // 无论外层静态段是否敏感，都必须递归遍历 `${...}` 内部，防止内层明文协议词/URL 泄漏（M-18）。
+    // 改写外层模板时只编辑 head / middle / tail 令牌自身，与 span.expression 区间严格不重叠：
+    //   `head${expr1}mid${expr2}tail` → (`head`+(expr1)+`mid`+(expr2)+`tail`)
+    // 每个插值表达式包裹 `(...)` 且整段外层包裹 `(...)`，彻底保留运算符优先级（C-1）。
+    if (!isTagged && anySensitive) {
+      const headPart = encodeQuasi(node.head.text)
+      edits.push({
+        start: node.head.getStart(sf),
+        end: node.head.getEnd(),
+        text: `(${headPart}+(`,
+      })
+      for (const span of node.templateSpans) {
+        walk(span.expression, node)
+        const lit = span.literal
+        const litText = lit.text
+        const isTail = ts.isTemplateTail(lit)
+        if (isTail) {
+          edits.push({
+            start: lit.getStart(sf),
+            end: lit.getEnd(),
+            text: litText ? `)+${encodeQuasi(litText)})` : '))',
+          })
+        } else {
+          edits.push({
+            start: lit.getStart(sf),
+            end: lit.getEnd(),
+            text: litText ? `)+${encodeQuasi(litText)}+(` : ')+(',
+          })
+        }
+      }
+      return
+    }
+
+    for (const span of node.templateSpans) {
+      walk(span.expression, node)
+    }
   }
 
   function walk(node, parent) {
@@ -250,14 +281,19 @@ async function desensitize(src, options) {
         walk(node.initializer, node)
         return
       }
-      // 对象字面量简写键：{trojanPath} → {[__sfx(..)]:trojanPath}
+      // 对象字面量简写键：{trojanPath} / {trojanPath = def} → {[__sfx(..)]:trojanPath}（保留默认值）
       if (ts.isShorthandPropertyAssignment(node) && isSensitiveName(node.name.text)) {
         const n = node.name.text
-        edits.push({ start: node.getStart(sf), end: node.getEnd(), text: `[${sfx(n)}]:${n}` })
+        edits.push({ start: node.name.getStart(sf), end: node.name.getEnd(), text: `[${sfx(n)}]:${n}` })
+        if (node.objectAssignmentInitializer) walk(node.objectAssignmentInitializer, node)
         return
       }
-      // 绑定模式：let {recentXhttpDiagnostics: c} = ...（含简写）
-      if (ts.isBindingElement(node)) {
+      // 绑定模式：仅处理对象解构（跳过数组解构与 ...rest），且保留默认初始化器（H-8）
+      if (ts.isBindingElement(node) && parent && ts.isObjectBindingPattern(parent)) {
+        if (node.dotDotDotToken) {
+          walk(node.name, node)
+          return
+        }
         if (node.propertyName && ts.isIdentifier(node.propertyName) && isSensitiveName(node.propertyName.text)) {
           const pn = node.propertyName
           edits.push({ start: pn.getStart(sf), end: pn.getEnd(), text: `[${sfx(pn.text)}]` })
@@ -267,14 +303,15 @@ async function desensitize(src, options) {
         }
         if (!node.propertyName && ts.isIdentifier(node.name) && isSensitiveName(node.name.text)) {
           const n = node.name.text
-          edits.push({ start: node.getStart(sf), end: node.getEnd(), text: `[${sfx(n)}]:${n}` })
+          edits.push({ start: node.name.getStart(sf), end: node.name.getEnd(), text: `[${sfx(n)}]:${n}` })
+          if (node.initializer) walk(node.initializer, node)
           return
         }
       }
     }
     if (ts.isStringLiteral(node)) { handleQuoted(node, parent); return }
     if (ts.isNoSubstitutionTemplateLiteral(node)) { handleNoSubTemplate(node, parent); return }
-    if (ts.isTemplateExpression(node)) { handleTemplate(node); return }
+    if (ts.isTemplateExpression(node)) { handleTemplate(node, parent); return }
     ts.forEachChild(node, (c) => walk(c, node))
   }
   walk(sf, null)

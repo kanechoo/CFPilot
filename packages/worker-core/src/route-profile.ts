@@ -255,36 +255,32 @@ function parseProxyGroup(body: string): ProxyGroup | null {
  */
 export function renderRouteProfile(
   profile: RouteProfile,
-  options: { mainGroup: string; autoGroup: string; nodeNames: readonly string[] }
+  options: {
+    mainGroup: string
+    autoGroup: string
+    nodeNames: readonly string[]
+    extraGroups?: readonly string[]
+  }
 ): { rules: string[]; groups: string[] } {
-  const { mainGroup, autoGroup } = options
+  const { mainGroup, autoGroup, extraGroups = [] } = options
   const ruleLines: string[] = []
   const groupLines: string[] = []
   const emitted = new Set<string>()
 
-  // ini 里定义、且**实际会输出**的组名。
-  //
-  // YAML 规则行的动作必须指向真实存在的组，否则 Clash 报「找不到策略组」
-  // → 整份订阅加载失败。所以先收集名字，再校验 YAML 规则的动作。
-  const knownActions = new Set<string>(['DIRECT', 'REJECT', mainGroup, autoGroup])
+  // ini 里定义、且**实际会输出**的组名（含内置故障转移及传入的附加组）。
+  const knownActions = new Set<string>(['DIRECT', 'REJECT', mainGroup, autoGroup, ...extraGroups])
+  // bareName（去 emoji 前缀）→ 实际输出的完整组名：避免规则写 bareName 时产出悬空目标（M-17）
+  const bareToFull = new Map<string, string>()
 
   // ---- 代理组 ----
   for (const g of profile.groups) {
     if (emitted.has(g.name)) continue
 
     // 我们已经生成过的组跳过（避免重复定义导致 Clash 报错）。
-    //
-    // ⚠️ ini 里的组名常带 emoji 前缀（`♻️ 自动选择`），
-    // 而我们的组名是干净的（`自动选择`）—— 因此要「去前缀后」比对。
     const bareName = g.name.replace(/^[^\p{L}\p{N}]+/u, '').trim()
     if (bareName === mainGroup || bareName === autoGroup) continue
     if (g.name === mainGroup || g.name === autoGroup) continue
 
-    // 「节点选择」类组跳过：它的成员是 [自动选择, DIRECT, 通配]，
-    // 本质上就是我们的主策略组（CFPilot）—— 再生成一份会让订阅里
-    // 出现两个等价的 select 组，用户分不清该用哪个。
-    //
-    // 判定：select 组且成员里含通配 `.*` 或「自动选择」。
     const isMainSelector =
       g.type === 'select' &&
       (g.members.includes('.*') || g.members.some((m) => /自动选择|auto/i.test(m)))
@@ -292,8 +288,9 @@ export function renderRouteProfile(
 
     emitted.add(g.name)
     knownActions.add(g.name)
-    // ini 里带 emoji 前缀的组，用户在 YAML 规则里也可能写带前缀的名字
-    knownActions.add(bareName)
+    if (bareName && bareName !== g.name && !bareToFull.has(bareName)) {
+      bareToFull.set(bareName, g.name)
+    }
 
     groupLines.push(`  - name: ${yamlStr(g.name)}`)
     groupLines.push(`    type: ${yamlStr(g.type)}`)
@@ -302,69 +299,51 @@ export function renderRouteProfile(
       groupLines.push(`    url: ${yamlStr(g.url)}`)
       groupLines.push(`    interval: ${g.interval ?? 300}`)
     }
-    if (g.regex && g.regex !== '.*') {
-      // Clash 的 filter 是「包含」匹配，不是完整正则；
-      // 正则里取「或」分支，这里退化为不过滤（交给客户端）。
-      // ⚠️ 不做正则→filter 的翻译：误判比不过滤更糟。
-    }
 
     // 成员
     if (g.type === 'select') {
       groupLines.push('    proxies:')
       const members = g.members.map((m) => resolveMember(m, mainGroup, autoGroup))
-      // 成员全被解析掉时挂主组，别输出空的 proxies（Clash 会报错）
       if (members.length === 0) {
         groupLines.push(`      - ${yamlStr(mainGroup)}`)
       } else {
         for (const m of members) groupLines.push(`      - ${yamlStr(m)}`)
       }
     } else {
-      // url-test / fallback / load-balance：统一挂主组。
-      //
-      // 为什么不按 ini 的正则挂：Clash 的 filter 是「名称包含」匹配，
-      // 而 `(港|HK|hk)` 这种写法是完整正则 —— 直接翻译会把
-      // 不该进的节点也拉进来。误判比不过滤更糟，因此交给组内竞速自己挑。
       groupLines.push('    proxies:')
       groupLines.push(`      - ${yamlStr(mainGroup)}`)
     }
   }
 
   // ---- 分流规则 ----
-  //
-  // ## ⚠️ 绝不能用 RULE-SET
-  //
-  // 早前实现把 ini 里的远端 `ruleset=<策略组>,<URL>` 翻译成
-  // `RULE-SET,<name>,<策略>`，但**没有生成配套的 `rule-providers:` 段** ——
-  // Clash 在字典里查不到该名字，直接报：
-  //
-  //     rules[3] [RULE-SET,CFnat,DIRECT] error: rule set [CFnat] not found
-  //
-  // 结果是**整个订阅加载失败**，用户一个节点都用不了。
-  //
-  // 现在改用 Clash **内置**的 GEOSITE / GEOIP 规则：
-  //   - 由内核自带的地理库驱动，**零外部依赖、零下载**；
-  //   - 任何 Clash / mihomo 内核都支持，兼容性最好；
-  //   - 不在部署代码里内嵌任何远端规则清单，规避风控特征。
-  //
-  // 远端 ruleset 一律忽略（它是「怎么下载规则」的元数据，与节点无关）。
   for (const r of profile.rules) {
-    // YAML 规则行：逐字输出（保留 REJECT 目标与 no-resolve 后缀）。
-    //
-    // ⚠️ 但**动作必须是我们真实存在的组**，否则 Clash 报
-    // `rule set [X] not found` / 找不到策略组，整份订阅加载失败。
-    // 用户写错组名时宁可跳过这条规则，也不要让整份订阅挂掉。
     if (r.raw !== undefined) {
-      // 动作必须是我们真实存在的组，否则 Clash 报「找不到策略组」→ 整份订阅加载失败。
-      // 用户写错组名时宁可跳过这条规则，也不要让整份订阅挂掉。
-      if (knownActions.has(r.group)) ruleLines.push(`  - ${r.raw}`)
+      if (knownActions.has(r.group)) {
+        ruleLines.push(`  - ${r.raw}`)
+      } else {
+        const mapped = bareToFull.get(r.group)
+        if (mapped) {
+          // 把裸组名重写为实际输出的带前缀组名，杜绝 Clash 找不到策略组（M-17）
+          const tokens = r.raw.split(',').map((t) => t.trim())
+          const idx = (tokens[0] ?? '').toUpperCase() === 'MATCH' ? 1 : 2
+          if (idx < tokens.length) {
+            tokens[idx] = mapped
+            ruleLines.push(`  - ${tokens.join(',')}`)
+          }
+        }
+      }
       continue
     }
     if (!r.inline) continue // 远端 ruleset 跳过 —— 见上方说明
     const inner = r.value.slice(2).trim()
+    if (!inner || /[\r\n]/.test(inner)) continue
     const action = /直连|direct/i.test(r.group) ? 'DIRECT' : mainGroup
     if (/^FINAL$/i.test(inner)) {
       ruleLines.push(`  - MATCH,${action}`)
-    } else if (inner) {
+    } else {
+      // 内联 ruleset= 同样走规则类型白名单校验，防止 `[]RULE-SET,...` 绕过 RULE-SET 禁令（M-17）
+      const ruleType = (inner.split(',')[0] ?? '').trim().toUpperCase()
+      if (!YAML_RULE_TYPES.has(ruleType) || ruleType === 'MATCH') continue
       ruleLines.push(`  - ${inner},${action}`)
     }
   }
@@ -495,7 +474,7 @@ function yamlStr(value: string): string {
  */
 export function renderRouteSections(
   text: string,
-  options: { mainGroup: string; autoGroup: string }
+  options: { mainGroup: string; autoGroup: string; extraGroups?: readonly string[] }
 ): { rules: string[]; groups: string[] } {
   if (!text.trim()) return { rules: [], groups: [] }
   const profile = parseRouteProfile(text)

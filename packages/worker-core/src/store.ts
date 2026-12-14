@@ -18,8 +18,9 @@ export class KvStore implements Store {
   }
 
   async put(key: string, value: string, ttlSeconds?: number): Promise<void> {
-    if (ttlSeconds && ttlSeconds >= 60) {
-      await this.kv.put(key, value, { expirationTtl: ttlSeconds })
+    if (ttlSeconds && ttlSeconds > 0) {
+      // Cloudflare KV 要求 expirationTtl >= 60s；小于 60s 时钳到 60s，绝不丢弃 TTL 导致永久持久化
+      await this.kv.put(key, value, { expirationTtl: Math.max(60, Math.ceil(ttlSeconds)) })
     } else {
       await this.kv.put(key, value)
     }
@@ -65,7 +66,16 @@ export class MemoryStore implements Store {
   }
 
   async list(prefix: string): Promise<string[]> {
-    return [...this.data.keys()].filter((k) => k.startsWith(prefix))
+    const now = Date.now()
+    const out: string[] = []
+    for (const [key, item] of this.data) {
+      if (item.expiresAt > 0 && item.expiresAt <= now) {
+        this.data.delete(key)
+        continue
+      }
+      if (key.startsWith(prefix)) out.push(key)
+    }
+    return out
   }
 }
 

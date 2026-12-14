@@ -20,7 +20,7 @@ import {
   subProfileTitle,
 } from '../sub-engine'
 import { handleEdgeProbe } from '../probe'
-import { loadSubSecret, verifySubToken } from '../sub-token'
+import { peekSubSecret, verifySubToken } from '../sub-token'
 import { timingSafeEqual } from '../util'
 import { getPanelHtml } from '../ui/panel'
 import { jsonError } from '../ui/neutral'
@@ -60,11 +60,12 @@ async function authorizeSubscription(
   const candidates = [pathToken, url.searchParams.get('token') ?? ''].filter((t) => t.length > 0)
   if (candidates.length === 0) return false
 
-  let secret: string | null = null
+  let secret: string | null | undefined = undefined
   for (const token of candidates) {
     if (token.startsWith('v1.')) {
-      // 只有真的出现签名令牌时才去取密钥（未配置时会自动生成并写回 KV）
-      if (secret === null) secret = await loadSubSecret(store)
+      // 只读查询密钥：未鉴权 `/sub/v1.xxx` 探测绝不触发 KV 写入配额消耗
+      if (secret === undefined) secret = await peekSubSecret(store)
+      if (!secret) continue
       const result = await verifySubToken(secret, token)
       if (result.ok) return true
       continue
@@ -85,7 +86,13 @@ async function handleSubscription(
   env: Env
 ): Promise<Response> {
   const config = await getConfig(store, env)
-  const token = url.pathname.slice('/sub/'.length).split('/')[0] ?? ''
+  const rawToken = url.pathname.slice('/sub/'.length).split('/')[0] ?? ''
+  let token = ''
+  try {
+    token = decodeURIComponent(rawToken)
+  } catch {
+    return jsonError('订阅令牌无效', 403)
+  }
   if (!(await authorizeSubscription(store, config, url, token))) {
     return jsonError('订阅令牌无效', 403)
   }
