@@ -24,6 +24,8 @@
  *   node scripts/collect-relay-sources.mjs [--out docs/relay-ip-merged.csv]
  */
 import { writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 /** Cloudflare 官方 IPv4 网段（用于排除；来源 cloudflare.com/ips-v4 的静态副本） */
 const CF_CIDRS = [
@@ -121,6 +123,33 @@ function isIpv4(value) {
   return value.split('.').every((octet) => Number(octet) <= 255)
 }
 
+const PORT_HEADER_RE = /(?:^|[\s_.-])ports?(?:$|[\s_.-])|端口/i
+const IP_HEADER_RE = /(?:^|[\s_.-])(?:ip|host|address)(?:$|[\s_.-])|地址/i
+
+function splitCsvLine(line) {
+  const cells = []
+  let cur = ''
+  let inQuotes = false
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"'
+        i += 1
+      } else {
+        inQuotes = !inQuotes
+      }
+    } else if (ch === ',' && !inQuotes) {
+      cells.push(cur.trim())
+      cur = ''
+    } else {
+      cur += ch
+    }
+  }
+  cells.push(cur.trim())
+  return cells
+}
+
 /** 从一个单元格里取出 `ip` 或 `ip:port` */
 function cellAddress(cell) {
   const token = String(cell ?? '').trim().replace(/^"|"$/g, '')
@@ -128,23 +157,26 @@ function cellAddress(cell) {
   const clean = token.split('#')[0].trim()
   if (clean.includes(':') && clean.split(':').length === 2) {
     const [host, port] = clean.split(':')
-    if (isIpv4(host) && /^\d+$/.test(port)) return { ip: host, port: Number(port) }
+    if (isIpv4(host) && /^\d+$/.test(port)) {
+      const num = Number(port)
+      if (num >= 1 && num <= 65535) return { ip: host, port: num, hasPort: true }
+    }
     return null
   }
-  return isIpv4(clean) ? { ip: clean, port: 443 } : null
+  return isIpv4(clean) ? { ip: clean, port: 443, hasPort: false } : null
 }
 
 /** 解析任意来源文本：逐行，先当表格再当单列 */
 export function parseSource(text) {
   const out = []
-  for (const raw of String(text).split(/\r?\n/)) {
+  let portColIdx = -1
+  for (const raw of String(text ?? '').replace(/^\uFEFF/, '').split(/\r?\n/)) {
     const line = raw.trim()
     if (!line || line.startsWith('#')) continue
     if (line.includes(',')) {
-      const cells = line.split(',').map((c) => c.trim().replace(/^"|"$/g, ''))
+      const cells = splitCsvLine(line)
       // 找第一个「像 IP」的单元格
       let hit = null
-      let portFromHeader = 443
       for (const cell of cells) {
         const addr = cellAddress(cell)
         if (addr) {
@@ -152,23 +184,30 @@ export function parseSource(text) {
           break
         }
       }
-      if (!hit) continue // 表头 / 说明行
-      // 端口列：表头含 port / 端口 时取同列
-      const header = out.header
-      if (header) {
-        const idx = header.findIndex((h) => /port|端口/i.test(h))
+      if (!hit) {
+        // 含逗号的非数据行：检测是否为 CSV 表头并记录端口列下标
+        const idx = cells.findIndex((h) => PORT_HEADER_RE.test(h))
         if (idx >= 0) {
-          const p = Number(String(cells[idx] ?? '').replace(/\D/g, ''))
-          if (Number.isInteger(p) && p > 0 && p <= 65535) portFromHeader = p
+          portColIdx = idx
+        } else if (cells.some((h) => IP_HEADER_RE.test(h))) {
+          portColIdx = -1
+        }
+        continue
+      }
+      let port = hit.port
+      if (!hit.hasPort && portColIdx >= 0 && portColIdx < cells.length) {
+        const rawPort = String(cells[portColIdx] ?? '').trim()
+        if (/^\d+$/.test(rawPort)) {
+          const p = Number(rawPort)
+          if (Number.isInteger(p) && p > 0 && p <= 65535) port = p
         }
       }
-      out.push({ ip: hit.ip, port: hit.port === 443 ? portFromHeader : hit.port })
+      out.push({ ip: hit.ip, port })
       continue
     }
     // 单列行
     const addr = cellAddress(line)
-    if (addr) out.push(addr)
-    else if (line.includes(',') === false && /port|ip|地址|端口/i.test(line)) out.header = line.split(',')
+    if (addr) out.push({ ip: addr.ip, port: addr.port })
   }
   return out
 }
@@ -258,4 +297,6 @@ function main() {
   })()
 }
 
-main()
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main()
+}

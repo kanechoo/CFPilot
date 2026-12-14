@@ -38,12 +38,19 @@
  *                                     [--retained-retries 2] [--skip-youtube]
  */
 import { readFileSync, writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import * as tls from 'node:tls'
 import { pathToFileURL } from 'node:url'
 
 const NL = String.fromCharCode(10)
 const CRLF = String.fromCharCode(13, 10)
 const DCRLF = CRLF + CRLF
+const DCRLF_BUF = Buffer.from(DCRLF, 'ascii')
+const MAX_HEADER_BYTES = 16 * 1024
+const DEFAULT_MAX_BODY_BYTES = 8192
+export const YOUTUBE_PROBE_TIMEOUT_MS = 6500
+const PORT_HEADER_RE = /(?:^|[\s_.-])ports?(?:$|[\s_.-])|端口/i
+const IP_HEADER_RE = /(?:^|[\s_.-])(?:ip|host|address)(?:$|[\s_.-])|地址/i
 
 const CF_CIDRS = [
   '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
@@ -78,27 +85,89 @@ const PUBLIC_FEED_URLS = [
   'https://cdn.jsdelivr.net/gh/luuaiyan/CloudflareProxyIP@main/CF-ProxyIP.csv',
 ]
 
-function parseIps(text) {
+function splitCsvLine(line) {
+  const cells = []
+  let cur = ''
+  let inQuotes = false
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"'
+        i += 1
+      } else {
+        inQuotes = !inQuotes
+      }
+    } else if (ch === ',' && !inQuotes) {
+      cells.push(cur.trim())
+      cur = ''
+    } else {
+      cur += ch
+    }
+  }
+  cells.push(cur.trim())
+  return cells
+}
+
+function parseCellIpPort(cell) {
+  const clean = String(cell ?? '').trim().replace(/^"|"$/g, '').split('#')[0].trim()
+  if (!clean) return null
+  if (clean.includes(':')) {
+    const parts = clean.split(':')
+    if (parts.length !== 2) return null
+    const [h, p] = parts
+    if (ipToInt(h) < 0 || !/^\d+$/.test(p)) return null
+    const port = Number(p)
+    if (port < 1 || port > 65535) return null
+    return { ip: h, port, hasPort: true }
+  }
+  if (ipToInt(clean) < 0) return null
+  return { ip: clean, port: 443, hasPort: false }
+}
+
+export function parseIps(text) {
   const out = []
-  for (const raw of String(text ?? '').split(NL)) {
-    const line = raw.split('#')[0].trim()
-    if (!line) continue
+  let portColIdx = -1
+  for (const raw of String(text ?? '').replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
     let ip = ''
     let port = 443
-    if (line.includes(',')) {
-      const cells = line.split(',').map((c) => c.trim().replace(/^"|"$/g, ''))
-      const ipCell = cells.find((c) => /^\d+\.\d+\.\d+\.\d+$/.test(c))
-      if (!ipCell) continue
-      ip = ipCell
-      if (cells[1] && /^\d+$/.test(cells[1])) port = Number(cells[1])
-    } else if (line.includes(':')) {
-      const [h, p] = line.split(':')
-      if (!/^\d+\.\d+\.\d+\.\d+$/.test(h) || !/^\d+$/.test(p)) continue
-      ip = h
-      port = Number(p)
+    if (trimmed.includes(',')) {
+      const cells = splitCsvLine(trimmed)
+      let hit = null
+      for (const cell of cells) {
+        const parsed = parseCellIpPort(cell)
+        if (parsed) {
+          hit = parsed
+          break
+        }
+      }
+      if (!hit) {
+        const idx = cells.findIndex((h) => PORT_HEADER_RE.test(h))
+        if (idx >= 0) {
+          portColIdx = idx
+        } else if (cells.some((h) => IP_HEADER_RE.test(h))) {
+          portColIdx = -1
+        }
+        continue
+      }
+      ip = hit.ip
+      port = hit.port
+      if (!hit.hasPort && portColIdx >= 0 && portColIdx < cells.length) {
+        const rawPort = String(cells[portColIdx] ?? '').trim()
+        if (/^\d+$/.test(rawPort)) {
+          const p = Number(rawPort)
+          if (p >= 1 && p <= 65535) port = p
+        }
+      }
     } else {
-      if (!/^\d+\.\d+\.\d+\.\d+$/.test(line)) continue
-      ip = line
+      const clean = trimmed.split('#')[0].trim()
+      if (!clean) continue
+      const parsed = parseCellIpPort(clean)
+      if (!parsed) continue
+      ip = parsed.ip
+      port = parsed.port
     }
     if (port !== 443) continue
     if (isCloudflareIp(ip)) continue
@@ -113,7 +182,7 @@ function httpRequest(host, path, method = 'GET', body = '', headers = []) {
     `Host: ${host}`,
     'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
     'Accept: */*',
-    // 不协商压缩，后文只读响应头部和前几百字节做判定
+    // 不协商压缩，后文只读响应头部和前几 KB 响应体做判定
     'Accept-Encoding: identity',
     ...headers,
     'Connection: close',
@@ -123,19 +192,149 @@ function httpRequest(host, path, method = 'GET', body = '', headers = []) {
   return lines.join(CRLF)
 }
 
+/**
+ * 解码 HTTP/1.1 chunked 响应体的前 `maxBytes` 字节。
+ * 当读到终止块 `0\r\n` 或累计解码字节达到 `maxBytes` 时标记 `done = true`。
+ */
+export function decodeChunkedPrefix(buf, maxBytes = DEFAULT_MAX_BODY_BYTES) {
+  const out = []
+  let collected = 0
+  let offset = 0
+  const crlfBuf = Buffer.from(CRLF, 'ascii')
+
+  while (offset < buf.length && collected < maxBytes) {
+    const lineEnd = buf.indexOf(crlfBuf, offset)
+    if (lineEnd < 0) {
+      return { body: Buffer.concat(out).toString('utf8'), bytes: collected, done: false }
+    }
+    const sizeLine = buf.subarray(offset, lineEnd).toString('ascii').split(';')[0].trim()
+    if (!/^[0-9a-fA-F]+$/.test(sizeLine)) {
+      return {
+        body: buf.subarray(0, maxBytes).toString('utf8'),
+        bytes: Math.min(buf.length, maxBytes),
+        done: buf.length >= maxBytes,
+        invalid: true,
+      }
+    }
+    const chunkSize = Number.parseInt(sizeLine, 16)
+    const dataStart = lineEnd + 2
+    if (chunkSize === 0) {
+      return { body: Buffer.concat(out).toString('utf8'), bytes: collected, done: true }
+    }
+    const need = Math.min(chunkSize, maxBytes - collected)
+    const available = buf.length - dataStart
+    if (available < need) {
+      if (available > 0) {
+        out.push(buf.subarray(dataStart, buf.length))
+        collected += available
+      }
+      return { body: Buffer.concat(out).toString('utf8'), bytes: collected, done: false }
+    }
+    out.push(buf.subarray(dataStart, dataStart + need))
+    collected += need
+    if (collected >= maxBytes) {
+      return { body: Buffer.concat(out).toString('utf8'), bytes: collected, done: true }
+    }
+    const nextOffset = dataStart + chunkSize + 2
+    if (buf.length < nextOffset) {
+      return { body: Buffer.concat(out).toString('utf8'), bytes: collected, done: false }
+    }
+    offset = nextOffset
+  }
+
+  return { body: Buffer.concat(out).toString('utf8'), bytes: collected, done: collected >= maxBytes }
+}
+
+/**
+ * 解析已接收的原始 HTTP/1.1 响应缓冲，判断响应体是否已读足（或遇到 EOF）。
+ */
+export function parseHttpResponse(rawBuf, options = {}) {
+  const { method = 'GET', maxBodyBytes = DEFAULT_MAX_BODY_BYTES, eof = false } = options
+  const headerEnd = rawBuf.indexOf(DCRLF_BUF)
+  if (headerEnd < 0) {
+    if (eof) {
+      const firstLine = rawBuf.toString('utf8').split(CRLF)[0] || ''
+      const code = Number(firstLine.split(' ')[1] || 0)
+      return { headersComplete: false, complete: true, code, body: '' }
+    }
+    return { headersComplete: false, complete: false, code: 0, body: '' }
+  }
+
+  const headerText = rawBuf.subarray(0, headerEnd).toString('latin1')
+  const headerLines = headerText.split(CRLF)
+  const firstLine = headerLines[0] || ''
+  const code = Number(firstLine.split(' ')[1] || 0)
+  const headerMap = new Map()
+  for (let i = 1; i < headerLines.length; i += 1) {
+    const colon = headerLines[i].indexOf(':')
+    if (colon <= 0) continue
+    const k = headerLines[i].slice(0, colon).trim().toLowerCase()
+    const v = headerLines[i].slice(colon + 1).trim()
+    headerMap.set(k, headerMap.has(k) ? `${headerMap.get(k)}, ${v}` : v)
+  }
+
+  const rawBody = rawBuf.subarray(headerEnd + 4)
+  const noBody =
+    method.toUpperCase() === 'HEAD' || code === 204 || code === 304 || (code >= 100 && code < 200)
+  if (noBody) {
+    return { headersComplete: true, complete: true, code, body: '' }
+  }
+
+  const te = (headerMap.get('transfer-encoding') || '').toLowerCase()
+  const isChunked = te.split(',').some((part) => part.trim() === 'chunked')
+  if (isChunked) {
+    const decoded = decodeChunkedPrefix(rawBody, maxBodyBytes)
+    return {
+      headersComplete: true,
+      complete: decoded.done || eof,
+      code,
+      body: decoded.body,
+    }
+  }
+
+  const clRaw = headerMap.get('content-length')
+  if (clRaw !== undefined && /^\d+$/.test(clRaw.trim())) {
+    const contentLength = Number(clRaw.trim())
+    const targetLen = Math.min(contentLength, maxBodyBytes)
+    const complete = rawBody.length >= targetLen || eof
+    return {
+      headersComplete: true,
+      complete,
+      code,
+      body: rawBody.subarray(0, Math.min(rawBody.length, targetLen)).toString('utf8'),
+    }
+  }
+
+  return {
+    headersComplete: true,
+    complete: rawBody.length >= maxBodyBytes || eof,
+    code,
+    body: rawBody.subarray(0, maxBodyBytes).toString('utf8'),
+  }
+}
+
 export function probeHttp(ip, sni, path, options = {}) {
-  const { method = 'GET', body = '', headers = [], timeoutMs = 4500 } = options
+  const {
+    method = 'GET',
+    body = '',
+    headers = [],
+    timeoutMs = 4500,
+    port = 443,
+    rejectUnauthorized = true,
+    maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
+  } = options
   return new Promise((resolve) => {
     const started = Date.now()
     let settled = false
     let tlsMs = 0
     const chunks = []
+    let totalLen = 0
     const sock = tls.connect({
       host: ip,
-      port: 443,
+      port,
       servername: sni,
       ALPNProtocols: ['http/1.1'],
-      rejectUnauthorized: true,
+      rejectUnauthorized,
     })
     const finish = (res) => {
       if (settled) return
@@ -151,20 +350,21 @@ export function probeHttp(ip, sni, path, options = {}) {
     })
     sock.on('data', (chunk) => {
       chunks.push(chunk)
-      const txt = Buffer.concat(chunks).toString('utf8')
-      if (txt.includes(DCRLF)) {
-        const he = txt.indexOf(DCRLF)
-        const firstLine = txt.slice(0, txt.indexOf(CRLF))
-        const code = Number(firstLine.split(' ')[1] || 0)
-        const responseBody = txt.slice(he + 4, he + 700)
-        finish({ ok: code > 0, code, tlsMs, body: responseBody })
+      totalLen += chunk.length
+      const buf = Buffer.concat(chunks, totalLen)
+      const parsed = parseHttpResponse(buf, { method, maxBodyBytes, eof: false })
+      if (!parsed.headersComplete && totalLen > MAX_HEADER_BYTES) {
+        return finish({ ok: false, error: 'headers_too_large' })
+      }
+      if (parsed.complete) {
+        finish({ ok: parsed.code > 0, code: parsed.code, tlsMs, body: parsed.body })
       }
     })
     sock.on('end', () => {
-      const txt = Buffer.concat(chunks).toString('utf8')
-      if (!txt) return finish({ ok: false, error: 'eof' })
-      const code = Number(txt.split(CRLF)[0].split(' ')[1] || 0)
-      finish({ ok: code > 0, code, tlsMs, body: txt.slice(0, 700) })
+      if (totalLen === 0) return finish({ ok: false, error: 'eof' })
+      const buf = Buffer.concat(chunks, totalLen)
+      const parsed = parseHttpResponse(buf, { method, maxBodyBytes, eof: true })
+      finish({ ok: parsed.code > 0, code: parsed.code, tlsMs, body: parsed.body })
     })
     sock.on('error', (err) => finish({ ok: false, error: err.message }))
   })
@@ -174,7 +374,7 @@ function probeSni(ip, sni, path, timeoutMs = 4500) {
   return probeHttp(ip, sni, path, { timeoutMs })
 }
 
-function isXBlocked(res) {
+export function isXBlocked(res) {
   if (!res.ok) return true
   if (res.code === 403) return true
   const b = (res.body || '').toLowerCase()
@@ -222,7 +422,7 @@ function probeYouTube(ip, timeoutMs = 6500) {
   )
 }
 
-function isYouTubeBlocked(res) {
+export function isYouTubeBlocked(res) {
   if (!res.ok) return true
   const b = (res.body || '').toLowerCase()
   return (
@@ -241,6 +441,74 @@ export function isYouTubePass(res) {
   if (res.code === 400 || res.code === 401) return b.includes('{')
   if (res.code === 403) return b.includes('keyinvalid') || b.includes('api key')
   return false
+}
+
+/**
+ * 计算候选排序耗时：开启 YouTube 探测时，超时/失败必须按超时惩罚计入，
+ * 不能用 `yt?.tlsMs ?? 0` 加 0ms 反超 YouTube 通过者。
+ */
+export function computeScoreMs({
+  cfMs,
+  apiXMs,
+  xMs,
+  checkYouTube = false,
+  youtubeOk = false,
+  youtubeMs = null,
+  youtubeTimeoutMs = YOUTUBE_PROBE_TIMEOUT_MS,
+}) {
+  const base = cfMs + apiXMs + xMs
+  if (!checkYouTube) return base
+  const ytPart =
+    youtubeOk && typeof youtubeMs === 'number' && Number.isFinite(youtubeMs) && youtubeMs >= 0
+      ? Math.min(youtubeMs, youtubeTimeoutMs)
+      : youtubeTimeoutMs
+  return base + ytPart
+}
+
+/**
+ * 汇总保留条目与公开源候选：去重与 CF 过滤必须在递增 `/16` 计数之前执行，
+ * 避免重复 IP 虚耗 `/16` 网段配额。
+ */
+export function collectFeedCandidates({
+  retainedIps = [],
+  feedIpLists = [],
+  candLimit = 160,
+  maxPerSlash16 = 2,
+}) {
+  const seen = new Set()
+  const candidates = []
+  const retained = new Set()
+  const retainedOrder = []
+
+  const addIp = (ip) => {
+    if (seen.has(ip) || isCloudflareIp(ip)) return false
+    seen.add(ip)
+    candidates.push(ip)
+    return true
+  }
+
+  for (const ip of retainedIps) {
+    if (addIp(ip)) {
+      retained.add(ip)
+      retainedOrder.push(ip)
+    }
+  }
+
+  const slash16Count = new Map()
+  for (const ips of feedIpLists) {
+    for (const ip of ips) {
+      if (candidates.length >= candLimit) break
+      if (seen.has(ip) || isCloudflareIp(ip)) continue
+      const s16 = ip.split('.').slice(0, 2).join('.')
+      const n = slash16Count.get(s16) ?? 0
+      if (n >= maxPerSlash16) continue
+      slash16Count.set(s16, n + 1)
+      addIp(ip)
+    }
+    if (candidates.length >= candLimit) break
+  }
+
+  return { candidates, retained, retainedOrder, slash16Count }
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -326,46 +594,29 @@ async function main() {
   // 默认开启 YouTube 评论区校验；排障时可显式跳过，避免探针本身阻塞清单更新。
   const checkYouTube = !process.argv.includes('--skip-youtube')
 
-  const seen = new Set()
-  const candidates = []
-  const addIp = (ip) => {
-    if (seen.has(ip) || isCloudflareIp(ip)) return
-    seen.add(ip)
-    candidates.push(ip)
-  }
-
   // 1. 保留现有清单优先复测（健康的老入口放前面，保持出口稳定）
-  const retained = new Set()
-  // 保留清单的**原顺序**：全部通过时按原样输出，不做耗时重排。
-  const retainedOrder = []
+  let retainedIps = []
   try {
-    for (const ip of parseIps(readFileSync(outPath, 'utf8'))) {
-      if (seen.has(ip) || isCloudflareIp(ip)) continue
-      retained.add(ip)
-      retainedOrder.push(ip)
-      addIp(ip)
-    }
+    retainedIps = parseIps(readFileSync(outPath, 'utf8'))
   } catch {}
 
   // 2. 拉取公开源并按 /16 网段打散采样，避免 160 个候选全落在同一个机房
-  const slash16Count = new Map()
+  const feedIpLists = []
   for (const url of PUBLIC_FEED_URLS) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(12_000) })
       if (!res.ok) continue
-      const ips = parseIps(await res.text())
-      for (const ip of ips) {
-        if (candidates.length >= candLimit) break
-        const s16 = ip.split('.').slice(0, 2).join('.')
-        const n = slash16Count.get(s16) ?? 0
-        if (n >= 2) continue
-        slash16Count.set(s16, n + 1)
-        addIp(ip)
-      }
+      feedIpLists.push(parseIps(await res.text()))
     } catch (err) {
       process.stderr.write(`[relay-feed] 跳过不可达源 ${url}: ${err instanceof Error ? err.message : String(err)}${NL}`)
     }
   }
+  const { candidates, retained, retainedOrder } = collectFeedCandidates({
+    retainedIps,
+    feedIpLists,
+    candLimit,
+    maxPerSlash16: 2,
+  })
 
   const checkLabel = checkYouTube ? 'CF + X 双通（YouTube 仅统计）' : 'CF + X 双通（已跳过 YouTube）'
   process.stderr.write(`[relay-feed] 共收集 ${candidates.length} 个候选，开始 ${checkLabel} 校验…${NL}`)
@@ -408,7 +659,7 @@ async function main() {
       }
       const yt = checkYouTube
         ? await probeWithRetry(
-            () => probeYouTube(ip, 6500),
+            () => probeYouTube(ip, YOUTUBE_PROBE_TIMEOUT_MS),
             isYouTubePass,
             attempts,
             `${ip} → www.youtube.com/youtubei/v1/next`
@@ -425,7 +676,16 @@ async function main() {
             `yt=${yt?.code ?? yt?.error ?? 'skip'} ${preview}${NL}`
         )
       }
-      const scoreMs = cf.tlsMs + apiX.tlsMs + xHome.tlsMs + (yt?.tlsMs ?? 0)
+      const ytMs = yt?.ok && typeof yt.tlsMs === 'number' ? yt.tlsMs : null
+      const scoreMs = computeScoreMs({
+        cfMs: cf.tlsMs,
+        apiXMs: apiX.tlsMs,
+        xMs: xHome.tlsMs,
+        checkYouTube,
+        youtubeOk,
+        youtubeMs: ytMs,
+        youtubeTimeoutMs: YOUTUBE_PROBE_TIMEOUT_MS,
+      })
       passed.push({
         ip,
         keep,
@@ -436,7 +696,7 @@ async function main() {
         cfMs: cf.tlsMs,
         apiXMs: apiX.tlsMs,
         xMs: xHome.tlsMs,
-        youtubeMs: yt?.tlsMs ?? 0,
+        youtubeMs: ytMs,
       })
     }
   }
@@ -482,6 +742,6 @@ async function main() {
   process.stderr.write(`[relay-feed] 已写入 ${outPath}${NL}`)
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   void main()
 }
