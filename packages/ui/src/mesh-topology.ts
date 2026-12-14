@@ -120,6 +120,8 @@ export class MeshTopology {
   private pulses: TopoPulse[] = []
   private phase: TopoPhase = 'offline'
   private animRunning = false
+  /** 仅在「原本运行中因窗口隐藏而暂停」或「允许自启时窗口隐藏」才由 visibilitychange 恢复 */
+  private pausedByVisibility = false
   private lastDraw = 0
   private ro: ResizeObserver | null = null
   private onVisibility: () => void
@@ -127,6 +129,7 @@ export class MeshTopology {
   private light = false
   private reduced = false
   private mediaReduced: MediaQueryList | null = null
+  private onMediaReducedChange: (() => void) | null = null
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas
@@ -139,8 +142,15 @@ export class MeshTopology {
       window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
     this.onVisibility = () => {
-      if (document.hidden) this.stop()
-      else if (this.nodes.length > 0) this.start()
+      if (document.hidden) {
+        if (this.animRunning) {
+          this.pausedByVisibility = true
+          this.stopLoop()
+        }
+      } else if (this.pausedByVisibility && this.nodes.length > 0) {
+        this.pausedByVisibility = false
+        this.start()
+      }
     }
     document.addEventListener('visibilitychange', this.onVisibility)
 
@@ -157,11 +167,11 @@ export class MeshTopology {
     }
     if (typeof window.matchMedia === 'function') {
       this.mediaReduced = window.matchMedia('(prefers-reduced-motion: reduce)')
-      const onChange = (): void => {
+      this.onMediaReducedChange = (): void => {
         this.reduced = this.mediaReduced?.matches ?? false
       }
       if (typeof this.mediaReduced.addEventListener === 'function') {
-        this.mediaReduced.addEventListener('change', onChange)
+        this.mediaReduced.addEventListener('change', this.onMediaReducedChange)
       }
     }
 
@@ -179,9 +189,17 @@ export class MeshTopology {
     const peers = this.nodes.filter((n) => n.connType !== 'self').length
     const running = options.running ?? peers > 0
     this.phase = resolveTopoPhase(running, peers)
-    // 有数据且允许时确保运行（不可见页面由调用方传 autoStart:false）
-    if (options.autoStart !== false && !document.hidden && this.nodes.length > 0 && !this.animRunning) {
-      this.start()
+    if (options.autoStart === false) {
+      this.pausedByVisibility = false
+      return
+    }
+    // 有数据且允许时确保运行；窗口当前隐藏时只记恢复标记，待切回可见时再启动
+    if (this.nodes.length > 0 && !this.animRunning) {
+      if (document.hidden) {
+        this.pausedByVisibility = true
+      } else {
+        this.start()
+      }
     }
   }
 
@@ -191,6 +209,7 @@ export class MeshTopology {
   }
 
   start(): void {
+    this.pausedByVisibility = false
     if (this.animRunning) return
     this.animRunning = true
     this.lastDraw = 0
@@ -198,6 +217,11 @@ export class MeshTopology {
   }
 
   stop(): void {
+    this.pausedByVisibility = false
+    this.stopLoop()
+  }
+
+  private stopLoop(): void {
     this.animRunning = false
     if (this.raf) cancelAnimationFrame(this.raf)
     this.raf = 0
@@ -208,6 +232,15 @@ export class MeshTopology {
   destroy(): void {
     this.stop()
     document.removeEventListener('visibilitychange', this.onVisibility)
+    if (
+      this.mediaReduced &&
+      this.onMediaReducedChange &&
+      typeof this.mediaReduced.removeEventListener === 'function'
+    ) {
+      this.mediaReduced.removeEventListener('change', this.onMediaReducedChange)
+    }
+    this.mediaReduced = null
+    this.onMediaReducedChange = null
     this.ro?.disconnect()
     this.themeObserver?.disconnect()
   }

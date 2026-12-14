@@ -12,6 +12,18 @@ import {
   taskStatusText,
 } from './task-rows'
 import { MeshTopology, resolveTopoPhase, type TopoNode, type TopoPulse } from './mesh-topology'
+import {
+  HISTORY_TABLE_COLUMNS,
+  SCAN_TABLE_TH_KEYS,
+  defaultHistorySort,
+  defaultScanSort,
+  nextSortState,
+  sortHistoryEntries,
+  sortScanEntries,
+  type HistorySortKey,
+  type ScanSortKey,
+  type SortState,
+} from './scan-sort'
 import { edgeInstanceLabel, isProductionHostname, isUsableNodeHostSource, pickEdgeInstance } from './edge-detect'
 import { createMeshInviteDefaults } from './mesh-invite-defaults'
 import { meshInviteFormValues, meshProfileFormValues } from './mesh-form'
@@ -2321,8 +2333,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
   }
 
   /** 入口优选结果表的当前排序（null = 默认：按下行速度降序；跳过测速时按 TLS 升序）。 */
-  let scanSort: { key: ScanSortKey; dir: 1 | -1 } | null = null
-  type ScanSortKey = 'ip' | 'source' | 'colo' | 'tls' | 'tcp' | 'speed'
+  let scanSort: SortState<ScanSortKey> | null = null
 
   /** 来源选择的本地记忆键：只在「清单确实更快」时写入，避免每次都替用户做决定。 */
   const SOURCE_PICK_KEY = 'cfpilot.scanSources.v1'
@@ -2472,26 +2483,17 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
     // 默认按**下行速度降序**（跳过测速时按 TLS 握手升序）——
     // 用户看结果第一眼要知道「最快的在哪」，原序是扫描阶段的产出顺序，
     // 与速度无关，看起来像乱序。
-    const effectiveSort = scanSort ?? { key: (payload.skippedSpeed ? 'tls' : 'speed') as ScanSortKey, dir: (payload.skippedSpeed ? 1 : -1) as 1 | -1 }
-    const scanComparators: Record<ScanSortKey, (a: typeof payload.entries[number], b: typeof payload.entries[number]) => number> = {
-      ip: (a, b) => a.ip.localeCompare(b.ip, undefined, { numeric: true }) || a.port - b.port,
-      // 按来源排序：同一来源的地址聚在一起，便于整体看某一份清单的表现
-      source: (a, b) => (a.source || '').localeCompare(b.source || '') || b.speed - a.speed,
-      colo: (a, b) => (a.colo || '').localeCompare(b.colo || '') || b.speed - a.speed,
-      tls: (a, b) => a.tlsMs - b.tlsMs,
-      tcp: (a, b) => (a.tcpMs ?? a.latency) - (b.tcpMs ?? b.latency),
-      speed: (a, b) => b.speed - a.speed || a.tlsMs - b.tlsMs,
-    }
-    const sorted = [...payload.entries].sort(
-      (a, b) => scanComparators[effectiveSort.key](a, b) * effectiveSort.dir
-    )
+    const effectiveSort = scanSort ?? defaultScanSort(payload.skippedSpeed)
+    const sorted = sortScanEntries(payload.entries, effectiveSort)
 
     // 表头点击排序：再点同一列翻转方向，点其它列切换。
-    // 「#」与「质量检测」两列不可排序。
+    // 先刷新第 7 列（速度）基础标题，再叠加排序箭头，避免箭头被覆盖。
+    // 「#」与「质量检测」两列不可排序；列序与 index.html 的 8 个 <th> 严格一一对应。
     const ths = table.querySelectorAll('thead th')
-    const thKeys: Array<ScanSortKey | null> = [null, 'ip', 'colo', 'tls', 'tcp', 'speed', null]
+    const speedHead = ths[6]
+    if (speedHead) speedHead.textContent = payload.skippedSpeed ? '下行(已跳过)' : '下行(MB/s)'
     ths.forEach((th, i) => {
-      const key = thKeys[i]
+      const key = SCAN_TABLE_TH_KEYS[i]
       if (!key) return
       const thEl = th as HTMLElement
       thEl.style.cursor = 'pointer'
@@ -2501,7 +2503,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       thEl.textContent = base + dirMark
       thEl.title = '点击按此列排序（再点一次翻转方向）'
       thEl.onclick = () => {
-        scanSort = { key, dir: effectiveSort.key === key ? ((effectiveSort.dir * -1) as 1 | -1) : -1 }
+        scanSort = nextSortState(effectiveSort, key)
         renderScanResult(payload)
       }
     })
@@ -2586,9 +2588,6 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       })
     })
     table.hidden = payload.entries.length === 0
-    // 表头也标明速度列是否有效（「来源」插在第 3 列，速度是第 7 列）
-    const speedHead = table.querySelectorAll('th')[6]
-    if (speedHead) speedHead.textContent = payload.skippedSpeed ? '下行(已跳过)' : '下行(MB/s)'
 
     // 按来源分组的实测对比（勾了清单才会出现第二组）
     renderSourceCompare(payload)
@@ -4676,8 +4675,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
   }
 
   /** 优选历史条目表的当前排序（null = 保留历史原序）。所有会话共用。 */
-  let historySort: { key: HistorySortKey; dir: 1 | -1 } | null = null
-  type HistorySortKey = 'ip' | 'colo' | 'tls' | 'tcp' | 'speed'
+  let historySort: SortState<HistorySortKey> | null = null
 
   /** 构建某次会话的条目表：勾选列 + 基本指标 + 最近复测状态列 */
   function buildHistoryTable(sess: ScanHistorySession): HTMLTableElement {
@@ -4704,28 +4702,16 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
     hrow.appendChild(thCheck)
 
     // ---- 可排序列（点击表头排序，再点翻转；跨会话共用同一排序）----
-    const historyThKeys: Array<{ label: string; key: HistorySortKey | null }> = [
-      { label: '#', key: null },
-      { label: '地址', key: 'ip' },
-      { label: '机房', key: 'colo' },
-      { label: 'TLS(ms)', key: 'tls' },
-      { label: 'TCP(ms)', key: 'tcp' },
-      { label: '下行(MB/s)', key: 'speed' },
-      { label: '最近复测', key: null },
-      { label: '质量报告', key: null },
-    ]
-    for (const { label, key } of historyThKeys) {
+    const effectiveHistorySort = historySort ?? defaultHistorySort(sess.skipSpeed)
+    for (const { label, key } of HISTORY_TABLE_COLUMNS) {
       const th = document.createElement('th')
       if (key) {
-        const dirMark = historySort && historySort.key === key ? (historySort.dir === -1 ? ' ▼' : ' ▲') : ''
+        const dirMark = effectiveHistorySort.key === key ? (effectiveHistorySort.dir === -1 ? ' ▼' : ' ▲') : ''
         th.textContent = label + dirMark
         th.style.cursor = 'pointer'
         th.title = '点击按此列排序（再点一次翻转方向）'
         th.addEventListener('click', () => {
-          historySort =
-            historySort && historySort.key === key
-              ? { key, dir: (historySort.dir * -1) as 1 | -1 }
-              : { key, dir: key === 'speed' ? -1 : 1 }
+          historySort = nextSortState(effectiveHistorySort, key)
           renderScanHistory()
         })
       } else {
@@ -4738,17 +4724,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
 
     // 排序副本：只影响显示顺序，不改动历史数据本身；
     // 勾选状态按 ip:port 记录，与顺序无关。
-    const effectiveHistorySort = historySort ?? { key: 'speed' as HistorySortKey, dir: -1 as 1 | -1 }
-    const historyComparators: Record<HistorySortKey, (a: ScanHistorySession['entries'][number], b: ScanHistorySession['entries'][number]) => number> = {
-      ip: (a, b) => a.ip.localeCompare(b.ip, undefined, { numeric: true }) || a.port - b.port,
-      colo: (a, b) => (a.colo || '').localeCompare(b.colo || '') || b.speed - a.speed,
-      tls: (a, b) => a.tlsMs - b.tlsMs,
-      tcp: (a, b) => (a.tcpMs ?? a.latency) - (b.tcpMs ?? b.latency),
-      speed: (a, b) => b.speed - a.speed || a.tlsMs - b.tlsMs,
-    }
-    const sortedEntries = [...sess.entries].sort(
-      (a, b) => historyComparators[effectiveHistorySort.key](a, b) * effectiveHistorySort.dir
-    )
+    const sortedEntries = sortHistoryEntries(sess.entries, effectiveHistorySort)
     const tbody = document.createElement('tbody')
     sortedEntries.forEach((e, i) => {
       const tr = document.createElement('tr')
@@ -4779,7 +4755,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
         td.textContent = c
         tr.appendChild(td)
       }
-      const tcpCell = tr.querySelectorAll('td')[4]
+      const tcpCell = tr.querySelectorAll('td')[5]
       if (tcpCell) {
         tcpCell.title = hasTcp
           ? `TCP 建连 ${e.tcpMs} ms · 101 握手 ${e.latency} ms`
