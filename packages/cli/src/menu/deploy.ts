@@ -142,12 +142,30 @@ export async function menuDeploy(mode: 'fresh' | 'update'): Promise<void> {
       ).trim()
       if (host) flags['data-host'] = host
     }
+    const enableDo = await confirm(
+      '是否开启 XHTTP Durable Object（仅 packet-up/stream-up 跨实例零失配需要；stream-one 无需开启）？',
+      false
+    )
+    if (enableDo) flags['xhttp-do'] = true
+
     const ok = await confirm('确认开始全新部署？将创建新的项目 / Worker', true)
     if (!ok) {
       status('info', '已取消')
       return
     }
     flags['new-kv'] = true
+  } else {
+    const doChoice = await select('XHTTP Durable Object（仅 packet-up/stream-up 需要，绑定在数据面）', [
+      { label: '保持现有设置（默认）', value: 'keep', hint: '不改动当前是否开启 DO' },
+      { label: '开启并创建 DO', value: 'on', hint: '创建 EdgeSessionHub 并绑定 XHTTP_HUB 到数据面' },
+      { label: '关闭 DO', value: 'off', hint: '移除数据面 XHTTP_HUB 绑定并清理伴生 Worker' },
+    ])
+    if (!doChoice) {
+      status('info', '已取消')
+      return
+    }
+    if (doChoice === 'on') flags['xhttp-do'] = true
+    else if (doChoice === 'off') flags['xhttp-do'] = 'false'
   }
 
   process.stdout.write('\n')

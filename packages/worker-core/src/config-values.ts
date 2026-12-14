@@ -5,6 +5,98 @@
  * 一个枚举把 KV / Store 整条依赖链拖进来。
  */
 import { isIpv6 } from './protocols/address'
+import type { XhttpAlpn, XhttpMode, XhttpPreset } from './types'
+
+export function isXhttpMode(value: unknown): value is XhttpMode {
+  return value === 'packet-up' || value === 'stream-one' || value === 'stream-up'
+}
+
+/** 未配置或历史脏值保留默认的 packet-up。 */
+export function normalizeXhttpMode(value: unknown): XhttpMode {
+  return isXhttpMode(value) ? value : 'packet-up'
+}
+
+export function isXhttpPreset(value: unknown): value is XhttpPreset {
+  return value === 'cf-fast' || value === 'cdn-compat' || value === 'stream-split' || value === 'custom'
+}
+
+export function normalizeXhttpPreset(value: unknown, fallback: XhttpPreset = 'cdn-compat'): XhttpPreset {
+  return isXhttpPreset(value) ? value : fallback
+}
+
+export function isXhttpAlpn(value: unknown): value is XhttpAlpn {
+  return value === 'h2' || value === 'h3' || value === 'h3,h2'
+}
+
+export function normalizeXhttpAlpn(value: unknown, fallback: XhttpAlpn = 'h2'): XhttpAlpn {
+  if (typeof value !== 'string') return fallback
+  const cleaned = value.trim().toLowerCase().replace(/\s+/g, '')
+  return isXhttpAlpn(cleaned) ? cleaned : fallback
+}
+
+/** 校验 Xray 整数或闭区间字符串（如 "8-16" / "45"），两边界均需落在 [min, max] 且 lo <= hi。 */
+export function isRangeOrInt(value: unknown, min: number, max: number): boolean {
+  if (typeof value !== 'string') return false
+  const text = value.trim()
+  const m = /^(\d+)(?:-(\d+))?$/.exec(text)
+  if (!m) return false
+  const lo = Number(m[1])
+  const hi = m[2] !== undefined ? Number(m[2]) : lo
+  return Number.isSafeInteger(lo) && Number.isSafeInteger(hi) && lo >= min && hi <= max && lo <= hi
+}
+
+export function normalizeRangeOrInt(
+  value: unknown,
+  fallback: string,
+  min: number,
+  max: number,
+  allowEmpty = false
+): string {
+  if (value === undefined || value === null) return fallback
+  const text = String(value).trim()
+  if (text === '') return allowEmpty ? '' : fallback
+  return isRangeOrInt(text, min, max) ? text : fallback
+}
+
+/** XHTTP 场景预设默认参数表（供面板与控制面共享） */
+export const XHTTP_PRESETS = {
+  'cf-fast': {
+    xhttpMode: 'stream-one' as XhttpMode,
+    xhttpAlpn: 'h2' as XhttpAlpn,
+    xhttpXmux: true,
+    xhttpMaxConcurrency: '8-16',
+    xhttpHMaxRequestTimes: '600-850',
+    xhttpHMaxReusableSecs: '1800-3000',
+    xhttpKeepAlive: 45,
+    xhttpMaxPostBytes: '262144-524288',
+    xhttpMinPostIntervalMs: '30-50',
+    xhttpPaddingBytes: '100-1000',
+  },
+  'cdn-compat': {
+    xhttpMode: 'packet-up' as XhttpMode,
+    xhttpAlpn: 'h2' as XhttpAlpn,
+    xhttpXmux: true,
+    xhttpMaxConcurrency: '16-32',
+    xhttpHMaxRequestTimes: '600-850',
+    xhttpHMaxReusableSecs: '1800-3000',
+    xhttpKeepAlive: 45,
+    xhttpMaxPostBytes: '262144-524288',
+    xhttpMinPostIntervalMs: '30-50',
+    xhttpPaddingBytes: '100-1000',
+  },
+  'stream-split': {
+    xhttpMode: 'stream-up' as XhttpMode,
+    xhttpAlpn: 'h2' as XhttpAlpn,
+    xhttpXmux: true,
+    xhttpMaxConcurrency: '8-16',
+    xhttpHMaxRequestTimes: '600-850',
+    xhttpHMaxReusableSecs: '1800-3000',
+    xhttpKeepAlive: 45,
+    xhttpMaxPostBytes: '262144-524288',
+    xhttpMinPostIntervalMs: '30-50',
+    xhttpPaddingBytes: '100-1000',
+  },
+} as const
 
 /**
  * 客户端 TLS 指纹：mihomo `client-fingerprint` 与 sing-box

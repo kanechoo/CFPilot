@@ -64,22 +64,24 @@ const baseConfig = {
  * 但不会触发 touchSession('downlink')（那要真的有数据流出来）。
  */
 function setupDanglingDownlink(): void {
-  const readable = new ReadableStream<Uint8Array>({
-    start() {
-      /* 不 enqueue 也不 close —— 模拟挂着的长流 */
-    },
-  })
-  const writable = new WritableStream<Uint8Array>({
-    write() {
-      /* 丢弃 */
-    },
-  })
-  dialMock.mockResolvedValue({
-    readable,
-    writable,
-    via: 'direct',
-    endpoint: 'example.com:443',
-    close: async () => {},
+  dialMock.mockImplementation(async () => {
+    const readable = new ReadableStream<Uint8Array>({
+      start() {
+        /* 不 enqueue 也不 close —— 模拟挂着的长流 */
+      },
+    })
+    const writable = new WritableStream<Uint8Array>({
+      write() {
+        /* 丢弃 */
+      },
+    })
+    return {
+      readable,
+      writable,
+      via: 'direct',
+      endpoint: 'example.com:443',
+      close: async () => {},
+    }
   })
 }
 

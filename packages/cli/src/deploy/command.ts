@@ -80,9 +80,10 @@ export async function listKvInstances(client: CloudflareClient, accountId: strin
         : hasKernelUpdate(target, onlineBuild)
           ? '可升级'
           : '已是最新'
+      const doTag = instance.manifest.xhttpDo ? ' ｜ XHTTP DO：已启用' : ''
       process.stdout.write(
         `  ● ${ns.id}  ${ns.title}\n` +
-          `      实例：控制面 ${instance.manifest.controlProject} / 数据面 ${instance.manifest.dataProject}\n` +
+          `      实例：控制面 ${instance.manifest.controlProject} / 数据面 ${instance.manifest.dataProject}${doTag}\n` +
           `      域名：${controlHost}${controlPending} / ${instance.manifest.dataSubdomain}\n` +
           `      部署于 ${instance.manifest.at}，版本 ${onlineBuild || '未知'}\n` +
           `      内核：线上 ${online} ｜ 目标 ${target.version}（${target.build || '未知'}）${verdict}\n`
@@ -466,6 +467,9 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
     // 想关在面板「入站配置 → 启用服务端 XHTTP 入站监听」关即可
     //（KV 配置优先级高于环境变量，面板开关会覆盖这里的默认值）。
     enableXhttp: true,
+    // XHTTP Durable Object（可选，默认关闭；更新时未传则沿用清单里的设置）
+    enableXhttpDo:
+      args.flags['xhttp-do'] === undefined ? undefined : flagBool(args, 'xhttp-do'),
     // 数据面形态：不传 = 沿用清单；显式传且与清单不一致 = 切换形态
     dataPlaneMode,
     dataHost: dataHost || undefined,
@@ -489,6 +493,10 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
   }
   if (result.dataHost) process.stdout.write(`节点域名：https://${result.dataHost}\n`)
   else if (result.data.subdomain) process.stdout.write(`数据面：https://${result.data.subdomain}\n`)
+  if (result.xhttpDo) {
+    const hostHint = result.xhttpDoWorker ? `，托管 Worker：${result.xhttpDoWorker}` : '，数据面 Worker 自托管'
+    process.stdout.write(`XHTTP DO：已启用（XHTTP_HUB → EdgeSessionHub${hostHint}）\n`)
+  }
   if (result.phase === 'domain-pending') {
     process.stdout.write('⏸ 数据面已发布，域名尚未确认；修复后用同一 KV 重跑会从确认阶段继续\n')
   }

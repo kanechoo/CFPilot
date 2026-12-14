@@ -14,6 +14,8 @@ import { routeControlPlane } from './routes/control'
 import { routeDataPlane } from './routes/data'
 import { neutralPage } from './ui/neutral'
 
+export { EdgeSessionHub } from './protocols/xhttp-do'
+
 export default {
   /**
    * 捕获路由调用中的异常；不覆盖模块初始化、后台任务或响应流阶段的错误。

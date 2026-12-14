@@ -27,7 +27,14 @@ import { validatePinnedHosts } from './outbound/pinned'
 import { isIpv6 } from './protocols/address'
 import { parseProxyEntry } from './outbound/proxy-pool'
 import type { ProxyKind } from './types'
-import { normalizeClientFingerprint, normalizeNat64 } from './config-values'
+import {
+  isRangeOrInt,
+  isXhttpAlpn,
+  isXhttpMode,
+  isXhttpPreset,
+  normalizeClientFingerprint,
+  normalizeNat64,
+} from './config-values'
 
 /** 单字段校验结果 */
 export interface FieldError {
@@ -274,6 +281,42 @@ export function validateConfigPatch(patch: Record<string, unknown>): FieldError[
   if (has('wsPath')) checkPath(String(patch.wsPath ?? ''), 'wsPath', errors)
   if (has('trojanPath')) checkPath(String(patch.trojanPath ?? ''), 'trojanPath', errors)
   if (has('xhttpPath')) checkPath(String(patch.xhttpPath ?? ''), 'xhttpPath', errors)
+  if (has('xhttpMode') && !isXhttpMode(patch.xhttpMode)) {
+    errors.push({ field: 'xhttpMode', message: 'xhttpMode 必须是 packet-up、stream-one 或 stream-up' })
+  }
+  if (has('xhttpPreset') && !isXhttpPreset(patch.xhttpPreset)) {
+    errors.push({ field: 'xhttpPreset', message: 'xhttpPreset 必须是 cf-fast、cdn-compat、stream-split 或 custom' })
+  }
+  if (has('xhttpAlpn') && !isXhttpAlpn(patch.xhttpAlpn)) {
+    errors.push({ field: 'xhttpAlpn', message: 'xhttpAlpn 必须是 h2、h3 或 h3,h2' })
+  }
+  if (has('xhttpKeepAlive')) {
+    const ka = Number(patch.xhttpKeepAlive)
+    if (!Number.isInteger(ka) || (ka !== 0 && (ka < 10 || ka > 120))) {
+      errors.push({ field: 'xhttpKeepAlive', message: 'xhttpKeepAlive 必须是 0（关闭）或 10~120 秒之间的整数' })
+    }
+  }
+  if (has('xhttpMaxConcurrency') && !isRangeOrInt(String(patch.xhttpMaxConcurrency ?? ''), 1, 100)) {
+    errors.push({ field: 'xhttpMaxConcurrency', message: 'xhttpMaxConcurrency 必须是 1~100 范围内的整数或区间（如 8-16）' })
+  }
+  if (has('xhttpHMaxRequestTimes') && !isRangeOrInt(String(patch.xhttpHMaxRequestTimes ?? ''), 10, 10000)) {
+    errors.push({ field: 'xhttpHMaxRequestTimes', message: 'xhttpHMaxRequestTimes 必须是 10~10000 范围内的整数或区间（如 600-850）' })
+  }
+  if (has('xhttpHMaxReusableSecs') && !isRangeOrInt(String(patch.xhttpHMaxReusableSecs ?? ''), 60, 86400)) {
+    errors.push({ field: 'xhttpHMaxReusableSecs', message: 'xhttpHMaxReusableSecs 必须是 60~86400 范围内的整数或区间（如 1800-3000）' })
+  }
+  if (has('xhttpMaxPostBytes') && !isRangeOrInt(String(patch.xhttpMaxPostBytes ?? ''), 16384, 10 * 1024 * 1024)) {
+    errors.push({ field: 'xhttpMaxPostBytes', message: 'xhttpMaxPostBytes 必须是 16384~10485760 范围内的整数或区间（如 262144-524288）' })
+  }
+  if (has('xhttpMinPostIntervalMs') && !isRangeOrInt(String(patch.xhttpMinPostIntervalMs ?? ''), 0, 5000)) {
+    errors.push({ field: 'xhttpMinPostIntervalMs', message: 'xhttpMinPostIntervalMs 必须是 0~5000 范围内的整数或区间（如 30-50）' })
+  }
+  if (has('xhttpPaddingBytes')) {
+    const pad = String(patch.xhttpPaddingBytes ?? '').trim()
+    if (pad !== '' && !isRangeOrInt(pad, 0, 4096)) {
+      errors.push({ field: 'xhttpPaddingBytes', message: 'xhttpPaddingBytes 必须是 0~4096 范围内的整数或区间（如 100-1000，留空关闭）' })
+    }
+  }
 
   // 三个路径不能相同：相同会导致其中一个入站永远匹配不到
   const paths = ['wsPath', 'trojanPath', 'xhttpPath']

@@ -5,7 +5,14 @@ import type { Env, UserConfig, ProxyMode
 } from './types'
 import { randomUuid } from './util'
 import { parsePinnedHosts } from './outbound/pinned'
-import { normalizeClientFingerprint, normalizeNat64 } from './config-values'
+import {
+  normalizeClientFingerprint,
+  normalizeNat64,
+  normalizeRangeOrInt,
+  normalizeXhttpAlpn,
+  normalizeXhttpMode,
+  normalizeXhttpPreset,
+} from './config-values'
 import type { Store } from './store'
 import { KvStore } from './store'
 
@@ -34,6 +41,17 @@ export const DEFAULT_CONFIG: UserConfig = {
   wsPath: '/vless',
   trojanPath: '/trojan',
   xhttpPath: '/xhttp',
+  xhttpMode: 'packet-up',
+  xhttpPreset: 'cdn-compat',
+  xhttpAlpn: 'h2',
+  xhttpXmux: true,
+  xhttpMaxConcurrency: '8-16',
+  xhttpHMaxRequestTimes: '600-850',
+  xhttpHMaxReusableSecs: '1800-3000',
+  xhttpKeepAlive: 45,
+  xhttpMaxPostBytes: '262144-524288',
+  xhttpMinPostIntervalMs: '30-50',
+  xhttpPaddingBytes: '100-1000',
   add: '',
   addApi: '',
   addCsv: '',
@@ -204,6 +222,17 @@ export function configFromEnv(env: Env): UserConfig {
     wsPath: normalizeConfigPath(text(env.WS_PATH || env.PATH, DEFAULT_CONFIG.wsPath)),
     trojanPath: DEFAULT_CONFIG.trojanPath,
     xhttpPath: DEFAULT_CONFIG.xhttpPath,
+    xhttpMode: normalizeXhttpMode(env.XHTTP_MODE),
+    xhttpPreset: normalizeXhttpPreset(env.XHTTP_PRESET, DEFAULT_CONFIG.xhttpPreset),
+    xhttpAlpn: normalizeXhttpAlpn(env.XHTTP_ALPN, DEFAULT_CONFIG.xhttpAlpn),
+    xhttpXmux: bool(env.XHTTP_XMUX, DEFAULT_CONFIG.xhttpXmux),
+    xhttpMaxConcurrency: normalizeRangeOrInt(env.XHTTP_MAX_CONCURRENCY, DEFAULT_CONFIG.xhttpMaxConcurrency, 1, 100),
+    xhttpHMaxRequestTimes: normalizeRangeOrInt(env.XHTTP_H_MAX_REQUEST_TIMES, DEFAULT_CONFIG.xhttpHMaxRequestTimes, 10, 10000),
+    xhttpHMaxReusableSecs: normalizeRangeOrInt(env.XHTTP_H_MAX_REUSABLE_SECS, DEFAULT_CONFIG.xhttpHMaxReusableSecs, 60, 86400),
+    xhttpKeepAlive: clampNum(env.XHTTP_KEEP_ALIVE, DEFAULT_CONFIG.xhttpKeepAlive, 0, 120),
+    xhttpMaxPostBytes: normalizeRangeOrInt(env.XHTTP_MAX_POST_BYTES, DEFAULT_CONFIG.xhttpMaxPostBytes, 16384, 10 * 1024 * 1024),
+    xhttpMinPostIntervalMs: normalizeRangeOrInt(env.XHTTP_MIN_POST_INTERVAL_MS, DEFAULT_CONFIG.xhttpMinPostIntervalMs, 0, 5000),
+    xhttpPaddingBytes: normalizeRangeOrInt(env.XHTTP_PADDING_BYTES, DEFAULT_CONFIG.xhttpPaddingBytes, 0, 4096, true),
     add: text(env.ADD, ''),
     addApi: text(env.ADDAPI, ''),
     addCsv: text(env.ADD_CSV, ''),
@@ -365,6 +394,7 @@ export function mergeConfig(base: UserConfig, override: Partial<UserConfig>): Us
       key === 'useBuiltinRelay' ||
       key === 'enableTrojan' ||
       key === 'enableXhttp' ||
+      key === 'xhttpXmux' ||
       key === 'tlsFragment' ||
       key === 'ech' ||
       key === 'poolOfficial' ||
@@ -382,6 +412,26 @@ export function mergeConfig(base: UserConfig, override: Partial<UserConfig>): Us
       ;(merged as unknown as Record<string, string>)[key] = normalizeNat64(value)
     } else if (key === 'clientFingerprint') {
       ;(merged as unknown as Record<string, string>)[key] = normalizeClientFingerprint(value, DEFAULT_CONFIG.clientFingerprint)
+    } else if (key === 'xhttpMode') {
+      merged.xhttpMode = normalizeXhttpMode(value)
+    } else if (key === 'xhttpPreset') {
+      merged.xhttpPreset = normalizeXhttpPreset(value, DEFAULT_CONFIG.xhttpPreset)
+    } else if (key === 'xhttpAlpn') {
+      merged.xhttpAlpn = normalizeXhttpAlpn(value, DEFAULT_CONFIG.xhttpAlpn)
+    } else if (key === 'xhttpKeepAlive') {
+      merged.xhttpKeepAlive = clampNum(value, DEFAULT_CONFIG.xhttpKeepAlive, 0, 120)
+    } else if (key === 'xhttpMaxConcurrency') {
+      merged.xhttpMaxConcurrency = normalizeRangeOrInt(value, DEFAULT_CONFIG.xhttpMaxConcurrency, 1, 100)
+    } else if (key === 'xhttpHMaxRequestTimes') {
+      merged.xhttpHMaxRequestTimes = normalizeRangeOrInt(value, DEFAULT_CONFIG.xhttpHMaxRequestTimes, 10, 10000)
+    } else if (key === 'xhttpHMaxReusableSecs') {
+      merged.xhttpHMaxReusableSecs = normalizeRangeOrInt(value, DEFAULT_CONFIG.xhttpHMaxReusableSecs, 60, 86400)
+    } else if (key === 'xhttpMaxPostBytes') {
+      merged.xhttpMaxPostBytes = normalizeRangeOrInt(value, DEFAULT_CONFIG.xhttpMaxPostBytes, 16384, 10 * 1024 * 1024)
+    } else if (key === 'xhttpMinPostIntervalMs') {
+      merged.xhttpMinPostIntervalMs = normalizeRangeOrInt(value, DEFAULT_CONFIG.xhttpMinPostIntervalMs, 0, 5000)
+    } else if (key === 'xhttpPaddingBytes') {
+      merged.xhttpPaddingBytes = normalizeRangeOrInt(value, DEFAULT_CONFIG.xhttpPaddingBytes, 0, 4096, true)
     } else if (key === 'proxyMode') {
       ;(merged as unknown as Record<string, string>)[key] = normalizeProxyMode(String(value))
     } else if (key === 'subProtocol') {

@@ -43,6 +43,11 @@ ${NAME} deploy —— 双面部署（控制面 Pages + 数据面 Pages/Workers�
   --force-kv             跳过 KV 归属校验（明知该 KV 属于别的实例仍然继续）
   --resolve-preferred=false
                           关闭出站前自动 DoH 解析优选 IP（默认开启）
+  --xhttp-do              为数据面开启 XHTTP Durable Object（XHTTP_HUB → EdgeSessionHub，默认关闭）
+                          仅 packet-up / stream-up 需要跨 Isolate 零失配时开启；stream-one 无需开启。
+                          · workers 数据面：直接在数据面 Worker 上启用 SQLite 后端 DO 并自绑定；
+                          · pages 数据面：自动部署伴生 DO 托管 Worker 并将 XHTTP_HUB 绑定到数据面 Pages。
+                          更新时不传则沿用已有设置；传 --xhttp-do=false 可关闭并移除绑定。
   --new-credentials      更新部署时也重新生成 UUID / WS 路径 / 面板凭据
                           （默认沿用旧凭据，客户端订阅地址不变）
   --yes                  非交互模式
@@ -90,7 +95,7 @@ ${NAME} deploy —— 双面部署（控制面 Pages + 数据面 Pages/Workers�
 Token 所需权限:
   Account / Pages / Edit                创建项目、配置变量、触发部署
   Account / Workers KV Storage / Edit   创建 KV（若未提供 --kv）
-  Account / Workers Scripts / Edit      部署 Workers 数据面（--data-plane workers）
+  Account / Workers Scripts / Edit      部署 Workers 数据面（--data-plane workers）或托管 XHTTP DO（--xhttp-do）
   Account / Workers Routes / Edit       绑定 Worker 自定义域名（--data-plane workers）
   Zone / Zone / Read                    确认域名属于哪个 Zone（两种形态的自定义域名）
   Zone / DNS / Edit                     迁移时清理旧的 *.pages.dev CNAME（可选）

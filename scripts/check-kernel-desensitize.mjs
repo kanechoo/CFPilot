@@ -114,7 +114,7 @@ for (const artifact of ARTIFACTS) {
   // 所以：加了新的协议参数名，**必须同时加进这里**。
   if (artifact.name === 'dataplane.js') {
     const stripped = code.replace(/WebSocketPair/g, '')
-    const words = ['vless', 'trojan', 'xhttp', 'socks5', 'websocket', 'cfpilot', 'packet-up']
+    const words = ['vless', 'trojan', 'xhttp', 'socks5', 'websocket', 'cfpilot', 'packet-up', 'stream-one', 'stream-up']
     const leaked = words.filter((w) => new RegExp(w, 'i').test(stripped))
     if (leaked.length > 0) {
       note(`dataplane.js: 明文残留协议关键字 ${leaked.join(', ')}`)
@@ -128,7 +128,17 @@ for (const artifact of ARTIFACTS) {
   // 但 `s.set("extra", JSON.stringify({noGRPCHeader:...}))` 的**键名**不会 ——
   // 它是对象属性名，不是字符串字面量。因此控制面要单独查这批参数名。
   if (artifact.name === 'control.js') {
-    const words = ['noGRPCHeader']
+    const words = [
+      'noGRPCHeader',
+      'maxConcurrency',
+      'hMaxRequestTimes',
+      'hMaxReusableSecs',
+      'hKeepAlivePeriod',
+      'scMaxEachPostBytes',
+      'scMinPostsIntervalMs',
+      'xPaddingBytes',
+      'reuse-settings',
+    ]
     const leaked = words.filter((w) => new RegExp(w).test(code))
     if (leaked.length > 0) {
       note(`control.js: 明文残留协议参数名 ${leaked.join(', ')}`)

@@ -101,12 +101,11 @@ const baseConfig = {
 
 function setupDial() {
   const written: Uint8Array[] = []
-  const writer = {
-    write: async (chunk: Uint8Array) => {
+  const writer = new WritableStream<Uint8Array>({
+    write(chunk) {
       written.push(chunk)
     },
-    close: async () => {},
-  }
+  })
   const readable = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(new Uint8Array([9, 9]))

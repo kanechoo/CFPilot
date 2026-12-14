@@ -27,6 +27,30 @@ export type DataPlaneMode = 'pages' | 'workers'
 /** Worker 的 compatibility_date。固定值而不是取当天：产物必须可复现。 */
 export const WORKERS_COMPAT_DATE = '2026-10-01'
 
+/** XHTTP Tier 2 可选 Durable Object 绑定名与导出类名（与 worker-core/src/protocols/xhttp-do.ts 一致） */
+export const XHTTP_DO_BINDING = 'XHTTP_HUB'
+export const XHTTP_DO_CLASS = 'EdgeSessionHub'
+
+/** 构造声明式 DO exports（SQLite 后端，Cloudflare Free Plan 可用，运行期纯内存零写入） */
+export function xhttpDoExports(): Record<
+  string,
+  { type: 'durable-object'; state: 'created'; storage: 'sqlite' }
+> {
+  return {
+    [XHTTP_DO_CLASS]: { type: 'durable-object', state: 'created', storage: 'sqlite' },
+  }
+}
+
+/** 校验待上传的数据面产物是否包含 EdgeSessionHub 导出（防钉旧内核时静默失败） */
+export function assertDataCodeSupportsXhttpDo(code: string): void {
+  if (!/\bEdgeSessionHub\b/.test(code)) {
+    throw new Error(
+      `当前数据面内核产物不包含 ${XHTTP_DO_CLASS} 导出，无法开启 XHTTP Durable Object。\n` +
+        '  → 请升级到支持 XHTTP DO 的内核版本后再加 --xhttp-do（或去掉 --kernel-version 回滚参数）。'
+    )
+  }
+}
+
 /** Workers 模式需要的额外权限（自定义域名走 Workers Routes） */
 export const WORKERS_PERMISSION_HINT = {
   scripts: 'Token 中添加 Account / Workers Scripts / Edit',
@@ -64,7 +88,7 @@ export function workersDevHost(name: string, subdomain: string): string {
   return `${name}.${sub}.workers.dev`
 }
 
-/** 构造脚本绑定（KV + 明文变量），与 Go 版 workersBindings 一一对应 */
+/** 构造脚本绑定（KV + 明文变量 + 可选 XHTTP DO），与 Go 版 workersBindings 一一对应 */
 export function workersBindings(options: {
   kvNamespaceId: string
   uuid: string
@@ -73,8 +97,9 @@ export function workersBindings(options: {
   enableTrojan: boolean
   enableXhttp: boolean
   resolvePreferred?: boolean
-}): Array<{ type: string; name: string; namespace_id?: string; text?: string }> {
-  const out: Array<{ type: string; name: string; namespace_id?: string; text?: string }> = [
+  enableXhttpDo?: boolean
+}): ScriptBinding[] {
+  const out: ScriptBinding[] = [
     { type: 'kv_namespace', name: 'KV', namespace_id: options.kvNamespaceId },
     { type: 'plain_text', name: 'UUID', text: options.uuid },
     { type: 'plain_text', name: 'TROJAN_PASSWORD', text: options.trojanPassword },
@@ -85,6 +110,13 @@ export function workersBindings(options: {
   ]
   if (options.resolvePreferred !== undefined) {
     out.push({ type: 'plain_text', name: 'RESOLVE_PREFERRED', text: String(options.resolvePreferred) })
+  }
+  if (options.enableXhttpDo) {
+    out.push({
+      type: 'durable_object_namespace',
+      name: XHTTP_DO_BINDING,
+      class_name: XHTTP_DO_CLASS,
+    })
   }
   return out
 }
@@ -150,6 +182,8 @@ export interface WorkersDataPlaneOptions {
   resume?: boolean
   /** 本次构建指纹（用于校验版本端点） */
   expectedBuild?: string
+  /** 是否创建并绑定 XHTTP Durable Object（XHTTP_HUB → EdgeSessionHub） */
+  enableXhttpDo?: boolean
   /** 域名确认超时（默认 180 秒） */
   domainTimeoutMs?: number
   domainScheduleMs?: number[]
@@ -238,12 +272,19 @@ export async function deployWorkersDataPlane(options: WorkersDataPlaneOptions): 
   const clash = await findNodeHostClash(client, accountId, options.controlProject ?? '', name, host)
   if (clash) throw new DataHostError(clash)
   if (!options.resume) {
-    log(`· 上传数据面 Worker ${name}（compatibility_date=${WORKERS_COMPAT_DATE}）…`)
+    if (options.enableXhttpDo) {
+      assertDataCodeSupportsXhttpDo(options.code)
+    }
+    log(
+      `· 上传数据面 Worker ${name}（compatibility_date=${WORKERS_COMPAT_DATE}` +
+        `${options.enableXhttpDo ? `，含 XHTTP DO: ${XHTTP_DO_CLASS}` : ''}）…`
+    )
     await client.uploadScript(accountId, name, {
       mainModule: 'worker.js',
       code: options.code,
       compatibilityDate: WORKERS_COMPAT_DATE,
       bindings: options.bindings,
+      ...(options.enableXhttpDo ? { doExports: xhttpDoExports() } : {}),
     })
   } else {
     log(`· 数据面 Worker ${name} 已发布，跳过上传（继续确认域名）`)
@@ -296,4 +337,63 @@ export async function deleteWorkersDataPlane(
 ): Promise<void> {
   await client.deleteScript(accountId, name)
   log(`✅ 已删除旧 Workers 数据面：${name}`)
+}
+
+export interface XhttpDoHostOptions {
+  client: CloudflareClient
+  accountId: string
+  /** 托管 DO 的伴生 Worker 名（Pages 模式使用，不开放 workers.dev 公网路由） */
+  workerName: string
+  code: string
+  bindings: ScriptBinding[]
+  log: (message: string) => void
+}
+
+export interface XhttpDoHostResult {
+  workerName: string
+  namespaceId: string
+}
+
+/**
+ * 为 Pages 数据面创建/更新伴生 XHTTP Durable Object 托管 Worker，并返回其 DO 命名空间 ID。
+ *
+ * Pages 项目本身不能声明 DO migrations/exports，只能通过 `durable_object_namespaces`
+ * 绑定到一个已导出 `EdgeSessionHub` 的 Worker。伴生 Worker 不开启 workers.dev，
+ * 只承载内部 DO 实例，并注入与数据面一致的 KV/环境变量供 `EdgeSessionHub.fetch()` 读取配置。
+ */
+export async function deployXhttpDoHostWorker(
+  options: XhttpDoHostOptions
+): Promise<XhttpDoHostResult> {
+  const { client, accountId, workerName, code, bindings, log } = options
+  assertDataCodeSupportsXhttpDo(code)
+
+  try {
+    await client.listScripts(accountId)
+  } catch (err) {
+    const hint = describeWorkersPermissionError(err, 'scripts')
+    if (hint) {
+      throw new Error(
+        `开启 --xhttp-do 需要 Workers 脚本权限以托管 ${XHTTP_DO_CLASS} Durable Object。\n${hint}`
+      )
+    }
+  }
+
+  log(`· 上传 XHTTP DO 托管 Worker ${workerName}（${XHTTP_DO_CLASS}，SQLite 后端，仅内存会话）…`)
+  await client.uploadScript(accountId, workerName, {
+    mainModule: 'worker.js',
+    code,
+    compatibilityDate: WORKERS_COMPAT_DATE,
+    bindings,
+    doExports: xhttpDoExports(),
+  })
+
+  const namespaces = await client.listDoNamespaces(accountId)
+  const hit = namespaces.find((ns) => ns.script === workerName && ns.class === XHTTP_DO_CLASS)
+  if (!hit?.id) {
+    throw new Error(
+      `已上传 DO 托管 Worker ${workerName}，但未能从账号 DO 命名空间列表中找到 ${XHTTP_DO_CLASS}（请确认 Token 具备 Workers Scripts 读取权限后重试）。`
+    )
+  }
+  log(`✅ XHTTP DO 命名空间已就绪：${hit.id}（Worker ${workerName} / ${XHTTP_DO_CLASS}）`)
+  return { workerName, namespaceId: hit.id }
 }

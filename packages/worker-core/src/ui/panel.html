@@ -642,15 +642,82 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
               <input id="cfgTrojan" class="mono" placeholder="留空保存将自动生成随机密码" />
             </div>
           </div>
-          <div class="grid-pair">
-            <div class="field">
-              <label>VLESS-XHTTP 监听路径</label>
-              <input id="cfgXhttpPath" class="mono" placeholder="/xhttp" />
+          <div class="field">
+            <label>VLESS-XHTTP 监听路径</label>
+            <input id="cfgXhttpPath" class="mono" placeholder="/xhttp" />
+          </div>
+          <div class="field">
+            <label for="cfgXhttpPreset">XHTTP 场景预设</label>
+            <select id="cfgXhttpPreset" aria-describedby="cfgXhttpPresetHelp">
+              <option value="cf-fast">CF 极速省额度（stream-one + XMUX，推荐）</option>
+              <option value="cdn-compat">高兼容分包（packet-up，适合中转或 CDN）</option>
+              <option value="stream-split">上下行流式分离（stream-up）</option>
+              <option value="custom">自定义参数</option>
+            </select>
+            <p class="hint" id="cfgXhttpPresetHelp">选择预设会自动填入推荐参数，点击保存并更新订阅后生效。</p>
+          </div>
+          <div class="field">
+            <label for="cfgXhttpMode">XHTTP 订阅模式</label>
+            <select id="cfgXhttpMode" aria-describedby="cfgXhttpModeHelp">
+              <option value="packet-up">packet-up（分包上行，默认）</option>
+              <option value="stream-one">stream-one（单请求双工，省额度无跨实例风险）</option>
+              <option value="stream-up">stream-up（上下行分离）</option>
+            </select>
+            <p class="hint" id="cfgXhttpModeHelp">服务端同时受理三种模式，仅控制订阅下发；CF 直连首选<code>stream-one</code>。</p>
+          </div>
+          <details id="xhttpAdvDetails" class="field">
+            <summary style="cursor:pointer;font-size:12.5px;color:var(--text-dim);margin-bottom:10px">高级 XHTTP / XMUX 参数（按 Cloudflare 边缘特性调优）</summary>
+            <div class="grid-pair">
+              <div class="field">
+                <label for="cfgXhttpAlpn">ALPN 协议协商</label>
+                <select id="cfgXhttpAlpn">
+                  <option value="h2">h2（HTTP/2，稳健默认）</option>
+                  <option value="h3,h2">h3,h2（优先 HTTP/3，弱网抗队头阻塞）</option>
+                  <option value="h3">h3（仅 HTTP/3 QUIC）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cfgXhttpPaddingBytes">填充字节区间（xPaddingBytes）</label>
+                <input id="cfgXhttpPaddingBytes" class="mono" placeholder="100-1000（留空关闭）" />
+              </div>
             </div>
             <div class="field">
-              <label>自定义订阅域名（SNI / Host）</label>
-              <input id="cfgSubDomain" class="mono" placeholder="留空则默认使用当前数据面域名" />
+              <label class="check-pill"><input type="checkbox" id="cfgXhttpXmux" checked /> 启用 XMUX 连接复用（平滑规避 CF 1000 请求 GOAWAY 与 100s 空闲断连）</label>
             </div>
+            <div class="grid-pair">
+              <div class="field">
+                <label for="cfgXhttpMaxConcurrency">单连接并发流（maxConcurrency）</label>
+                <input id="cfgXhttpMaxConcurrency" class="mono" placeholder="8-16" />
+              </div>
+              <div class="field">
+                <label for="cfgXhttpHMaxRequestTimes">单连接最大请求（hMaxRequestTimes）</label>
+                <input id="cfgXhttpHMaxRequestTimes" class="mono" placeholder="600-850" />
+              </div>
+            </div>
+            <div class="grid-pair">
+              <div class="field">
+                <label for="cfgXhttpHMaxReusableSecs">单连接最长复用秒数</label>
+                <input id="cfgXhttpHMaxReusableSecs" class="mono" placeholder="1800-3000" />
+              </div>
+              <div class="field">
+                <label for="cfgXhttpKeepAlive">H2 PING 保活周期（秒，0 关闭）</label>
+                <input id="cfgXhttpKeepAlive" type="number" min="0" max="120" placeholder="45" />
+              </div>
+            </div>
+            <div class="grid-pair" id="xhttpPacketUpOpts">
+              <div class="field">
+                <label for="cfgXhttpMaxPostBytes">单 POST 上限字节（packet-up）</label>
+                <input id="cfgXhttpMaxPostBytes" class="mono" placeholder="262144-524288" />
+              </div>
+              <div class="field">
+                <label for="cfgXhttpMinPostIntervalMs">最小发包间隔毫秒（packet-up）</label>
+                <input id="cfgXhttpMinPostIntervalMs" class="mono" placeholder="30-50" />
+              </div>
+            </div>
+          </details>
+          <div class="field">
+            <label>自定义订阅域名（SNI / Host）</label>
+            <input id="cfgSubDomain" class="mono" placeholder="留空则默认使用当前数据面域名" />
           </div>
         </div>
         <div>
@@ -710,7 +777,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         <p class="tip">
           订阅仅会为上方勾选的协议形态生成节点。若勾选 Trojan 或 XHTTP，请确保下方对应的服务端入站开关处于启用状态。
           <br>全部未勾选，后端会回落到 VLESS + WebSocket（保证订阅不为空）。
-          <br>⚠️ <b>XHTTP 已可用</b>：上行改用 packet-up 分包、关闭 gRPC 头伪装（边缘不再返回 403），支持上下行分离与 H3 降级。
+          <br><b>XHTTP 支持三种模式</b>：默认 packet-up，可选 stream-one 或 stream-up；订阅统一关闭 gRPC 头伪装。
         </p>
       </div>
 
@@ -1247,6 +1314,20 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     $('cfgWsPath').value = c.wsPath || '';
     $('cfgTrojanPath').value = c.trojanPath || '';
     $('cfgXhttpPath').value = c.xhttpPath || '';
+    var xMode = ['packet-up', 'stream-one', 'stream-up'].indexOf(c.xhttpMode) >= 0 ? c.xhttpMode : 'packet-up';
+    $('cfgXhttpMode').value = xMode;
+    var xPreset = ['cf-fast', 'cdn-compat', 'stream-split', 'custom'].indexOf(c.xhttpPreset) >= 0 ? c.xhttpPreset : 'cdn-compat';
+    $('cfgXhttpPreset').value = xPreset;
+    $('cfgXhttpAlpn').value = ['h2', 'h3', 'h3,h2'].indexOf(c.xhttpAlpn) >= 0 ? c.xhttpAlpn : 'h2';
+    $('cfgXhttpXmux').checked = c.xhttpXmux !== false;
+    $('cfgXhttpMaxConcurrency').value = c.xhttpMaxConcurrency || '8-16';
+    $('cfgXhttpHMaxRequestTimes').value = c.xhttpHMaxRequestTimes || '600-850';
+    $('cfgXhttpHMaxReusableSecs').value = c.xhttpHMaxReusableSecs || '1800-3000';
+    $('cfgXhttpKeepAlive').value = c.xhttpKeepAlive == null ? 45 : c.xhttpKeepAlive;
+    $('cfgXhttpMaxPostBytes').value = c.xhttpMaxPostBytes || '262144-524288';
+    $('cfgXhttpMinPostIntervalMs').value = c.xhttpMinPostIntervalMs || '30-50';
+    $('cfgXhttpPaddingBytes').value = c.xhttpPaddingBytes == null ? '100-1000' : c.xhttpPaddingBytes;
+    syncXhttpFields();
     $('cfgSubDomain').value = c.subDomain || '';
     $('cfgSubName').value = c.subName || 'CFPilot';
 
@@ -1311,6 +1392,48 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     $('domainCount').value = c.domainCount || 10;
     syncSourceCards();
     captureAdvancedBaseline();
+  }
+
+  var XHTTP_PRESET_MAP = {
+    'cf-fast': {
+      xhttpMode: 'stream-one', xhttpAlpn: 'h2', xhttpXmux: true,
+      xhttpMaxConcurrency: '8-16', xhttpHMaxRequestTimes: '600-850',
+      xhttpHMaxReusableSecs: '1800-3000', xhttpKeepAlive: 45,
+      xhttpMaxPostBytes: '262144-524288', xhttpMinPostIntervalMs: '30-50', xhttpPaddingBytes: '100-1000'
+    },
+    'cdn-compat': {
+      xhttpMode: 'packet-up', xhttpAlpn: 'h2', xhttpXmux: true,
+      xhttpMaxConcurrency: '16-32', xhttpHMaxRequestTimes: '600-850',
+      xhttpHMaxReusableSecs: '1800-3000', xhttpKeepAlive: 45,
+      xhttpMaxPostBytes: '262144-524288', xhttpMinPostIntervalMs: '30-50', xhttpPaddingBytes: '100-1000'
+    },
+    'stream-split': {
+      xhttpMode: 'stream-up', xhttpAlpn: 'h2', xhttpXmux: true,
+      xhttpMaxConcurrency: '8-16', xhttpHMaxRequestTimes: '600-850',
+      xhttpHMaxReusableSecs: '1800-3000', xhttpKeepAlive: 45,
+      xhttpMaxPostBytes: '262144-524288', xhttpMinPostIntervalMs: '30-50', xhttpPaddingBytes: '100-1000'
+    }
+  };
+
+  function syncXhttpFields() {
+    var pkt = $('xhttpPacketUpOpts');
+    if (pkt) pkt.style.display = $('cfgXhttpMode').value === 'packet-up' ? '' : 'none';
+  }
+
+  function applyXhttpPreset(name) {
+    var p = XHTTP_PRESET_MAP[name];
+    if (!p) return;
+    $('cfgXhttpMode').value = p.xhttpMode;
+    $('cfgXhttpAlpn').value = p.xhttpAlpn;
+    $('cfgXhttpXmux').checked = p.xhttpXmux;
+    $('cfgXhttpMaxConcurrency').value = p.xhttpMaxConcurrency;
+    $('cfgXhttpHMaxRequestTimes').value = p.xhttpHMaxRequestTimes;
+    $('cfgXhttpHMaxReusableSecs').value = p.xhttpHMaxReusableSecs;
+    $('cfgXhttpKeepAlive').value = p.xhttpKeepAlive;
+    $('cfgXhttpMaxPostBytes').value = p.xhttpMaxPostBytes;
+    $('cfgXhttpMinPostIntervalMs').value = p.xhttpMinPostIntervalMs;
+    $('cfgXhttpPaddingBytes').value = p.xhttpPaddingBytes;
+    syncXhttpFields();
   }
 
   function syncEchFields() {
@@ -1747,6 +1870,20 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
 
     $('btnPreview').addEventListener('click', function () { loadNodes(); toast('节点预览已更新'); });
 
+    $('cfgXhttpPreset').addEventListener('change', function () {
+      applyXhttpPreset($('cfgXhttpPreset').value);
+    });
+    ['cfgXhttpMode', 'cfgXhttpAlpn', 'cfgXhttpXmux', 'cfgXhttpMaxConcurrency',
+      'cfgXhttpHMaxRequestTimes', 'cfgXhttpHMaxReusableSecs', 'cfgXhttpKeepAlive',
+      'cfgXhttpMaxPostBytes', 'cfgXhttpMinPostIntervalMs', 'cfgXhttpPaddingBytes'
+    ].forEach(function (id) {
+      var el = $(id);
+      if (el) el.addEventListener('change', function () {
+        $('cfgXhttpPreset').value = 'custom';
+        syncXhttpFields();
+      });
+    });
+
     $('btnSaveInbound').addEventListener('click', function () {
       var subPorts = Array.prototype.map.call(
         document.querySelectorAll('input[name="subPort"]:checked'),
@@ -1758,6 +1895,17 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         wsPath: $('cfgWsPath').value.trim(),
         trojanPath: $('cfgTrojanPath').value.trim(),
         xhttpPath: $('cfgXhttpPath').value.trim(),
+        xhttpPreset: $('cfgXhttpPreset').value,
+        xhttpMode: $('cfgXhttpMode').value,
+        xhttpAlpn: $('cfgXhttpAlpn').value,
+        xhttpXmux: $('cfgXhttpXmux').checked,
+        xhttpMaxConcurrency: $('cfgXhttpMaxConcurrency').value.trim(),
+        xhttpHMaxRequestTimes: $('cfgXhttpHMaxRequestTimes').value.trim(),
+        xhttpHMaxReusableSecs: $('cfgXhttpHMaxReusableSecs').value.trim(),
+        xhttpKeepAlive: Number($('cfgXhttpKeepAlive').value || 0),
+        xhttpMaxPostBytes: $('cfgXhttpMaxPostBytes').value.trim(),
+        xhttpMinPostIntervalMs: $('cfgXhttpMinPostIntervalMs').value.trim(),
+        xhttpPaddingBytes: $('cfgXhttpPaddingBytes').value.trim(),
         subDomain: $('cfgSubDomain').value.trim(),
         subName: $('cfgSubName').value.trim() || 'CFPilot',
         subPorts: subPorts || '443',

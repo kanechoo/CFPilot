@@ -10,18 +10,43 @@ import { createStore, type Store, } from '../store'
 import { loadConfig } from '../config'
 import { ensureBootstrap, type AuthContext } from '../auth'
 import type { SubFormat } from '../sub-engine'
+import { parseProxyPool, type ProxyEndpoint } from '../outbound/proxy-pool'
+import { uuidToBytes } from '../protocols/vless'
 
 const CONFIG_TTL_MS = 15_000
 const AUTH_TTL_MS = 60_000
 
+/**
+ * 数据面热路径不可变预编译快照（15s TTL）。
+ *
+ * 将代理池正则解析、路径归一化、UUID 字节解码等从「每次请求重复做」收敛为
+ * 「每 15 秒配置刷新做一次」，显著压低 packet-up/stream-one 的单请求 CPU 开销。
+ */
+export interface CompiledDataPlane {
+  readonly config: UserConfig
+  readonly proxies: readonly ProxyEndpoint[]
+  readonly uuidBytes: Uint8Array | null
+  readonly xhttpBase: string
+  readonly trafficLimitBytes: number
+}
+
 interface Caches {
   config: UserConfig | null
   configAt: number
+  compiled: CompiledDataPlane | null
+  compiledAt: number
   auth: AuthContext | null
   authAt: number
 }
 
-const caches: Caches = { config: null, configAt: 0, auth: null, authAt: 0 }
+const caches: Caches = {
+  config: null,
+  configAt: 0,
+  compiled: null,
+  compiledAt: 0,
+  auth: null,
+  authAt: 0,
+}
 
 /** 每次请求都用当次请求的 env 新建 Store，禁止跨请求复用 */
 export function getStore(env: Env): Store {
@@ -36,9 +61,37 @@ export async function getConfig(store: Store, env: Env): Promise<UserConfig> {
   return config
 }
 
+export function compileDataPlane(config: UserConfig): CompiledDataPlane {
+  const xhttpBase = String(config.xhttpPath || '/xhttp').trim().replace(/\/+$/, '') || '/'
+  return Object.freeze({
+    config,
+    proxies: Object.freeze([
+      ...parseProxyPool(config.proxyIp, 'direct'),
+      ...parseProxyPool(config.socks5, 'socks5'),
+      ...parseProxyPool(config.httpProxy, 'http'),
+    ]),
+    uuidBytes: uuidToBytes(config.uuid),
+    xhttpBase,
+    trafficLimitBytes: (config.dataBudgetMB || 0) * 1024 * 1024,
+  })
+}
+
+export async function getCompiledDataPlane(env: Env): Promise<CompiledDataPlane> {
+  const now = Date.now()
+  if (caches.compiled && now - caches.compiledAt < CONFIG_TTL_MS) return caches.compiled
+  const store = getStore(env)
+  const config = await getConfig(store, env)
+  const compiled = compileDataPlane(config)
+  caches.compiled = compiled
+  caches.compiledAt = now
+  return compiled
+}
+
 export function invalidateConfig(): void {
   caches.config = null
   caches.configAt = 0
+  caches.compiled = null
+  caches.compiledAt = 0
 }
 
 /**

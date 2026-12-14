@@ -680,7 +680,7 @@ npx -y cfpilot@latest scan
 | ------------------------- | --------- |
 | VLESS + WS                | 全部客户端     |
 | Trojan + WS               | 全部客户端     |
-| VLESS + XHTTP（packet-up） | Xray 内核、新版 mihomo（1.19+）；实测稳定 |
+| VLESS + XHTTP（packet-up / stream-one / stream-up） | Xray 内核、新版 mihomo（1.19+）；默认 packet-up |
 
 > mihomo / Clash.Meta 自 1.19+ 已支持 XHTTP 节点；老版本会忽略该节点，不影响 WS 节点。
 > sing-box 暂不支持，订阅里不下发。
@@ -730,7 +730,9 @@ ECH 还依赖 DNS：客户端要用 DoH 查 `cloudflare-ech.com` 的 HTTPS 记�
 **Q：XHTTP 节点连不上？**
 需要 Xray 内核或新版 mihomo（1.19+，`network: xhttp`）；sing-box 请改用 WS 节点。
 老版本 mihomo 会直接忽略 XHTTP 节点（不是报错），不影响其它节点。
-默认下发的 XHTTP 节点使用 `packet-up` 模式并关闭 gRPC 伪装头；若个别网络环境下仍受限，可切回 WS 节点使用。
+默认下发的 XHTTP 节点使用 `packet-up` 模式。面板「入站配置 → XHTTP 订阅模式」可选择 `stream-one` 或 `stream-up`，保存后更新客户端订阅即可生效；三种模式均关闭 gRPC 伪装头。
+
+`stream-one` 在单个 POST 中同时承载流式上行与下行。`packet-up` 与 `stream-up` 的上下行请求通过边缘实例内存关联；请求落到不同实例时可能关联失败。遇到这类连接问题，可选择 `stream-one`，或切回 WS 节点。
 
 **Q：免费额度 CPU 超限？**
 内核内置 Free CPU 预算保护，可在面板调低 `DLS` / `MAX_LATENCY` 阈值，或减少远程 CSV 行数。
@@ -769,7 +771,7 @@ WebSocket close frame 装不下这些（且超长会被边缘静默丢弃），�
 
 | 能力        | 技术方法                                                                                                                  |
 | --------- | --------------------------------------------------------------------------------------------------------------------- |
-| 入站协议      | VLESS over WS、Trojan over WS（SHA-224 口令散列）、VLESS over XHTTP（packet-up / stream-one）；协议响应头在出站建连**之前**立即回写，避免长握手被判定挂起 |
+| 入站协议      | VLESS over WS、Trojan over WS（SHA-224 口令散列）、VLESS over XHTTP（packet-up / stream-one / stream-up）；协议响应头在出站建连**之前**立即回写，避免长握手被判定挂起 |
 | 出站选路      | 代理候选与直连候选**互斥**竞速（用户配了代理就不许偷偷直连）；Cloudflare 网段自动降权（回连自身 Anycast 入口会被判 TCP Loop）                                       |
 | 出站传输      | 直连、SOCKS5、HTTP 代理、HTTPS 代理（TLS 1.3 + 自定义 SNI）、NAT64、ProxyIP、反代入口池                                                     |
 | 反代入口      | 双通精选内置表 + 动态保活清单（isolate 内存缓存、零 KV 写入）+ 用户自配；按域名记忆有效出口并支持 TLS 致命告警/假活熔断自愈                                        |
@@ -864,6 +866,7 @@ CFPilot/
 | `WS_PATH`                                      | WebSocket 路径（**值要带前导斜杠**；`PATH` 是 Pages 保留名，别用）          |
 | `TROJAN_PASSWORD`                              | Trojan 密码                                                |
 | `ENABLE_TROJAN` / `ENABLE_XHTTP`               | 入站开关                                                     |
+| `XHTTP_MODE`                                  | XHTTP 订阅模式：`packet-up`（默认）、`stream-one`、`stream-up`；KV `CONFIG.xhttpMode` 优先 |
 | `DATA_HOST`                                    | 数据面域名（拆分部署时控制面用它生成订阅）                                    |
 | `PANEL_PATH` / `PANEL_PASSWORD`                | 面板路径与初始密码（**不是 `ADMIN_PASSWORD`**）                         |
 | `PROXYIP`                                      | ProxyIP 池（按直连落地语义解析）                                     |

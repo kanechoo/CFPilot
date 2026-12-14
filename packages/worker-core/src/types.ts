@@ -2,10 +2,22 @@
  * CFPilot 边缘内核 —— 共享类型定义
  */
 
+/** Durable Object 最小命名空间形状（Tier 2 可选绑定，避免强耦合特定 CF 类型版本） */
+export interface XhttpHubNamespace {
+  idFromName(name: string): unknown
+  get(id: unknown): { fetch(request: Request): Promise<Response> }
+}
+
 /** Worker 运行时环境变量 */
 export interface Env {
   /** KV 命名空间绑定（未绑定时内核降级为内存存储，仅用于本地调试） */
   KV?: KVNamespace
+  /**
+   * 可选 Durable Objects 会话锚点绑定（Workers Tier 2 进阶模式）。
+   * 仅对 packet-up / stream-up 按 sessionId 路由以消除跨 Isolate 失配；
+   * stream-one 永不经过 DO，未绑定时自动走零依赖 Isolate 内存路径。
+   */
+  XHTTP_HUB?: XhttpHubNamespace
   /** 面板初始密码（部署向导注入，首次启动后写入 KV 哈希） */
   PANEL_PASSWORD?: string
   /** 面板访问路径（不设则随机生成） */
@@ -30,6 +42,28 @@ export interface Env {
   /** 是否启用 XHTTP 入站（兼容旧名 `XHTTP`） */
   ENABLE_XHTTP?: string
   XHTTP?: string
+  /** 订阅下发的 XHTTP 模式，默认 packet-up（旧部署兼容） */
+  XHTTP_MODE?: string
+  /** XHTTP 场景预设：cf-fast | cdn-compat | stream-split | custom */
+  XHTTP_PRESET?: string
+  /** XHTTP ALPN 协商列表：h2 | h3 | h3,h2 */
+  XHTTP_ALPN?: string
+  /** 是否在订阅中下发面向 Cloudflare 调优的 XMUX 参数 */
+  XHTTP_XMUX?: string
+  /** XMUX 单连接并发流区间（如 8-16） */
+  XHTTP_MAX_CONCURRENCY?: string
+  /** XMUX 单 H2/H3 连接最大请求次数（如 600-850） */
+  XHTTP_H_MAX_REQUEST_TIMES?: string
+  /** XMUX 单连接最长复用秒数（如 1800-3000） */
+  XHTTP_H_MAX_REUSABLE_SECS?: string
+  /** XMUX H2/H3 PING 保活间隔秒数（0 表示关闭，默认 45） */
+  XHTTP_KEEP_ALIVE?: string
+  /** packet-up 单 POST 最大字节区间（如 262144-524288） */
+  XHTTP_MAX_POST_BYTES?: string
+  /** packet-up 最小发包间隔 ms 区间（如 30-50） */
+  XHTTP_MIN_POST_INTERVAL_MS?: string
+  /** XHTTP xPaddingBytes 区间（如 100-1000，留空关闭） */
+  XHTTP_PADDING_BYTES?: string
   /** 数据面实现（仅 `self`，纯自研） */
   DATAPLANE?: string
   /** 客户端 TLS 指纹（uTLS 枚举；留空 = 不伪装） */
@@ -108,6 +142,10 @@ export type ProxyMode = 'only' | 'global' | 'fallback' | 'smart'
  */
 export type ProxyKind = 'direct' | 'socks5' | 'http' | 'https'
 
+export type XhttpMode = 'packet-up' | 'stream-one' | 'stream-up'
+export type XhttpPreset = 'cf-fast' | 'cdn-compat' | 'stream-split' | 'custom'
+export type XhttpAlpn = 'h2' | 'h3' | 'h3,h2'
+
 export interface UserConfig {
   /** VLESS UUID */
   uuid: string
@@ -119,6 +157,28 @@ export interface UserConfig {
   trojanPath: string
   /** VLESS XHTTP 路径 */
   xhttpPath: string
+  /** 订阅下发模式；入站同时受理三种 XHTTP 模式 */
+  xhttpMode: XhttpMode
+  /** XHTTP 场景预设档位（面板快捷配置与默认值） */
+  xhttpPreset: XhttpPreset
+  /** XHTTP 订阅下发 ALPN（h2 / h3 / h3,h2） */
+  xhttpAlpn: XhttpAlpn
+  /** 是否在订阅中下发面向 Cloudflare 调优的 XMUX 参数 */
+  xhttpXmux: boolean
+  /** XMUX maxConcurrency 区间（如 "8-16"） */
+  xhttpMaxConcurrency: string
+  /** XMUX hMaxRequestTimes 区间（如 "600-850"，避开 CF 1000 req GOAWAY） */
+  xhttpHMaxRequestTimes: string
+  /** XMUX hMaxReusableSecs 区间（如 "1800-3000"） */
+  xhttpHMaxReusableSecs: string
+  /** XMUX hKeepAlivePeriod 秒数（0 关闭，推荐 45，避开 CF 100s 空闲超时） */
+  xhttpKeepAlive: number
+  /** packet-up scMaxEachPostBytes 区间（如 "262144-524288"） */
+  xhttpMaxPostBytes: string
+  /** packet-up scMinPostsIntervalMs 区间（如 "30-50"） */
+  xhttpMinPostIntervalMs: string
+  /** XHTTP xPaddingBytes 区间（如 "100-1000"，空串表示不下发） */
+  xhttpPaddingBytes: string
   /** L2 手动优选池 */
   add: string
   /** L3 远程 TXT API 池（换行或逗号分隔） */

@@ -14,11 +14,15 @@
 import type { Env, UserConfig } from '../types'
 import { handleEdgeProbe } from '../probe'
 import { handleWebSocket } from '../protocols/websocket-self'
-import { handleXhttp, isXhttpPath } from '../protocols/xhttp'
+import { handleXhttp, parseXhttpRoute } from '../protocols/xhttp'
+import { XHTTP_COUNTERS } from '../protocols/xhttp-diagnostics'
 import { parseProxyPool, type ProxyEndpoint } from '../outbound/proxy-pool'
 import { VERSION_PATH, versionResponse, BUILD_VERSION } from '../version'
 import { timingSafeEqual } from '../util'
-import { loadDataPlaneConfig } from './control'
+import { getCompiledDataPlane } from './shared'
+
+/** 明显静态资源扩展名：数据面代理路径不会带这些扩展名，在读 KV 前直接短路省配额 */
+const DATA_STATIC_ASSET = /\.(?:ico|png|jpe?g|gif|svg|webp|avif|css|js|mjs|map|txt|xml|json|webmanifest|woff2?|ttf|eot)$/i
 
 /** 汇总出站代理池 */
 export function collectProxies(config: UserConfig): ProxyEndpoint[] {
@@ -187,7 +191,14 @@ export async function routeDataPlane(
     )
   }
 
-  const config = await loadDataPlaneConfig(env)
+  // 明显静态资源（/favicon.ico、/robots.txt 等）与普通根路径 GET 在读取 KV 配置之前直接短路，省 KV 读与 CPU
+  const isWsUpgrade = request.headers.get('Upgrade')?.toLowerCase() === 'websocket'
+  if (!isWsUpgrade && (DATA_STATIC_ASSET.test(url.pathname) || (url.pathname === '/' && request.method === 'GET'))) {
+    return null
+  }
+
+  const runtime = await getCompiledDataPlane(env)
+  const config = runtime.config
 
   // 出站诊断端点：自研数据面专有。
   //
@@ -216,7 +227,7 @@ export async function routeDataPlane(
     }
     if (!diagAuthorized(request, config.uuid)) return null
     const { recentDiagnostics, diagnosticCounters, recentRoutes, recentCloses, recentSessions } = await import('../protocols/websocket-self')
-    const { recentXhttpDiagnostics } = await import('../protocols/xhttp')
+    const { recentXhttpDiagnostics, recentXhttpSessions, xhttpDiagnosticCounters, xhttpSessionStats } = await import('../protocols/xhttp')
     return new Response(
       JSON.stringify(
         {
@@ -227,6 +238,9 @@ export async function routeDataPlane(
           build: BUILD_VERSION,
           recent: recentDiagnostics(),
           xhttp: recentXhttpDiagnostics(),
+          xhttpCounters: xhttpDiagnosticCounters(),
+          xhttpSessions: recentXhttpSessions(),
+          xhttpStats: xhttpSessionStats(),
           // 纯内存计数：recent 只记录异常路径，正常连接的重拨/让步/超时靠这里看
           counters: diagnosticCounters(),
           // 最近几次出站实际落在哪个出口，用于区分直连与反代
@@ -299,7 +313,7 @@ export async function routeDataPlane(
       // 返回 null → 外层用 neutralPage(200) 伪装成普通静态站。
       return null
     }
-    return await handleWebSocket(request, 'vless', config, collectProxies(config), ctx)
+    return await handleWebSocket(request, 'vless', config, [...runtime.proxies], ctx)
   }
 
   if (config.enableTrojan && url.pathname === config.trojanPath) {
@@ -307,13 +321,23 @@ export async function routeDataPlane(
       // 同上：入站路径的非 WS 访问一律静默，不暴露任何协议信息。
       return null
     }
-    return await handleWebSocket(request, 'trojan', config, collectProxies(config), ctx)
+    return await handleWebSocket(request, 'trojan', config, [...runtime.proxies], ctx)
   }
 
-  if (config.enableXhttp && isXhttpPath(url.pathname, config.xhttpPath)) {
-    // 非法方法（如对 stream-one 的 GET）由 handleXhttp 返回 null，
-    // 外层静默化为普通静态站，不暴露协议信息。
-    return await handleXhttp(request, config, collectProxies(config))
+  if (config.enableXhttp) {
+    const xhttpRoute = parseXhttpRoute(url.pathname, runtime.xhttpBase)
+    if (xhttpRoute) {
+      // Tier 2 可选 Durable Object 锚点：仅对跨请求模式（packet-up / stream-up）按 sessionId 路由；
+      // stream-one 永不经过 DO，零额外开销直通。
+      if (xhttpRoute.kind !== 'stream-one' && env.XHTTP_HUB) {
+        XHTTP_COUNTERS.doRoutedRequests += 1
+        const id = env.XHTTP_HUB.idFromName(xhttpRoute.sessionId)
+        return await env.XHTTP_HUB.get(id).fetch(request)
+      }
+      // 非法方法（如对 stream-one 的 GET）由 handleXhttp 返回 null，
+      // 外层静默化为普通静态站，不暴露协议信息。
+      return await handleXhttp(request, config, runtime.proxies, ctx, xhttpRoute)
+    }
   }
 
   return null

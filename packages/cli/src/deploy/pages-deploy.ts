@@ -37,10 +37,15 @@ import {
   type ScriptBinding,
 } from './cf-api'
 import {
+  assertDataCodeSupportsXhttpDo,
   deleteWorkersDataPlane,
   deployWorkersDataPlane,
+  deployXhttpDoHostWorker,
   findNodeHostClash,
   preflightWorkersDataPlane,
+  workersBindings as buildWorkersBindings,
+  XHTTP_DO_BINDING,
+  XHTTP_DO_CLASS,
   type DataPlaneMode,
 } from './workers-deploy'
 import {
@@ -86,6 +91,15 @@ export interface PagesSplitDeployOptions {
   enableTrojan: boolean
   /** 是否启用 XHTTP */
   enableXhttp: boolean
+  /**
+   * 是否创建并绑定 XHTTP Tier 2 Durable Object（`XHTTP_HUB` → `EdgeSessionHub`）。
+   *
+   * - 默认关闭（首次部署为 `false`，不创建任何 DO 资源）；
+   * - 更新部署时不传（`undefined`）= 沿用部署清单里记录的状态；
+   * - 显式传 `true` = 创建并绑定到数据面（Workers 自绑定；Pages 部署伴生托管 Worker 并绑定）；
+   * - 显式传 `false` = 关闭并移除数据面 DO 绑定（清理伴生 Worker）。
+   */
+  enableXhttpDo?: boolean
   /**
    * 数据面部署形态。
    *
@@ -198,6 +212,10 @@ export interface PagesSplitDeployResult {
   phase?: 'ready' | 'domain-pending'
   /** 本次数据面节点域名（已绑定或待生效） */
   dataHost?: string
+  /** 本次数据面是否已启用 XHTTP Durable Object（XHTTP_HUB → EdgeSessionHub） */
+  xhttpDo?: boolean
+  /** Pages 模式下托管 EdgeSessionHub 的伴生 Worker 名（Workers 模式为空） */
+  xhttpDoWorker?: string
 }
 
 /**
@@ -251,6 +269,10 @@ export interface DeployManifest {
    * Pages 项目和一个 Worker，用户完全不知道哪个在生效。
    */
   dataPlaneMode?: DataPlaneMode
+  /** 数据面是否启用 XHTTP Durable Object（XHTTP_HUB → EdgeSessionHub）；旧清单缺省 = false */
+  xhttpDo?: boolean
+  /** Pages 模式下托管 EdgeSessionHub 的伴生 Worker 名（Workers 模式或未启用时为空） */
+  xhttpDoWorker?: string
   /** 上次部署的构建版本 */
   build: string
   /**
@@ -1251,6 +1273,16 @@ export async function deployPagesSplit(
       log('· 本次要求切换数据面形态，忽略「同版本跳过」')
     }
 
+    const prevXhttpDoForSkip = manifest.xhttpDo === true
+    const targetXhttpDoForSkip = options.enableXhttpDo ?? prevXhttpDoForSkip
+    const xhttpDoChanged = targetXhttpDoForSkip !== prevXhttpDoForSkip
+    if (xhttpDoChanged && skipSameVersion && (sameBuild || wouldDowngrade)) {
+      log(
+        `· 本次变更了 XHTTP Durable Object 开关（${prevXhttpDoForSkip ? '开启' : '关闭'} → ` +
+          `${targetXhttpDoForSkip ? '开启' : '关闭'}），忽略「同版本跳过」`
+      )
+    }
+
     // 域名变了、或上次停在 domain-pending，都不算「同版本」：
     // 前者必须把新域名绑上并写进控制面，后者还没发布过控制面。
     let requestedHostForSkip = ''
@@ -1285,6 +1317,7 @@ export async function deployPagesSplit(
     if (
       skipSameVersion &&
       !modeSwitchRequested &&
+      !xhttpDoChanged &&
       (sameBuild || wouldDowngrade) &&
       !hostChanged &&
       !pendingPhase &&
@@ -1303,6 +1336,8 @@ export async function deployPagesSplit(
       result.panelPassword = effective.panelPassword
       result.phase = 'ready'
       result.dataHost = manifestHost
+      result.xhttpDo = prevXhttpDoForSkip
+      result.xhttpDoWorker = manifest.xhttpDoWorker || undefined
       return result
     }
     if (onlineBuild && effectiveBuild && onlineBuild !== effectiveBuild) {
@@ -1365,6 +1400,23 @@ export async function deployPagesSplit(
   const dataMode: DataPlaneMode = options.dataPlaneMode ?? prevDataMode
   const modeSwitched = !!manifest && dataMode !== prevDataMode
   const oldDataName = manifest?.dataProject ?? ''
+
+  // XHTTP Durable Object（可选，默认关闭；更新时未显式指定则沿用清单记录）
+  const prevXhttpDo = mode === 'fresh' ? false : manifest?.xhttpDo === true
+  const xhttpDoEnabled = options.enableXhttpDo ?? prevXhttpDo
+  const prevXhttpDoWorker = mode === 'fresh' ? '' : (manifest?.xhttpDoWorker ?? '')
+  let activeXhttpDoWorker = dataMode === 'pages' && xhttpDoEnabled ? prevXhttpDoWorker : ''
+  result.xhttpDo = xhttpDoEnabled
+
+  if (xhttpDoEnabled) {
+    assertDataCodeSupportsXhttpDo(kernel.data)
+    log(
+      `· XHTTP Durable Object 已开启（${XHTTP_DO_BINDING} → ${XHTTP_DO_CLASS}，` +
+        `${dataMode === 'workers' ? '数据面 Worker 自托管' : '伴生 Worker 托管并绑定至 Pages 数据面'}）`
+    )
+  } else if (prevXhttpDo) {
+    log(`· XHTTP Durable Object 已关闭（将移除数据面 ${XHTTP_DO_BINDING} 绑定）`)
+  }
 
   if (modeSwitched) {
     log(
@@ -1432,6 +1484,7 @@ export async function deployPagesSplit(
     manifest.phase === 'domain-pending' &&
     mode !== 'fresh' &&
     dataMode === prevDataMode &&
+    xhttpDoEnabled === prevXhttpDo &&
     sameBuildForResume &&
     !!dataHost &&
     (manifest.dataCustomDomain ?? '').trim().toLowerCase() === dataHost
@@ -1526,7 +1579,44 @@ export async function deployPagesSplit(
   // 现在统一在数据面确认可用后 PATCH 一次，然后再显式部署。
 
   if (dataMode === 'pages' && result.data.subdomain && !resumePending) {
-    await configureProject(client, options.accountId, dataName, '数据面', result, options, log, warnings, effective)
+    let pagesDoBinding: PagesDoBindingOption | undefined
+    if (xhttpDoEnabled) {
+      const doWorkerName = prevXhttpDoWorker || randomWorkerName()
+      const doHost = await deployXhttpDoHostWorker({
+        client,
+        accountId: options.accountId,
+        workerName: doWorkerName,
+        code: kernel.data,
+        bindings: buildWorkersBindings({
+          kvNamespaceId: options.kvNamespaceId,
+          uuid: effective.uuid,
+          trojanPassword: effective.trojanPassword,
+          wsPath: effective.wsPath,
+          enableTrojan: options.enableTrojan,
+          enableXhttp: options.enableXhttp,
+          resolvePreferred: options.resolvePreferred,
+          enableXhttpDo: false,
+        }),
+        log,
+      })
+      activeXhttpDoWorker = doHost.workerName
+      result.xhttpDoWorker = doHost.workerName
+      pagesDoBinding = { namespaceId: doHost.namespaceId }
+    } else if (prevXhttpDo) {
+      pagesDoBinding = { detach: true }
+    }
+    await configureProject(
+      client,
+      options.accountId,
+      dataName,
+      '数据面',
+      result,
+      options,
+      log,
+      warnings,
+      effective,
+      pagesDoBinding
+    )
   }
 
   /* ---------------- 2b. 把本次凭据写入 KV 的 CONFIG 键 ---------------- */
@@ -1574,6 +1664,8 @@ export async function deployPagesSplit(
       phase,
       controlCustomDomain: controlCustomDomain || manifest?.controlCustomDomain || '',
       dataPlaneMode: dataMode,
+      xhttpDo: xhttpDoEnabled,
+      xhttpDoWorker: dataMode === 'pages' && xhttpDoEnabled ? activeXhttpDoWorker : '',
       build: effectiveBuild,
       kernelVersion: kernel.version.trim(),
       at: new Date().toISOString(),
@@ -1634,24 +1726,16 @@ export async function deployPagesSplit(
     /* ---------- 数据面：Workers（绑定并确认自定义域名） ---------- */
 
     // 绑定随脚本一起提交（Workers 没有 Pages 那种「先配变量再部署」的两段式）
-    const workersBindings: ScriptBinding[] = [
-      { type: 'kv_namespace', name: 'KV', namespace_id: options.kvNamespaceId },
-      { type: 'plain_text', name: 'UUID', text: effective.uuid },
-      { type: 'plain_text', name: 'TROJAN_PASSWORD', text: effective.trojanPassword },
-      { type: 'plain_text', name: 'WS_PATH', text: effective.wsPath },
-      { type: 'plain_text', name: 'PATH', text: effective.wsPath },
-      { type: 'plain_text', name: 'ENABLE_TROJAN', text: options.enableTrojan ? 'true' : 'false' },
-      { type: 'plain_text', name: 'ENABLE_XHTTP', text: options.enableXhttp ? 'true' : 'false' },
-      ...(options.resolvePreferred === undefined
-        ? []
-        : [
-            {
-              type: 'plain_text' as const,
-              name: 'RESOLVE_PREFERRED',
-              text: options.resolvePreferred ? 'true' : 'false',
-            },
-          ]),
-    ]
+    const workersBindings: ScriptBinding[] = buildWorkersBindings({
+      kvNamespaceId: options.kvNamespaceId,
+      uuid: effective.uuid,
+      trojanPassword: effective.trojanPassword,
+      wsPath: effective.wsPath,
+      enableTrojan: options.enableTrojan,
+      enableXhttp: options.enableXhttp,
+      resolvePreferred: options.resolvePreferred,
+      enableXhttpDo: xhttpDoEnabled,
+    })
 
     if (resumePending) {
       // 上次已经上传并绑过：只做只读确认，绝不重新上传。
@@ -1698,6 +1782,7 @@ export async function deployPagesSplit(
         controlProject: result.control.name,
         bindings: workersBindings,
         expectedBuild: effectiveBuild,
+        enableXhttpDo: xhttpDoEnabled,
         domainTimeoutMs: options.domainWait?.timeoutMs,
         domainScheduleMs: options.domainWait?.scheduleMs,
         log,
@@ -1933,8 +2018,26 @@ export async function deployPagesSplit(
     } catch {
       /* 读不到不阻断部署 */
     }
+    // 新数据面就绪后，清理不再需要的旧 Pages 伴生 DO Worker（例如关闭 --xhttp-do 或切到 Workers 自托管）
+    if (
+      prevXhttpDoWorker &&
+      (!xhttpDoEnabled || dataMode === 'workers') &&
+      prevXhttpDoWorker !== result.data.name
+    ) {
+      try {
+        await client.deleteScript(options.accountId, prevXhttpDoWorker)
+        log(`✅ 已清理旧 XHTTP DO 托管 Worker：${prevXhttpDoWorker}`)
+      } catch (err) {
+        warnings.push(
+          `清理旧 XHTTP DO 托管 Worker 失败（${prevXhttpDoWorker}）：${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+    }
+
     await persistManifest('ready', result.data.subdomain, controlCustomDomain)
     result.phase = 'ready'
+    result.xhttpDo = xhttpDoEnabled
+    result.xhttpDoWorker = dataMode === 'pages' && xhttpDoEnabled ? activeXhttpDoWorker : undefined
     log('· 已记录部署清单（phase=ready），下次更新会自动识别同源项目')
   }
 
@@ -1968,6 +2071,8 @@ interface DeployAttemptResult {
  *   - `K` ：旧版风格的名字（vendor 源码里 `t.K`）
  * 少绑一个就会有一侧读不到配置。
  */
+type PagesDoBindingOption = { namespaceId: string } | { detach: true }
+
 async function configureProject(
   client: CloudflareClient,
   accountId: string,
@@ -1983,7 +2088,8 @@ async function configureProject(
     uuid: string
     trojanPassword: string
     wsPath: string
-  }
+  },
+  doBinding?: PagesDoBindingOption
 ): Promise<void> {
   const kvBindings = {
     KV: { namespace_id: options.kvNamespaceId },
@@ -2013,12 +2119,26 @@ async function configureProject(
             : { RESOLVE_PREFERRED: { value: options.resolvePreferred ? 'true' : 'false' } }),
         }
 
+  const durableObjectNamespaces: Record<string, { namespace_id: string } | null> | undefined =
+    label === '数据面' && doBinding
+      ? 'namespaceId' in doBinding
+        ? { [XHTTP_DO_BINDING]: { namespace_id: doBinding.namespaceId } }
+        : { [XHTTP_DO_BINDING]: null }
+      : undefined
+
   try {
     await client.updatePagesDeploymentConfig(accountId, project, {
       kv_namespaces: kvBindings,
       env_vars: envVars,
+      ...(durableObjectNamespaces ? { durable_object_namespaces: durableObjectNamespaces } : {}),
     })
-    log(`✅ ${label}已配置 KV 与环境变量`)
+    const doNote =
+      durableObjectNamespaces && doBinding && 'namespaceId' in doBinding
+        ? `与 XHTTP DO 绑定（${XHTTP_DO_BINDING}）`
+        : durableObjectNamespaces
+          ? `（已移除 ${XHTTP_DO_BINDING} 绑定）`
+          : ''
+    log(`✅ ${label}已配置 KV、环境变量${doNote}`)
   } catch (err) {
     warnings.push(
       `${label}配置失败：${err instanceof Error ? err.message : String(err)}（会导致部署后变量不生效）`

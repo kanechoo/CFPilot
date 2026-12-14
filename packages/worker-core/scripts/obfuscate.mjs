@@ -76,7 +76,11 @@ const SENSITIVE = new RegExp(
   'jsdelivr|xmwengxing|relay-ips|' +
     'vless|trojan|xhttp|socks\\d?h?|socks5|websocket|sec-websocket|cfpilot|proxyip|' +
     EXTERNAL_NAMES[0] +
-    '|clash|vmess|shadowsocks|proxy-|packet-up|noGRPCHeader|CONNECT |优选|反代|代理|节点|订阅|测速|探针|诊断|网段|面板|分流|握手|头解析|解析失败|暂不支持|需要 WebSocket|需要 POST',
+    '|clash|vmess|shadowsocks|proxy-|packet-up|stream-one|stream-up|noGRPCHeader|' +
+    'xmux|maxConcurrency|cMaxReuseTimes|hMaxRequestTimes|hMaxReusableSecs|hKeepAlivePeriod|' +
+    'scMaxEachPostBytes|scMinPostsIntervalMs|scMaxBufferedPosts|scStreamUpServerSecs|' +
+    'xPaddingBytes|xhttp-opts|reuse-settings|' +
+    'CONNECT |优选|反代|代理|节点|订阅|测速|探针|诊断|网段|面板|分流|握手|头解析|解析失败|暂不支持|需要 WebSocket|需要 POST',
   'i'
 )
 

@@ -193,7 +193,7 @@ export class ByteStream {
         }
       },
       cancel(reason) {
-        void reader.cancel(reason)
+        return reader.cancel(reason)
       },
     })
   }

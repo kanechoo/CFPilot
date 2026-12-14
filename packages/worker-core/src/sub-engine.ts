@@ -16,7 +16,12 @@
 import type { NodeEntry, NodeSource, SubFormat, UserConfig } from './types'
 import { isIpv4, isIpv6 } from './protocols/address'
 import { base64Encode } from './util'
-import { normalizeClientFingerprint } from './config-values'
+import {
+  normalizeClientFingerprint,
+  normalizeRangeOrInt,
+  normalizeXhttpAlpn,
+  normalizeXhttpMode,
+} from './config-values'
 import { CpuBudget } from './budget'
 import { CF_IPV4_CIDRS, CURATED_OFFICIAL_IPS, PREFERRED_DOMAINS, coloLabel, countryOfColo, isKnownCountry } from './data/pools'
 import { buildBuiltinRules, renderRouteSections, ROUTE_MAIN_GROUP } from './route-profile'
@@ -1527,6 +1532,47 @@ function echParam(ctx: RenderContext): string {
   return `&ech=${encodeURIComponent(value)}`
 }
 
+/**
+ * 构造 Xray XHTTP `extra` JSON（纯字符串字面量拼接，满足 8000119 控制面 literals 脱敏）。
+ *
+ * 不能用 `JSON.stringify({ noGRPCHeader: true, xmux: { ... } })`：
+ * 控制面脱敏只编码字符串字面量、不改写对象属性名，直接写对象字面量会把
+ * `noGRPCHeader` / `xmux` / `maxConcurrency` 等明文留在 `control.js` 产物里。
+ */
+export function buildXhttpExtraJson(config: UserConfig, mode: 'packet-up' | 'stream-one' | 'stream-up'): string {
+  const parts: string[] = ['"noGRPCHeader":true']
+  const padding = normalizeRangeOrInt(config.xhttpPaddingBytes, '100-1000', 0, 4096, true)
+  if (padding) {
+    parts.push(`"xPaddingBytes":${JSON.stringify(padding)}`)
+  }
+  if (mode === 'packet-up') {
+    const maxPost = normalizeRangeOrInt(config.xhttpMaxPostBytes, '262144-524288', 16384, 10 * 1024 * 1024)
+    const minInterval = normalizeRangeOrInt(config.xhttpMinPostIntervalMs, '30-50', 0, 5000)
+    parts.push(`"scMaxEachPostBytes":${JSON.stringify(maxPost)}`)
+    parts.push(`"scMinPostsIntervalMs":${JSON.stringify(minInterval)}`)
+    parts.push('"scMaxBufferedPosts":32')
+  } else if (mode === 'stream-up') {
+    parts.push('"scStreamUpServerSecs":"20-80"')
+  }
+  if (config.xhttpXmux !== false) {
+    const maxConc = normalizeRangeOrInt(config.xhttpMaxConcurrency, '8-16', 1, 100)
+    const maxReq = normalizeRangeOrInt(config.xhttpHMaxRequestTimes, '600-850', 10, 10000)
+    const maxSecs = normalizeRangeOrInt(config.xhttpHMaxReusableSecs, '1800-3000', 60, 86400)
+    const rawKa = Number(config.xhttpKeepAlive)
+    const keepAlive =
+      Number.isFinite(rawKa) && (rawKa === 0 || (rawKa >= 10 && rawKa <= 120)) ? Math.round(rawKa) : 45
+    const xmuxParts = [
+      `"maxConcurrency":${JSON.stringify(maxConc)}`,
+      '"cMaxReuseTimes":"64-128"',
+      `"hMaxRequestTimes":${JSON.stringify(maxReq)}`,
+      `"hMaxReusableSecs":${JSON.stringify(maxSecs)}`,
+      `"hKeepAlivePeriod":${keepAlive}`,
+    ]
+    parts.push(`"xmux":{${xmuxParts.join(',')}}`)
+  }
+  return `{${parts.join(',')}}`
+}
+
 /** 生成 VLESS 分享链接 */
 export function vlessUri(
   entry: NodeEntry,
@@ -1543,29 +1589,13 @@ export function vlessUri(
   params.set('host', ctx.domain)
   params.set('path', path)
   if (transport === 'xhttp') {
-    // XHTTP 的模式必须选 packet-up（兼容性最强）：
-    // stream-one / stream-up 是单请求全双工流式上行，
-    // Cloudflare 边缘对 Pages/Workers 的 POST 会缓冲请求体，
-    // 服务端看不到首包、客户端等不到下行，表现就是全部 -1。
-    // packet-up 把上行拆成多个短 POST、下行独立 GET，不依赖全双工。
-    params.set('mode', 'packet-up')
-    // ALPN 显式 h2：Xray 默认 H2，但部分 GUI 客户端无 alpn 时会退到 HTTP/1.1，
-    // H2 才能走 XMUX 复用与 H3 降级，显式声明更稳。
-    params.set('alpn', 'h2')
+    const mode = normalizeXhttpMode(ctx.config.xhttpMode)
+    const alpn = normalizeXhttpAlpn(ctx.config.xhttpAlpn, 'h2')
+    params.set('mode', mode)
+    params.set('alpn', alpn)
     const fp = normalizeClientFingerprint(ctx.config.clientFingerprint, 'chrome')
     if (fp) params.set('fp', fp)
-    // 关闭 gRPC 头伪装：Xray 默认把上行 Content-Type 伪装成
-    // application/grpc，Cloudflare 边缘在未开启 gRPC 支持时直接 403
-    // （Pages 的 *.pages.dev 无法开启该选项），表现为全部连不上。
-    // noGRPCHeader 后上行走普通 Content-Type，边缘放行。
-    //
-    // ⚠️ 这里写成**整段 JSON 字符串字面量**，而不是 `JSON.stringify({ noGRPCHeader: true })`：
-    // 后者的键名是**标识符属性名**，静态脱敏的 literals 模式（控制面，
-    // 只改字符串字面量、不改属性名）不会碰它 —— 这个参数名就会明文进
-    // 控制面产物，成为部署期的静态特征。写成字符串字面量后它会被脱敏编码。
-    //
-    // 运行期输出**完全不变**：两者的结果都是 `{"noGRPCHeader":true}`。
-    params.set('extra', '{"noGRPCHeader":true}')
+    params.set('extra', buildXhttpExtraJson(ctx.config, mode))
   }
   const name = encodeURIComponent(label ?? nodeLabel(entry, 'vless', ctx.nodes.indexOf(entry)))
   // 协议名运行时拼接：产物里不留完整的协议 URI 特征串（部署期静态特征查杀）
@@ -1709,9 +1739,45 @@ export function renderClash(ctx: RenderContext): string {
           )
         }
         if (wantXhttp) {
-          // VLESS + XHTTP（mihomo 1.19+）：network: xhttp + xhttp-opts。
-          // 参数与 vlessUri 的 XHTTP 分支保持一致：packet-up / h2 / noGRPCHeader。
+          // VLESS + XHTTP（mihomo 1.19+）：network: xhttp + xhttp-opts（含面向 CF 调优的 reuse-settings）。
           const xhttpLabel = `${label} XHTTP`
+          const xMode = normalizeXhttpMode(ctx.config.xhttpMode)
+          const xAlpn = normalizeXhttpAlpn(ctx.config.xhttpAlpn, 'h2')
+          const alpnList = xAlpn.split(',').join(', ')
+          const xPad = normalizeRangeOrInt(ctx.config.xhttpPaddingBytes, '100-1000', 0, 4096, true)
+          const xPostBytes = normalizeRangeOrInt(
+            ctx.config.xhttpMaxPostBytes,
+            '262144-524288',
+            16384,
+            10 * 1024 * 1024
+          )
+          const xOptLines = [
+            `    xhttp-opts:`,
+            `      path: ${yamlQuote(ctx.config.xhttpPath)}`,
+            `      host: ${ctx.domain}`,
+            `      mode: ${xMode}`,
+            `      no-grpc-header: true`,
+          ]
+          if (xPad) xOptLines.push(`      x-padding-bytes: ${yamlQuote(xPad)}`)
+          if (xMode === 'packet-up') {
+            xOptLines.push(`      sc-max-each-post-bytes: ${yamlQuote(xPostBytes)}`)
+          }
+          if (ctx.config.xhttpXmux !== false) {
+            const maxConc = normalizeRangeOrInt(ctx.config.xhttpMaxConcurrency, '8-16', 1, 100)
+            const maxReq = normalizeRangeOrInt(ctx.config.xhttpHMaxRequestTimes, '600-850', 10, 10000)
+            const maxSecs = normalizeRangeOrInt(ctx.config.xhttpHMaxReusableSecs, '1800-3000', 60, 86400)
+            const rawKa = Number(ctx.config.xhttpKeepAlive)
+            const keepAlive =
+              Number.isFinite(rawKa) && (rawKa === 0 || (rawKa >= 10 && rawKa <= 120)) ? Math.round(rawKa) : 45
+            xOptLines.push(
+              `      reuse-settings:`,
+              `        max-concurrency: ${yamlQuote(maxConc)}`,
+              `        c-max-reuse-times: "64-128"`,
+              `        h-max-request-times: ${yamlQuote(maxReq)}`,
+              `        h-max-reusable-secs: ${yamlQuote(maxSecs)}`,
+              `        h-keep-alive-period: ${keepAlive}`
+            )
+          }
           allNames.push(xhttpLabel)
           bucket.push(xhttpLabel)
           proxies.push(
@@ -1724,14 +1790,10 @@ export function renderClash(ctx: RenderContext): string {
               `    network: xhttp`,
               `    tls: true`,
               `    servername: ${ctx.domain}`,
-              `    alpn: [h2]`,
+              `    alpn: [${alpnList}]`,
               ...fingerprintLines(),
               ...echLines(),
-              `    xhttp-opts:`,
-              `      path: ${yamlQuote(ctx.config.xhttpPath)}`,
-              `      host: ${ctx.domain}`,
-              `      mode: packet-up`,
-              `      no-grpc-header: true`,
+              ...xOptLines,
             ].join('\n')
           )
         }

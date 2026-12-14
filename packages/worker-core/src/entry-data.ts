@@ -9,6 +9,8 @@ import { routeDataPlane } from './routes/data'
 import { neutralPage } from './ui/neutral'
 import { VERSION_PATH, versionResponse } from './version'
 
+export { EdgeSessionHub } from './protocols/xhttp-do'
+
 export default {
   async fetch(
     request: Request,
