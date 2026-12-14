@@ -198,20 +198,48 @@ describe('远程第三方优选订阅源（ADDAPI / ADDCSV）', () => {
     expect(apiNodes.length).toBe(1)
   })
 
-  it('远程池与三个来源勾选项无关 —— 配了就生效', async () => {
+  it('三个内置来源全部取消勾选但已配置 addApi 时，不注入内置 official / domain 节点', async () => {
     // 三个都关掉，只配 addApi
     const result = await collectNodes(makeConfig({
         addApi: 'https://example.test/ips.txt',
         poolOfficial: false,
         poolDomain: false,
         poolManual: false,
-    poolCountries: '',
+        poolCountries: '',
       }), '')
-    // 三个来源全不勾时，内核会**自动兜底** 20 官方 IP + 10 优选域名
-    // （见 sub-engine.ts「三个来源都未勾选 → 自动兜底 20 + 10」）
-    expect(result.stats.official).toBe(20)
+    expect(result.stats.official).toBe(0)
+    expect(result.stats.domain).toBe(0)
     expect(result.stats.addapi).toBe(2)
-    // 远程池是**额外**追加的，与三个勾选项无关
-    expect(result.nodes.length).toBe(20 + 10 + 2)
+    expect(result.nodes.length).toBe(2)
+    expect(result.nodes.every((n) => n.source === 'addapi')).toBe(true)
+  })
+
+  it('三个内置来源全部取消勾选但已配置 addCsv 时，不注入内置 official / domain 节点', async () => {
+    const result = await collectNodes(makeConfig({
+        addCsv: 'https://example.test/result.csv',
+        poolOfficial: false,
+        poolDomain: false,
+        poolManual: false,
+        poolCountries: '',
+      }), '')
+    expect(result.stats.official).toBe(0)
+    expect(result.stats.domain).toBe(0)
+    expect(result.stats.addcsv).toBe(2)
+    expect(result.nodes.length).toBe(2)
+    expect(result.nodes.every((n) => n.source === 'addcsv')).toBe(true)
+  })
+
+  it('仅配置 addApi 且拉取失败时，不静默回退注入内置节点并记录错误', async () => {
+    const result = await collectNodes(makeConfig({
+        addApi: 'https://example.test/missing.txt',
+        poolOfficial: false,
+        poolDomain: false,
+        poolManual: false,
+        poolCountries: '',
+      }), '')
+    expect(result.stats.official).toBe(0)
+    expect(result.stats.domain).toBe(0)
+    expect(result.nodes.length).toBe(0)
+    expect(result.stats.errors.some((e) => e.includes('ADDAPI 拉取失败'))).toBe(true)
   })
 })

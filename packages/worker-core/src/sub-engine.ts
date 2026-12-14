@@ -1061,7 +1061,8 @@ const CPU_EXHAUSTED_CANDIDATE_CAP = 1_000
 /**
  * 收集全部来源并合并。
  *
- * 零配置兜底：三个可勾选来源都没勾时，自动给 20 个官方 IP + 10 个优选域名。
+ * 零配置兜底：三个可勾选来源都没勾且未配置远程池（addApi / addCsv）时，
+ * 自动给 20 个官方 IP + 10 个优选域名。
  */
 export async function collectNodes(
   config: UserConfig,
@@ -1075,11 +1076,22 @@ export async function collectNodes(
   const errors: string[] = []
 
   const countries = parseCountryFilter(config.poolCountries)
-  const anyChecked = config.poolOfficial || config.poolDomain || config.poolManual
+  const apiUrls = config.addApi
+    .split(/[\n,]+/)
+    .map((u) => u.trim())
+    .filter((u) => /^https?:\/\//i.test(u))
+  const csvUrls = config.addCsv
+    .split(/[\n,]+/)
+    .map((u) => u.trim())
+    .filter((u) => /^https?:\/\//i.test(u))
 
-  // 三个来源都未勾选 → 自动兜底 20 + 10
-  const officialCount = anyChecked ? (config.poolOfficial ? clamp(config.officialCount, 1, 200) : 0) : 20
-  const domainCount = anyChecked ? (config.poolDomain ? clamp(config.domainCount, 1, 100) : 0) : 10
+  const anyChecked = config.poolOfficial || config.poolDomain || config.poolManual
+  const hasRemote = apiUrls.length > 0 || csvUrls.length > 0
+  const fallbackToBuiltin = !anyChecked && !hasRemote
+
+  // 三个来源都未勾选且未配置第三方优选订阅源（addApi / addCsv）→ 自动兜底 20 + 10
+  const officialCount = fallbackToBuiltin ? 20 : (config.poolOfficial ? clamp(config.officialCount, 1, 200) : 0)
+  const domainCount = fallbackToBuiltin ? 10 : (config.poolDomain ? clamp(config.domainCount, 1, 100) : 0)
 
   const official = officialCount > 0 ? buildOfficialPool(officialCount) : []
   const domain = domainCount > 0 ? buildDomainPool(domainCount, options.domainPool) : []
@@ -1099,10 +1111,6 @@ export async function collectNodes(
   // "CPU 预算不足"，而真实订阅并不带预算，两边行为不一致）。
   // 解析（parseApiList 等）是同步 CPU 工作，留在预算内计量。
   let addapi: NodeEntry[] = []
-  const apiUrls = config.addApi
-    .split(/[\n,]+/)
-    .map((u) => u.trim())
-    .filter((u) => /^https?:\/\//i.test(u))
   if (apiUrls.length > 0 && !budget?.exhausted) {
     budget?.pause()
     const results: PromiseSettledResult<string>[] = []
@@ -1124,10 +1132,6 @@ export async function collectNodes(
 
   let addcsv: NodeEntry[] = []
   let filtered = 0
-  const csvUrls = config.addCsv
-    .split(/[\n,]+/)
-    .map((u) => u.trim())
-    .filter((u) => /^https?:\/\//i.test(u))
   if (csvUrls.length > 0 && !budget?.exhausted) {
     budget?.pause()
     const results: PromiseSettledResult<string>[] = []
