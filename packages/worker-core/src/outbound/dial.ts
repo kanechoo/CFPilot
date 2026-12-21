@@ -38,9 +38,11 @@ import { formatIpv6, isIpv4, parseIpv6 } from '../protocols/address'
 import { canSwitchToBuiltinRelay, prefersDirectOutbound } from '../protocols/relay-guard'
 import { resolveEndpointIps } from './doh'
 import {
+  CF_PRIMARY_RELAY_KEY,
   collectRelayEndpoints,
   orderRelayCandidatesFor,
   RELAY_BATCH_SIZE,
+  type RelayEndpoint,
   type RelayPoolOptions,
 } from './relay'
 import {
@@ -118,7 +120,7 @@ export interface DialOptions {
   hostname: string
   port: number
   /** 代理池（ProxyIP / SOCKS5 / HTTP / HTTPS 混合），非空时优先使用 */
-  proxies?: ProxyEndpoint[]
+  proxies?: readonly ProxyEndpoint[]
   /** 优选 IP 落地候选（已解析成 IP） */
   optimizedIps?: Array<{ ip: string; port: number }>
   /**
@@ -235,6 +237,13 @@ export interface DialResult {
   /** 本次连接是否经过第三方反代入口（用于上层识别 TLS 致命告警 / 假活熔断与成功记忆回写） */
   isRelay?: boolean
   /**
+   * 反代成功记忆与哈希环使用的粘性作用域键：
+   *   - CF 网段目标共用 `CF_PRIMARY_RELAY_KEY`，保证同一浏览会话的 `主站 ↔ challenges.cloudflare.com ↔ cdn.*`
+   *     共享同一出口 IP，不触发 Cloudflare Turnstile / `cf_clearance` 跨 IP 失效；
+   *   - 非 CF 兜底目标按域名独立记忆。
+   */
+  relayScopeKey?: string
+  /**
    * 关闭底层 TCP Socket（可读 + 可写一起关）。
    *
    * ## 为什么需要它
@@ -315,6 +324,8 @@ export interface SocketLike {
   writable: WritableStream<Uint8Array>
   /** 建连成功时 resolve；失败时 reject */
   readonly opened: Promise<unknown>
+  /** 对端异常断流或建连失败时 workerd 会异步 reject（Network connection lost.） */
+  readonly closed?: Promise<unknown>
   close(): Promise<void>
   /**
    * 把已建立的明文连接升级为 TLS（仅 `secureTransport: 'starttls'` 时可用）。
@@ -365,6 +376,8 @@ async function connectWithTimeout(
       ? { secureTransport, ...(expectedServerHostname ? { expectedServerHostname } : {}) }
       : undefined
   ) as unknown as SocketLike
+  // 捕获 workerd 在 TCP RST / 建连失败时异步拒绝的 socket.closed，避免未捕获 Network connection lost.
+  void socket.closed?.catch(() => undefined)
 
   /**
    * 单阶段超时。
@@ -403,6 +416,7 @@ async function connectWithTimeout(
         expectedServerHostname ? { expectedServerHostname } : undefined
       )
       if (!secure) throw new Error('当前运行时不支持 startTls')
+      void secure.closed?.catch(() => undefined)
       await withTimeout(secure.opened, 'TLS 握手')
       return secure
     }
@@ -421,6 +435,22 @@ async function connectWithTimeout(
   }
 }
 
+/**
+ * 安全关闭底层 TCP Socket，绝不产生未捕获 Promise 拒绝。
+ *
+ * `cloudflare:sockets` 的 `socket.close()` 返回 `Promise<void>`，
+ * 当对端 TCP RST、边缘断流或连接尚未完成时该 Promise 会异步 reject
+ *（典型报文 `Network connection lost.`）。此前写 `void socket.close()`
+ * 且丢弃返回值，导致外层 `Promise.resolve(close()).catch(...)` 根本捕不到。
+ */
+function safeCloseSocket(socket: { close(): Promise<void> | void }): Promise<void> {
+  try {
+    return Promise.resolve(socket.close()).catch(() => undefined)
+  } catch {
+    return Promise.resolve()
+  }
+}
+
 /** 直连（含 NAT64 兜底） */
 async function dialDirect(options: DialOptions): Promise<DialResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
@@ -434,13 +464,7 @@ async function dialDirect(options: DialOptions): Promise<DialResult> {
       writable: socket.writable,
       via: 'direct',
       endpoint: `${options.hostname}:${options.port}`,
-      close: () => {
-        try {
-          void socket.close()
-        } catch {
-          /* 已关闭 */
-        }
-      },
+      close: () => safeCloseSocket(socket),
     }
   } catch (err) {
     if (options.nat64 && isIpv4(options.hostname)) {
@@ -452,13 +476,7 @@ async function dialDirect(options: DialOptions): Promise<DialResult> {
           writable: socket.writable,
           via: 'nat64',
           endpoint: `${synthesized}:${options.port}`,
-      close: () => {
-        try {
-          void socket.close()
-        } catch {
-          /* 已关闭 */
-        }
-      },
+          close: () => safeCloseSocket(socket),
         }
       }
     }
@@ -515,13 +533,7 @@ async function dialViaProxy(
       writable: socket.writable,
       via: 'direct',
       endpoint: `${proxy.host}:${proxy.port}`,
-      close: () => {
-        try {
-          void socket.close()
-        } catch {
-          /* 已关闭 */
-        }
-      },
+      close: () => safeCloseSocket(socket),
     }
   }
 
@@ -560,11 +572,7 @@ async function dialViaProxy(
     Math.max(0, Math.min(timeoutMs, budgetLeft()))
   )
   if (handshakeNow <= 0) {
-    try {
-      void socket.close()
-    } catch {
-      /* 已关闭 */
-    }
+    void safeCloseSocket(socket)
     throw new DialBudgetError(`拨号预算已用尽：${proxy.host}:${proxy.port}`)
   }
   try {
@@ -582,13 +590,7 @@ async function dialViaProxy(
         writable: socket.writable,
         via: proxy.kind,
         endpoint: `${proxy.host}:${proxy.port}`,
-      close: () => {
-        try {
-          void socket.close()
-        } catch {
-          /* 已关闭 */
-        }
-      },
+        close: () => safeCloseSocket(socket),
       }
     }
     const readable = await socks5Connect(socket.readable, socket.writable, options.hostname, options.port, {
@@ -601,13 +603,7 @@ async function dialViaProxy(
       writable: socket.writable,
       via: 'socks5',
       endpoint: `${proxy.host}:${proxy.port}`,
-      close: () => {
-        try {
-          void socket.close()
-        } catch {
-          /* 已关闭 */
-        }
-      },
+      close: () => safeCloseSocket(socket),
     }
   } catch (err) {
     try {
@@ -651,6 +647,72 @@ async function dialViaProxy(
  * 导出仅为便于测试与上层复用；**不要在下层代码里另定义一份**（会漂移）。
  */
 export const MAX_SIMULTANEOUS_CONNECTS = 6
+
+/**
+ * 主直连 / 优选组的并发宽度与错峰启动间隔（Happy Eyeballs 思想）。
+ *
+ * 正常目标的第 1 路候选（域名直连或首个优选 IP）在 15~80ms 内即可建连成功；
+ * 上来就并行打满 6 路会白白多开 5 条 workerd TCP Socket 与 5 次 `socket.close()`
+ * 清理成本（占 Free 计划 10ms CPU 预算的大头，且落败连接无法真正 abort）。
+ *
+ * 改为「第 1 路先发 → 150ms 未决再错峰补发 → 一旦快速失败立即拉满宽度 3」：
+ *   - 正常直连场景：只建 1 条 Socket，0 条败者连接；
+ *   - 慢/抖动场景：150ms 后补发第 2 路、300ms 后补发第 3 路，尾延迟仍受控；
+ *   - 快速失败场景（RST / 坏 IP）：立即展开宽度 3 滑动窗口，不丢任何候选。
+ * 反代兜底池（`tryRelayWithWindow`）仍保留 `MAX_SIMULTANEOUS_CONNECTS = 6` 的宽度。
+ */
+export const DIRECT_CONCURRENT_WIDTH = 3
+export const DIRECT_STAGGER_MS = 150
+
+/**
+ * Isolate 级 CF 网段 TCP Loop 短路记忆。
+ *
+ * 同一域名经 DoH 解析全为 CF 网段、且此前实测域名直连触发运行时 `blocked`
+ *（`TCP Loop detected` / `cannot connect to the specified address`）后，
+ * 在 TTL（5 分钟）内跳过必败的域名直连尝试，直接走反代兜底。
+ * 仅存纯时间戳，不跨请求共享任何 I/O 对象。
+ */
+const CF_LOOP_CACHE = new Map<string, number>()
+const CF_LOOP_TTL_MS = 5 * 60_000
+const CF_LOOP_MAX = 256
+const CF_LOOP_PRUNE_INTERVAL_MS = 30_000
+let lastCfLoopPruneAt = 0
+
+function recordCfLoopHost(hostname: string): void {
+  const key = hostname.trim().toLowerCase()
+  if (!key) return
+  const now = Date.now()
+  if (CF_LOOP_CACHE.size >= CF_LOOP_MAX || now - lastCfLoopPruneAt >= CF_LOOP_PRUNE_INTERVAL_MS) {
+    lastCfLoopPruneAt = now
+    for (const [k, at] of CF_LOOP_CACHE) {
+      if (now - at >= CF_LOOP_TTL_MS) CF_LOOP_CACHE.delete(k)
+    }
+  }
+  while (CF_LOOP_CACHE.size >= CF_LOOP_MAX) {
+    const oldest = CF_LOOP_CACHE.keys().next().value
+    if (oldest === undefined) break
+    CF_LOOP_CACHE.delete(oldest)
+  }
+  CF_LOOP_CACHE.set(key, now)
+}
+
+function isCfLoopHost(hostname: string): boolean {
+  const key = hostname.trim().toLowerCase()
+  if (!key) return false
+  const at = CF_LOOP_CACHE.get(key)
+  if (at === undefined) return false
+  if (Date.now() - at >= CF_LOOP_TTL_MS) {
+    CF_LOOP_CACHE.delete(key)
+    return false
+  }
+  return true
+}
+
+/** 清空 CF TCP Loop 短路记忆（测试用） */
+export function clearCfLoopCache(): void {
+  CF_LOOP_CACHE.clear()
+  lastCfLoopPruneAt = 0
+}
 
 /**
  * 反代入口的连接超时（ms）。
@@ -757,7 +819,8 @@ function summarizeErrors(errors: readonly unknown[]): string {
  */
 function raceWindow(
   attempts: ReadonlyArray<() => Promise<DialResult>>,
-  width: number
+  width: number,
+  staggerMs = 0
 ): Promise<DialResult> {
   if (attempts.length === 0) return Promise.reject(new Error('没有可用的出站拨号方式'))
 
@@ -765,7 +828,15 @@ function raceWindow(
     let next = 0
     let inFlight = 0
     let settled = false
+    let staggerTimer: ReturnType<typeof setTimeout> | null = null
     const errors: unknown[] = []
+
+    const clearStagger = (): void => {
+      if (staggerTimer !== null) {
+        clearTimeout(staggerTimer)
+        staggerTimer = null
+      }
+    }
 
     /** 落败/迟到的连接整条关掉（只关 writable 不够，见 §1.31 注释） */
     const closeLoser = (result: DialResult): void => {
@@ -777,68 +848,69 @@ function raceWindow(
       }
     }
 
-    const launch = (): void => {
-      if (settled) return
-      while (inFlight < width && next < attempts.length) {
-        const attempt = attempts[next++]!
-        inFlight++
-        attempt().then(
-          (result) => {
-            inFlight--
-            if (settled) {
-              closeLoser(result)
-              return
-            }
-            settled = true
-            resolve(result)
-          },
-          (err) => {
-            inFlight--
-            errors.push(err)
-            if (settled) return
-            // 失败即补发，不用等整批的其它候选
-            launch()
-            if (next >= attempts.length && inFlight === 0) {
-              settled = true
-              reject(
-                new Error(`全部 ${attempts.length} 个候选均失败：${summarizeErrors(errors)}`)
-              )
-            }
+    const launchOne = (): boolean => {
+      if (settled || inFlight >= width || next >= attempts.length) return false
+      const attempt = attempts[next++]!
+      inFlight++
+      attempt().then(
+        (result) => {
+          inFlight--
+          if (settled) {
+            closeLoser(result)
+            return
           }
-        )
+          settled = true
+          clearStagger()
+          resolve(result)
+        },
+        (err) => {
+          inFlight--
+          errors.push(err)
+          if (settled) return
+          // 一旦出现失败，取消错峰等待并立即补足并发窗口，避免队头阻塞
+          clearStagger()
+          launchFill()
+          if (next >= attempts.length && inFlight === 0) {
+            settled = true
+            clearStagger()
+            reject(
+              new Error(`全部 ${attempts.length} 个候选均失败：${summarizeErrors(errors)}`)
+            )
+          }
+        }
+      )
+      return true
+    }
+
+    const launchFill = (): void => {
+      while (launchOne()) {
+        /* 填满滑动窗口 */
       }
     }
-    launch()
+
+    const scheduleStagger = (): void => {
+      if (staggerMs <= 0 || settled || staggerTimer !== null) return
+      if (inFlight >= width || next >= attempts.length) return
+      staggerTimer = setTimeout(() => {
+        staggerTimer = null
+        if (launchOne()) scheduleStagger()
+      }, staggerMs)
+    }
+
+    if (staggerMs > 0) {
+      launchOne()
+      scheduleStagger()
+    } else {
+      launchFill()
+    }
   })
 }
 
-/**
- * 并发竞速：多个候选按**滑动窗口**拨号，取最先成功者。
- *
- * ## 窗口语义（不是截断候选）
- *
- * `concurrent` 为 true 且候选多于一个时，用 `raceWindow` 保持最多
- * `MAX_SIMULTANEOUS_CONNECTS`(6) 个候选在飞：任一候选失败就立即补发下一个
- * 未试候选；任一批有人成功就立刻返回。旧实现是「屏障批次」——本批 6 个
- * 全部 settle 才发下一批，批内 1 个慢候选就能拖住整批（见 raceWindow 注释）。
- *
- * ⚠️ 语义上**所有候选都会被尝试**，只是同时在飞的宽度受限。
- * 绝不能改成「只取前 6 个」—— 那会直接丢掉候选与失败证据：
- * 反代入口质量参差（同一域名下有的通有的不通），少试几个候选
- * 会让命中概率从 90%+ 掉到 40%，而且诊断里看不到后面的候选为什么没试。
- *
- * ⚠️ `concurrent === false` 或只有一个候选时**保持原有顺序语义**，
- * 不做窗口化 —— 顺序模式本来就是「一次一个」，
- * 再套窗口只会改变既有行为而没有任何收益。
- *
- * ## 全部失败时的错误
- *
- * 聚合全部失败原因（会进 `/__diag` 与 close reason），
- * 不能只丢一个空错误：这是排查「为什么连不上」的唯一线索。
- */
 async function raceDial(
   attempts: Array<() => Promise<DialResult>>,
-  concurrent: boolean
+  concurrent: boolean,
+  width = MAX_SIMULTANEOUS_CONNECTS,
+  staggerMs = 0
 ): Promise<DialResult> {
   if (attempts.length === 0) throw new Error('没有可用的出站拨号方式')
 
@@ -855,14 +927,13 @@ async function raceDial(
     throw lastError
   }
 
-  // 滑动窗口：任时候选 settle 立即补发下一个，全程 ≤6 在飞。
-  // 旧实现按固定步长切片、一批全失败才发下一批，队头阻塞见 raceWindow 注释。
+  // 滑动窗口：任时候选 settle 立即补发下一个，全程 ≤width 在飞。
   try {
-    return await raceWindow(attempts, MAX_SIMULTANEOUS_CONNECTS)
+    return await raceWindow(attempts, width, staggerMs)
   } catch (err) {
     // 聚合失败原因（会进 /__diag 与 close reason，排查「为什么连不上」的唯一线索）
     throw new Error(
-      `全部 ${attempts.length} 个候选均失败（滑动窗口，最多 ${MAX_SIMULTANEOUS_CONNECTS} 个并发）：\n` +
+      `全部 ${attempts.length} 个候选均失败（滑动窗口，最多 ${width} 个并发）：\n` +
         errorMessage(err),
       { cause: err }
     )
@@ -875,9 +946,9 @@ async function raceDial(
  * 解析失败返回原列表 —— 解析入口失败不该阻断出站。
  */
 async function collectRelay(
-  existing: Array<{ ip: string; port: number; label: string }>,
+  existing: RelayEndpoint[],
   pool: RelayPoolOptions
-): Promise<Array<{ ip: string; port: number; label: string }>> {
+): Promise<RelayEndpoint[]> {
   const out = [...existing]
   if (!pool) return out
   try {
@@ -895,19 +966,8 @@ async function collectRelay(
   return out
 }
 
-/**
- * 滑动窗口尝试全部反代入口。
- *
- * 反代入口质量参差（同一域名下有的通有的不通），所以不能只取少数几个：
- * 实测 53 个候选一次性并发 → 70%；只取前 8 个 → 40%。
- *
- * 旧实现自己按 RELAY_BATCH_SIZE 切片、批间串行（前一批全失败才发下一批），
- * 与 raceDial 的内部窗口形成双层屏障。现在一次把全部候选交给 raceDial，
- * 由 raceWindow 统一维持「≤6 在飞、失败即补发」，既覆盖全部入口、
- * 又不会被某个慢入口卡住整批。
- */
 async function tryRelayWithWindow(
-  relay: Array<{ ip: string; port: number; label: string }>,
+  relay: RelayEndpoint[],
   attemptOf: (candidate: RouteCandidate) => () => Promise<DialResult>,
   concurrent: boolean
 ): Promise<DialResult | null> {
@@ -963,9 +1023,15 @@ export async function dial(options: DialOptions): Promise<DialResult> {
     pinnedActive &&
     // pinned 候选在 buildRouteCandidates 中 source='optimized'，健康键须对齐 'optimized'（H-4）
     pinned.every((p) => isEndpointCooled(endpointKey('optimized', p.ip, p.port), Date.now()))
+  // Google 自有域名一律直连（见 `prefersDirectOutbound`）：不在 Cloudflare Anycast 网段且
+  // 严禁走反代兜底；在未显式要求查 TXT 优选库（skipTxt !== false）时跳过冗余 DoH 预解析，
+  // 直接交由 workerd 原生 C++ DNS 解析直连，省去单次 ~0.65ms CPU 与 1~4ms RTT（含 test delay 探测）。
+  const relayForbidden = prefersDirectOutbound(options.hostname)
+  const skipDohForDirectOnly = relayForbidden && (options.skipTxt ?? true)
+
   /** 是否成功解析出目标域名（用于判断「域名直连」是否值得优先） */
   let resolvedTarget = pinnedActive
-  if (options.resolvePreferred && (!pinnedActive || pinnedAllCooled)) {
+  if (options.resolvePreferred && !skipDohForDirectOnly && (!pinnedActive || pinnedAllCooled)) {
     try {
       // ⚠️ 两个关键约束（首包延迟治理，见 DOH_FAST_BUDGET_MS 注释）：
       //  1. 独立短预算：超时就放弃解析，直接用域名直连候选，不让整条
@@ -1032,11 +1098,13 @@ export async function dial(options: DialOptions): Promise<DialResult> {
   //   - 否则 → 完全不解析，等 primary 全失败后再分批解析（正常路径零开销）
   //
   // 反代与 CF 网段目标的竞速策略见下面注释。
-  // Google 自有域名一律直连（见 `prefersDirectOutbound`）：反代出口会让会话判定失败，
+  // Google 自有域名一律直连（relayForbidden 已在上方判定）：反代出口会让会话判定失败，
   // 连预解析备用都不要做，省掉一条与可用通路无关的 DoH。
-  const relayForbidden = prefersDirectOutbound(options.hostname)
-  let relay = relayForbidden ? [] : [...(options.relay ?? [])]
+  let relay: RelayEndpoint[] = relayForbidden ? [] : [...(options.relay ?? [])]
   const relayNeeded = !relayForbidden && (resolvedAllCf || targetIsCfIp)
+  // CF 网段目标（含主站、challenges.cloudflare.com、cdn.*）统一共用 CF 主出口键，
+  // 防止同一页面的不同 CF 域名落到不同反代出口 IP 导致 Turnstile / cf_clearance 反复校验失败。
+  const relayScopeKey = resolvedAllCf || targetIsCfIp ? CF_PRIMARY_RELAY_KEY : options.hostname
   if (relayNeeded && options.relayPool) {
     relay = await collectRelay(relay, { ...options.relayPool, deadline })
   }
@@ -1148,6 +1216,14 @@ export async function dial(options: DialOptions): Promise<DialResult> {
         recordEndpointFailure(healthKey, Date.now(), err instanceof TargetRejectedError)
       }
       const failure = classifyDialFailure(err, candidate.label)
+      if (
+        candidate.source === 'direct' &&
+        resolvedAllCf &&
+        !(err instanceof TargetBlockedError) &&
+        failure.kind === 'blocked'
+      ) {
+        recordCfLoopHost(options.hostname)
+      }
       options.onFailure?.(failure)
       throw err
     }
@@ -1270,7 +1346,12 @@ export async function dial(options: DialOptions): Promise<DialResult> {
       (c) => endpointKey(c.source, c.host, c.port),
       Date.now()
     )
-    return await raceDial(sorted.map(attemptOf), concurrent)
+    return await raceDial(
+      sorted.map(attemptOf),
+      concurrent,
+      DIRECT_CONCURRENT_WIDTH,
+      DIRECT_STAGGER_MS
+    )
   }
 
   /**
@@ -1299,6 +1380,7 @@ export async function dial(options: DialOptions): Promise<DialResult> {
           timeoutMs: PINNED_RELAY_CONNECT_TIMEOUT_MS,
         })()
         res.isRelay = true
+        res.relayScopeKey = options.hostname
         rememberRelaySuccess(options.hostname, p.ip, p.port)
         return res
       } catch {
@@ -1312,16 +1394,23 @@ export async function dial(options: DialOptions): Promise<DialResult> {
     }
     if (restRelay.length === 0) return null
 
-    // 「上次成功的入口」优先：哈希选路可能为这个域名选到一个对它无效的入口，
-    // 复用真正成功过的那个，升级后就不会「突然打不开」。
-    // 记忆的入口这次失败则走常规选路（health 已记录失败，冷却后自然换一个）。
-    const remembered = relaySuccessFor(options.hostname)
+    // 「上次成功的入口」优先：复用真正成功过的入口，CF 目标共享同一健康主出口。
+    // 若用户配置了自配反代池且池中存在未冷却的用户入口，则跳过历史遗留的内置记忆，确保用户池严格优先。
+    const now = Date.now()
+    const hasHealthyUserRelay = restRelay.some(
+      (r) => r.tier === 'user' && !isEndpointCooled(endpointKey('relay', r.ip, r.port), now)
+    )
+    const remembered = relaySuccessFor(relayScopeKey)
     if (remembered) {
       const rememberedKey = endpointKey('relay', remembered.ip, remembered.port)
-      const inPool = restRelay.some(
+      const matched = restRelay.find(
         (r) => r.ip === remembered.ip && r.port === remembered.port
       )
-      if (inPool && !isEndpointCooled(rememberedKey, Date.now())) {
+      const allowRemembered =
+        matched !== undefined &&
+        !isEndpointCooled(rememberedKey, now) &&
+        (!hasHealthyUserRelay || matched.tier === 'user')
+      if (allowRemembered) {
         try {
           const res = await attemptOf({
             source: 'relay',
@@ -1330,7 +1419,7 @@ export async function dial(options: DialOptions): Promise<DialResult> {
             label: `反代 ${remembered.ip}:${remembered.port}`,
           })()
           res.isRelay = true
-          rememberRelaySuccess(options.hostname, remembered.ip, remembered.port)
+          res.relayScopeKey = relayScopeKey
           return res
         } catch {
           /* 记忆失效 → 继续常规选路 */
@@ -1338,16 +1427,11 @@ export async function dial(options: DialOptions): Promise<DialResult> {
       }
     }
 
-    // 粘性首选：同一目标在全球任意 isolate 都落到同一个反代入口，
-    // 避免「竞速挑最快」让同一会话的请求从不同出口 IP 出去被目标站风控。
-    // 先单拨这一个；它失效才回退到全表滑动窗口（不丢冗余）。
-    //
-    // ⚠️ 用**哈希环**而不是「表内下标哈希」：动态清单由 CI 每天重排重选，
-    // 下标哈希会让清单每一次增删都让同一域名的出口整体漂移（见
-    // `orderRelayCandidatesFor` 的注释）。
-    const ring = orderRelayCandidatesFor(restRelay, options.hostname)
+    // 粘性首选：用户自配层严格优先于内置兜底层；CF 目标共用 CF_PRIMARY_RELAY_KEY 统一主出口。
+    // ⚠️ 不再仅凭 TCP 建连成功就抢先写 rememberRelaySuccess（待上层收到合法下行首包后由
+    // confirmRelaySuccess 确认），避免「TCP 可连但转发 CF 零下行/假活」的坏入口被锁死在成功记忆里。
+    const ring = orderRelayCandidatesFor(restRelay, relayScopeKey)
     let sticky = ring[0]!
-    const now = Date.now()
     // P2 #14：sticky 若在本 isolate 已连续失败并处于冷却，沿哈希环顺延到下一个未冷却入口
     if (isEndpointCooled(endpointKey('relay', sticky.ip, sticky.port), now)) {
       const alt = ring.find(
@@ -1363,7 +1447,7 @@ export async function dial(options: DialOptions): Promise<DialResult> {
         label: `反代 ${sticky.label}`,
       })()
       res.isRelay = true
-      rememberRelaySuccess(options.hostname, sticky.ip, sticky.port)
+      res.relayScopeKey = relayScopeKey
       return res
     } catch {
       // 兜底列表按健康做**稳定排序**：冷却中的排后，但不删任何候选
@@ -1376,8 +1460,9 @@ export async function dial(options: DialOptions): Promise<DialResult> {
       const res = await tryRelayWithWindow(rest, attemptOf, concurrent)
       if (res) {
         res.isRelay = true
+        res.relayScopeKey = relayScopeKey
         const entry = relayEntryFromEndpoint(res.endpoint)
-        if (entry) rememberRelaySuccess(options.hostname, entry.ip, entry.port)
+        if (entry) rememberRelaySuccess(relayScopeKey, entry.ip, entry.port)
       }
       return res
     }
@@ -1418,13 +1503,26 @@ export async function dial(options: DialOptions): Promise<DialResult> {
   // 按模式选路
   // ----------------------------------------------------------------
 
-  // 没有代理：走直连 / 优选 → 反代池 → 降权候选（原有路径）
+  // 没有代理：走直连 / 优选 → 反代池 → 降权候选
+  // 已知全 CF 网段且实测触发过 TCP Loop 的域名（TTL 5 分钟内）：跳过必败直连，优先走反代兜底
   if (!hasProxy) {
+    const skipDoomedCfDirect =
+      resolvedAllCf &&
+      !pinnedActive &&
+      !relayForbidden &&
+      directCandidates.every((c) => c.source === 'direct') &&
+      isCfLoopHost(options.hostname)
+    if (skipDoomedCfDirect) {
+      const viaRelay = await dialRelayFallback()
+      if (viaRelay) return viaRelay
+    }
     try {
       return await dialDirectGroup()
     } catch (err) {
-      const viaRelay = await dialRelayFallback()
-      if (viaRelay) return viaRelay
+      if (!skipDoomedCfDirect) {
+        const viaRelay = await dialRelayFallback()
+        if (viaRelay) return viaRelay
+      }
       const viaFallback = await dialFallback()
       if (viaFallback) return viaFallback
       throw err

@@ -199,7 +199,7 @@ export async function routeDataPlane(
     return null
   }
 
-  const runtime = await getCompiledDataPlane(env)
+  const runtime = await getCompiledDataPlane(env, ctx)
   const config = runtime.config
 
   // 出站诊断端点：自研数据面专有。
@@ -308,14 +308,14 @@ export async function routeDataPlane(
 
   const upgrade = request.headers.get('Upgrade')?.toLowerCase()
 
-  if (url.pathname === config.wsPath) {
+  if (config.enableWs !== false && url.pathname === config.wsPath) {
     if (upgrade !== 'websocket') {
       // 绝不向外暴露协议报错：明文 JSON（「该路径需要 WebSocket 升级」）
       // 是运行期最直接的代理指纹，爬虫一探就知道这里是代理入口。
       // 返回 null → 外层用 neutralPage(200) 伪装成普通静态站。
       return null
     }
-    return await handleWebSocket(request, 'vless', config, [...runtime.proxies], ctx)
+    return await handleWebSocket(request, 'vless', config, runtime.proxies, ctx)
   }
 
   if (config.enableTrojan && url.pathname === config.trojanPath) {
@@ -323,7 +323,7 @@ export async function routeDataPlane(
       // 同上：入站路径的非 WS 访问一律静默，不暴露任何协议信息。
       return null
     }
-    return await handleWebSocket(request, 'trojan', config, [...runtime.proxies], ctx)
+    return await handleWebSocket(request, 'trojan', config, runtime.proxies, ctx)
   }
 
   if (config.enableXhttp) {

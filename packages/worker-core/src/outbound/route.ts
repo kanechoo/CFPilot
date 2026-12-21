@@ -57,19 +57,6 @@ export const CF_OFFICIAL_IPV4_RANGES: ReadonlyArray<readonly [string, number]> =
 ]
 
 /**
- * 非官方公告、但本项目仍需降权的段。逐条注明来源，不静默保留。
- */
-const CF_IPV4_SUPPLEMENT: ReadonlyArray<readonly [string, number]> = [
-  ['104.28.0.0', 14], // 历史实测补充：覆盖 104.28 – 104.31 整块 ARIN 分配（原 104.31/15 漏掉 104.28–29，M-12）
-  ['192.0.0.0', 24], // IANA 特殊用途段，历史上被一并降权
-  ['192.0.2.0', 24], // TEST-NET-1（文档示例地址）
-  ['192.88.99.0', 24], // 已弃用的 6to4 任播段
-  ['199.27.128.0', 21], // 历史反代服务段
-  ['1.0.0.0', 24], // 自家 Anycast DNS：实测 connect() 被拒
-  ['1.1.1.0', 24], // 同上（架构规范里记录的 TCP Loop 结论）
-]
-
-/**
  * 公共 DNS 解析器地址 —— **不属于** Cloudflare 网段，不参与 CF 降权。
  *
  * 旧表把 `223.5.5.0/24` 注释成「也在 CF 网络内」，导致访问该解析器的
@@ -77,12 +64,6 @@ const CF_IPV4_SUPPLEMENT: ReadonlyArray<readonly [string, number]> = [
  */
 export const PUBLIC_DNS_IPV4_RANGES: ReadonlyArray<readonly [string, number]> = [
   ['223.5.5.0', 24], // 阿里公共 DNS
-]
-
-/** 判定用的完整表：官方段 + 本项目补充段 */
-const CF_IPV4_RANGES: ReadonlyArray<readonly [string, number]> = [
-  ...CF_OFFICIAL_IPV4_RANGES,
-  ...CF_IPV4_SUPPLEMENT,
 ]
 
 // ipv4ToInt 已收归 guard.ts 并导出（P2 #19：此前两个文件各有一份逐字重复的实现）
@@ -98,14 +79,36 @@ function compileCidrs(
   })
 }
 
-const CF_IPV4_MASKS = compileCidrs(CF_IPV4_RANGES)
-const PUBLIC_DNS_MASKS = compileCidrs(PUBLIC_DNS_IPV4_RANGES)
+let cfIpv4Masks: ReadonlyArray<readonly [number, number]> | null = null
+let publicDnsMasks: ReadonlyArray<readonly [number, number]> | null = null
+
+function getCfIpv4Masks(): ReadonlyArray<readonly [number, number]> {
+  if (cfIpv4Masks) return cfIpv4Masks
+  // 非官方公告、但本项目仍需降权的段（惰性编译，避免冷启动顶层同步解码与 CIDR 编译）
+  const supplement: ReadonlyArray<readonly [string, number]> = [
+    ['104.28.0.0', 14], // 历史实测补充：覆盖 104.28 – 104.31 整块 ARIN 分配（M-12）
+    ['192.0.0.0', 24], // IANA 特殊用途段，历史上被一并降权
+    ['192.0.2.0', 24], // TEST-NET-1（文档示例地址）
+    ['192.88.99.0', 24], // 已弃用的 6to4 任播段
+    ['199.27.128.0', 21], // 历史反代服务段
+    ['1.0.0.0', 24], // 自家 Anycast DNS：实测 connect() 被拒
+    ['1.1.1.0', 24], // 同上（架构规范里记录的 TCP Loop 结论）
+  ]
+  cfIpv4Masks = compileCidrs([...CF_OFFICIAL_IPV4_RANGES, ...supplement])
+  return cfIpv4Masks
+}
+
+function getPublicDnsMasks(): ReadonlyArray<readonly [number, number]> {
+  if (publicDnsMasks) return publicDnsMasks
+  publicDnsMasks = compileCidrs(PUBLIC_DNS_IPV4_RANGES)
+  return publicDnsMasks
+}
 
 /** 目标是不是公共 DNS 解析器地址（只做归类，不降权、不拦截） */
 export function isPublicDnsIpv4(ip: string): boolean {
   const value = ipv4ToInt(ip)
   if (value === null) return false
-  for (const [net, mask] of PUBLIC_DNS_MASKS) {
+  for (const [net, mask] of getPublicDnsMasks()) {
     if (((value & mask) >>> 0) === net) return true
   }
   return false
@@ -120,7 +123,7 @@ export function isPublicDnsIpv4(ip: string): boolean {
 export function isCloudflareIpv4(ip: string): boolean {
   const value = ipv4ToInt(ip)
   if (value === null) return false
-  for (const [net, mask] of CF_IPV4_MASKS) {
+  for (const [net, mask] of getCfIpv4Masks()) {
     // 位运算结果可能是有符号负数，两边统一转无符号再比较
     if (((value & mask) >>> 0) === net) return true
   }
@@ -180,7 +183,7 @@ export interface RouteInput {
   /** 优选 IP 列表（已解析成 IP，按优先级排列） */
   optimizedIps?: Array<{ ip: string; port: number }>
   /** 代理池 */
-  proxies?: Array<{
+  proxies?: ReadonlyArray<{
     host: string
     port: number
     kind: ProxyKind

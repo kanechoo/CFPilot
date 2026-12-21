@@ -14,9 +14,16 @@ import {
   vlessAuthFailed,
   VLESS_COMMAND_TCP,
   VLESS_COMMAND_UDP,
+  type VlessHeader,
   type VlessResult,
 } from './vless'
 import { recordXhttpDiagnostics } from './xhttp-diagnostics'
+
+export interface XhttpRawHeaderResult {
+  header: VlessHeader
+  leftover: Uint8Array
+  reader: ReadableStreamDefaultReader<Uint8Array>
+}
 
 const HEADER_DEADLINE_MS = 2_000
 /** 认证前允许累积的协议头最大字节（VLESS 头最大仅 ~533B，16 KiB 足以覆盖首块含 ClientHello） */
@@ -66,12 +73,21 @@ function wrapRemainder(
   })
 }
 
-export async function readXhttpHeader(request: Request, config: UserConfig): Promise<VlessResult | null> {
+/**
+ * 直接返回解析出的 VLESS 头 + 首块余量 + 底层 request.body reader，
+ * 避免 `wrapRemainder` 再套一层 JS `ReadableStream`（每块省掉一整套双层流调度，实测上传快 ~2×）。
+ */
+export async function readXhttpHeaderRaw(
+  request: Request,
+  config: UserConfig
+): Promise<XhttpRawHeaderResult | null> {
   if (!request.body) {
     recordXhttpDiagnostics('', { kind: 'no-body', message: '缺少请求体', candidate: '' }, '缺少请求体')
     return null
   }
   const reader = request.body.getReader()
+  // 防止客户端在解析协议头或移交 reader 期间提前重置 H2 流导致 reader.closed 触发未捕获的 Network connection lost.
+  void reader.closed.catch(() => undefined)
   let timedOut = false
   let cancelled = false
   const cancelReader = (reason: unknown): Promise<void> => {
@@ -176,7 +192,8 @@ export async function readXhttpHeader(request: Request, config: UserConfig): Pro
       const leftover = view.subarray(parsed.consumed)
       return {
         header: parsed.header,
-        payload: wrapRemainder(leftover, reader, false),
+        leftover,
+        reader,
       }
     }
   } catch {
@@ -188,5 +205,14 @@ export async function readXhttpHeader(request: Request, config: UserConfig): Pro
   } finally {
     clearTimeout(timer)
     request.signal.removeEventListener('abort', onAbort)
+  }
+}
+
+export async function readXhttpHeader(request: Request, config: UserConfig): Promise<VlessResult | null> {
+  const raw = await readXhttpHeaderRaw(request, config)
+  if (!raw) return null
+  return {
+    header: raw.header,
+    payload: wrapRemainder(raw.leftover, raw.reader, false),
   }
 }

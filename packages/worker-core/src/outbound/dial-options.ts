@@ -37,7 +37,7 @@ export interface DialTarget {
 export function buildDialOptions(
   config: UserConfig,
   target: DialTarget,
-  proxies: ProxyEndpoint[],
+  proxies: readonly ProxyEndpoint[],
   extra: Partial<DialOptions> = {}
 ): DialOptions {
   const hostPolicy = config.pinnedHosts

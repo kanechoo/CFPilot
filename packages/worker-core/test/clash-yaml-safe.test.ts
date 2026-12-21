@@ -46,6 +46,7 @@ function makeConfig(over: Partial<UserConfig> = {}): UserConfig {
     subDomain: '', subProtocol: 'both', subTransport: 'ws',
     clientFingerprint: 'chrome',
     ech: false, echHost: 'cloudflare-ech.com', echDns: '',
+    subUdp: true,
     tlsFragment: false, tlsFragmentSize: '10-20', tlsFragmentDelay: '10-20',
     subToken: 'legacy',
     subTokenTtlDays: 0,

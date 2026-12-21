@@ -253,7 +253,7 @@ function getOrCreateSession(
     window: new SeqRingWindow(xhttpLedger, PACKET_MAX_BUFFERED),
     pumpStarted: false,
     signalResolve: null,
-    traffic: new TrafficMeter(trafficLimitBytes),
+    traffic: TrafficMeter.forDataBudget(trafficLimitBytes / (1024 * 1024)),
     downlinkStarted: false,
     closed: false,
     targetLabel: '',

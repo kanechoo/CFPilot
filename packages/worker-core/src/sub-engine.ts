@@ -1310,7 +1310,7 @@ export const SUB_VARIANT_LABELS: Readonly<Record<SubVariant, string>> = {
  */
 export function resolveSubVariants(
   raw: string | undefined,
-  config: Pick<UserConfig, 'enableTrojan' | 'enableXhttp'>,
+  config: Pick<UserConfig, 'enableTrojan' | 'enableXhttp'> & Pick<Partial<UserConfig>, 'enableWs'>,
   /**
    * 该订阅格式**支持的**形态。
    * 新版 mihomo（1.19+）已支持 XHTTP，Clash 传 CLASH_VARIANTS（含 xhttp）；
@@ -1326,19 +1326,29 @@ export function resolveSubVariants(
 
   const picked = ALL_SUB_VARIANTS.filter((v) => wanted.includes(v))
 
-  // 依赖的入站没启用 → 剔除（否则节点必然连不上）
-  const usable = picked.filter((v) => {
-    if (!supported.includes(v)) return false
+  const isEnabled = (v: SubVariant): boolean => {
+    if (v === 'vless-ws') return config.enableWs !== false
     if (v === 'trojan') return config.enableTrojan !== false
     if (v === 'vless-xhttp') return config.enableXhttp !== false
     return true
-  })
+  }
+
+  // 依赖的入站没启用 → 剔除（否则节点必然连不上）
+  const usable = picked.filter((v) => supported.includes(v) && isEnabled(v))
 
   if (usable.length > 0) return usable
 
-  // 全被剔除 → 回落到该格式支持的**最通用**形态（保证订阅不为空）
-  const fallback = supported.includes('vless-ws') ? 'vless-ws' : supported[0]
-  return fallback ? [fallback] : ['vless-ws']
+  // 全被剔除 → 优先回落到当前已启用且格式支持的形态（XHTTP 优先，其次 WS / Trojan）
+  const enabledSupported = supported.filter(isEnabled)
+  if (enabledSupported.length > 0) {
+    return [enabledSupported.includes('vless-xhttp') ? 'vless-xhttp' : enabledSupported[0]!]
+  }
+  const fallback = supported.includes('vless-xhttp')
+    ? 'vless-xhttp'
+    : supported.includes('vless-ws')
+      ? 'vless-ws'
+      : supported[0]
+  return fallback ? [fallback] : ['vless-xhttp']
 }
 
 /**
@@ -1654,6 +1664,12 @@ export function vlessUri(
     const extra = buildXhttpExtraJson(ctx.config, mode)
     if (extra) params.set('extra', extra)
   }
+  // XTLS / Xray-core 的 VLESS 分享链接规范无独立 UDP 开关（Xray 出站原生支持 UDP）；
+  // 附加 udp=1 用于 Shadowrocket / Loon 等分享链接客户端显式开启节点 UDP 转发，
+  // v2rayN / v2rayNG / mihomo 解析时会安全忽略该参数。
+  if (ctx.config.subUdp === true) {
+    params.set('udp', '1')
+  }
   const name = encodeURIComponent(label ?? nodeLabel(entry, 'vless', Math.max(0, ctx.nodes.indexOf(entry))))
   // 协议名运行时拼接：产物里不留完整的协议 URI 特征串（部署期静态特征查杀）
   const scheme = ['vle', 'ss'].join('')
@@ -1668,6 +1684,10 @@ export function trojanUri(entry: NodeEntry, ctx: RenderContext, label?: string):
   params.set('type', 'ws')
   params.set('host', ctx.domain)
   params.set('path', ctx.config.trojanPath)
+  // 同 vlessUri：Xray Trojan 出站原生支持 UDP；附加 udp=1 兼容 Shadowrocket / Loon 等客户端。
+  if (ctx.config.subUdp === true) {
+    params.set('udp', '1')
+  }
   const name = encodeURIComponent(label ?? nodeLabel(entry, 'trojan', Math.max(0, ctx.nodes.indexOf(entry))))
   const scheme = ['tro', 'jan'].join('')
   return `${scheme}://${encodeURIComponent(ctx.config.trojanPassword)}@${hostForUri(entry.ip)}:${entry.port}?${params.toString()}${echParam(ctx)}#${name}`
@@ -1736,6 +1756,9 @@ export function renderClash(ctx: RenderContext): string {
   const useEch = ctx.config.ech
   const echHost = echHostName(ctx.config.echHost)
   const echDns = echDohUrl(ctx.config.echDns)
+  // Clash / mihomo 省略 udp 字段时默认 false（UDP 流量不会走节点而落到 DIRECT）；
+  // 这里按 subUdp 显式下发 udp: true / udp: false。
+  const udpLine = ctx.config.subUdp === true ? '    udp: true' : '    udp: false'
 
   /** ECH 节点块（mihomo 的 `ech-opts` 语法）。 */
   const echLines = (): string[] => {
@@ -1787,6 +1810,7 @@ export function renderClash(ctx: RenderContext): string {
               `    uuid: ${ctx.config.uuid}`,
               `    server: ${entry.ip}`,
               `    port: ${port}`,
+              udpLine,
               `    network: ws`,
               `    tls: true`,
               `    servername: ${ctx.domain}`,
@@ -1849,6 +1873,7 @@ export function renderClash(ctx: RenderContext): string {
               `    uuid: ${ctx.config.uuid}`,
               `    server: ${entry.ip}`,
               `    port: ${port}`,
+              udpLine,
               `    network: xhttp`,
               `    tls: true`,
               `    servername: ${ctx.domain}`,
@@ -1870,6 +1895,7 @@ export function renderClash(ctx: RenderContext): string {
               `    password: ${yamlQuote(ctx.config.trojanPassword)}`,
               `    server: ${entry.ip}`,
               `    port: ${port}`,
+              udpLine,
               `    network: ws`,
               `    tls: true`,
               `    sni: ${ctx.domain}`,
@@ -2049,6 +2075,13 @@ export function renderSingbox(ctx: RenderContext): string {
   const wantVless = variants.some((v) => v === 'vless-ws')
   const wantTrojan = variants.includes('trojan')
   /**
+   * sing-box 节点 UDP 适配（无 `udp` 布尔字段，严格解码写 `udp: true` 会拒整份配置）：
+   *   - 开启（默认）：省略 `network`（即允许 TCP + UDP），并对 VLESS 显式下发
+   *     `packet_encoding: "xudp"`（1.3~1.14 全版本合法）；Trojan 原生支持 UDP 且无此字段。
+   *   - 关闭：对 VLESS 与 Trojan 均下发 `network: "tcp"`（单字符串枚举，禁用 UDP）。
+   */
+  const useUdp = ctx.config.subUdp === true
+  /**
    * ⚠️ **sing-box 订阅刻意不下发 ECH**（2026-11-27 实测，三个理由都要成立才敢发）：
    *
    * 1. `tls.ech.query_server_name` 是 sing-box **1.13** 才加的字段，而 sing-box 是
@@ -2107,6 +2140,7 @@ export function renderSingbox(ctx: RenderContext): string {
             server: entry.ip,
             server_port: port,
             uuid: ctx.config.uuid,
+            ...(useUdp ? { packet_encoding: 'xudp' } : { network: 'tcp' }),
             tls: tlsField(),
             transport: { type: 'ws', path: ctx.config.wsPath, headers: { Host: ctx.domain } },
           })
@@ -2120,6 +2154,7 @@ export function renderSingbox(ctx: RenderContext): string {
             server: entry.ip,
             server_port: port,
             password: ctx.config.trojanPassword,
+            ...(useUdp ? {} : { network: 'tcp' }),
             tls: tlsField(),
             transport: { type: 'ws', path: ctx.config.trojanPath, headers: { Host: ctx.domain } },
           })
@@ -2211,10 +2246,12 @@ function surgeProxy(
   const path = rawPath && rawPath.startsWith('/') ? rawPath : `/${rawPath || ''}`
   const ws = `ws=true, ws-path=${surgeParamValue(path)}` +
     (ctx.domain ? `, sni=${surgeParamValue(ctx.domain)}, ws-headers=${surgeParamValue(`Host:${ctx.domain}`)}` : '')
+  // Surge 默认关闭节点 UDP 转发，开启时显式附加 udp-relay=true
+  const udp = ctx.config.subUdp === true ? ', udp-relay=true' : ''
   // Trojan 始终走 TLS，不需要 tls=true；sni 才是证书校验名。
   return variant === 'trojan'
-    ? `${name} = trojan, ${host}, ${port}, password=${surgeParamValue(ctx.config.trojanPassword)}, ${ws}`
-    : `${name} = vless, ${host}, ${port}, username=${surgeParamValue(ctx.config.uuid)}, ${ws}, tls=true`
+    ? `${name} = trojan, ${host}, ${port}, password=${surgeParamValue(ctx.config.trojanPassword)}, ${ws}${udp}`
+    : `${name} = vless, ${host}, ${port}, username=${surgeParamValue(ctx.config.uuid)}, ${ws}, tls=true${udp}`
 }
 
 /**

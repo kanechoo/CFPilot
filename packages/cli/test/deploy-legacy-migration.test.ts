@@ -13,20 +13,24 @@ import { describe, expect, it } from 'vitest'
 import { migrateLegacyResourceDefaults } from '../src/deploy/pages-deploy'
 
 describe('旧默认资源值迁移', () => {
-  it('恰好等于旧默认值时升级为新默认值', () => {
+  it('恰好等于旧默认值时升级为新默认值（0 或 512 → 64）', () => {
     const { config, applied } = migrateLegacyResourceDefaults({
       uuid: 'keep-me',
       dataBudgetMB: 0,
       relayRedialMax: 4,
     })
-    expect(config.dataBudgetMB).toBe(512)
+    expect(config.dataBudgetMB).toBe(64)
     expect(config.relayRedialMax).toBe(2)
     // 其余字段原样保留（部署只覆盖凭据，这里也只动资源项）
     expect(config.uuid).toBe('keep-me')
     expect(applied).toEqual([
-      { field: 'dataBudgetMB', from: 0, to: 512 },
+      { field: 'dataBudgetMB', from: 0, to: 64 },
       { field: 'relayRedialMax', from: 4, to: 2 },
     ])
+
+    const from512 = migrateLegacyResourceDefaults({ dataBudgetMB: 512 })
+    expect(from512.config.dataBudgetMB).toBe(64)
+    expect(from512.applied).toEqual([{ field: 'dataBudgetMB', from: 512, to: 64 }])
   })
 
   it('键不存在时不动（让内核新默认生效，写进去反而把默认钉死）', () => {
@@ -61,7 +65,7 @@ describe('旧默认资源值迁移', () => {
       dataBudgetMB: '0',
       relayRedialMax: '4',
     })
-    expect(config.dataBudgetMB).toBe(512)
+    expect(config.dataBudgetMB).toBe(64)
     expect(config.relayRedialMax).toBe(2)
     expect(applied).toHaveLength(2)
   })

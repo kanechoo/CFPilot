@@ -22,6 +22,7 @@ import {
 import { handleEdgeProbe } from '../probe'
 import { peekSubSecret, verifySubToken } from '../sub-token'
 import { timingSafeEqual } from '../util'
+import { resolvePanelPath } from '../auth'
 import { getPanelHtml } from '../ui/panel'
 import { jsonError } from '../ui/neutral'
 import { getStore, getConfig, getAuth, invalidateConfig, resolveFormat, resolveFormatByUserAgent, normalizeNodeDomain } from './shared'
@@ -200,22 +201,6 @@ async function handleSubscription(
   })
 }
 
-/** 常见静态资源扩展名 —— 面板路径永远不带扩展名 */
-const STATIC_ASSET = /\.(?:ico|png|jpe?g|gif|svg|webp|avif|css|js|mjs|map|txt|xml|json|webmanifest|woff2?|ttf|eot)$/i
-
-/**
- * 本地粗判「这条路径有没有可能是面板页」。
- *
- * 只做**黑名单**：`/`、带文件扩展名的静态资源（`/favicon.ico`、`/robots.txt`、
- * `/xxx.js` 等）一定不是面板页。绝不能反过来写成「必须以 PANEL_PATH 开头」的
- * 白名单 —— `PANEL_PATH` 可由用户自定义，白名单一旦与实际配置不一致
- * 就会把面板本身打成 404。
- */
-function mayBePanelPage(pathname: string): boolean {
-  if (pathname === '/' || pathname === '') return false
-  return !STATIC_ASSET.test(pathname)
-}
-
 /**
  * 处理控制面请求；不匹配时返回 null（交给上层兜底或数据面）。
  */
@@ -262,14 +247,17 @@ export async function routeControlPlane(
     return await handleSubscription(request, url, store, env)
   }
 
-  // 明显不像面板页的路径直接放弃，**不调用 getAuth**：
-  // `getAuth` 会读 KV（首次引导还会写），而 `/`、`/favicon.ico`、`/robots.txt`
-  // 以及各种爬虫探测路径都会打到这里，无谓消耗 KV 读配额与 CPU。
-  if (!mayBePanelPage(url.pathname)) return null
-
-  // 面板页面
-  const auth = await getAuth(store, env)
-  if (url.pathname === auth.panelPath || url.pathname === `${auth.panelPath}/`) {
+  // 面板页面：PANEL_PATH 仅由环境变量决定（默认 /），直接匹配无需读取 KV。
+  // 静态资源（/favicon.ico、/robots.txt 等）与无关路径自然不匹配、返回 null（中性页），
+  // 零 KV 读写；仅对普通 GET/HEAD 生效，避免拦截合并入口下的 WS 升级或 POST 流量。
+  const panelPath = resolvePanelPath(env.PANEL_PATH)
+  const isPanelMethod = request.method === 'GET' || request.method === 'HEAD'
+  const isWsUpgrade = request.headers.get('Upgrade')?.toLowerCase() === 'websocket'
+  if (
+    isPanelMethod &&
+    !isWsUpgrade &&
+    (url.pathname === panelPath || (panelPath !== '/' && url.pathname === `${panelPath}/`))
+  ) {
     return new Response(await getPanelHtml(), {
       status: 200,
       headers: {

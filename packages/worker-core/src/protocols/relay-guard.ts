@@ -44,18 +44,24 @@ export const RELAY_CAPABLE_PORTS: readonly number[] = [443, 80]
  * 因此对这类目标只走数据面自身的直连出口：页面与 `youtubei` 请求由同一边缘
  * 出口发出，会话才自洽；换出口是**比慢更糟的结果**。
  */
-const GOOGLE_OWNED_SUFFIXES: readonly string[] = [
-  'youtube.com',
-  'youtu.be',
-  'youtube-nocookie.com',
-  'googlevideo.com',
-  'ytimg.com',
-  'ggpht.com',
-  'googleapis.com',
-  'gstatic.com',
-  'google.com',
-  'googleusercontent.com',
-]
+let googleOwnedSuffixes: readonly string[] | null = null
+
+function getGoogleOwnedSuffixes(): readonly string[] {
+  if (googleOwnedSuffixes) return googleOwnedSuffixes
+  googleOwnedSuffixes = [
+    'youtube.com',
+    'youtu.be',
+    'youtube-nocookie.com',
+    'googlevideo.com',
+    'ytimg.com',
+    'ggpht.com',
+    'googleapis.com',
+    'gstatic.com',
+    'google.com',
+    'googleusercontent.com',
+  ]
+  return googleOwnedSuffixes
+}
 
 /**
  * 目标是否属于「必须直连、禁止经反代出站」的域名。
@@ -66,7 +72,7 @@ const GOOGLE_OWNED_SUFFIXES: readonly string[] = [
 export function prefersDirectOutbound(hostname: string | undefined): boolean {
   const host = String(hostname ?? '').trim().toLowerCase().replace(/\.+$/, '')
   if (!host) return false
-  return GOOGLE_OWNED_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))
+  return getGoogleOwnedSuffixes().some((suffix) => host === suffix || host.endsWith(`.${suffix}`))
 }
 
 export interface RelayGuardInput {

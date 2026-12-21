@@ -41,6 +41,7 @@ import {
   deleteWorkersDataPlane,
   deployWorkersDataPlane,
   deployXhttpDoHostWorker,
+  findControlHostClash,
   findNodeHostClash,
   preflightWorkersDataPlane,
   workersBindings as buildWorkersBindings,
@@ -49,18 +50,22 @@ import {
   type DataPlaneMode,
 } from './workers-deploy'
 import {
+  checkPagesDomainBinding,
   DataHostError,
   describeDomainReadiness,
+  ensurePagesCnameRecord,
   ensurePagesDomainBinding,
   normalizeDataHost,
+  normalizePanelHost,
   pollDataDomainReady,
   resolveDataHostZone,
   type DomainReadiness,
 } from './domain'
-import { randomPanelPath, randomPassword, randomWorkerName, randomWsPath } from './utils'
+import { randomPassword, randomWorkerName, randomWsPath } from './utils'
 import {
   extractBuildVersion,
   loadBuiltinBundle,
+  loadBuiltinBundleWithPath,
   loadKernelBundle,
   loadKernelPin,
   normalizeKernelPin,
@@ -77,7 +82,7 @@ export interface PagesSplitDeployOptions {
   controlProject: string
   /** 数据面 Pages 项目名 */
   dataProject: string
-  /** 面板访问路径，如 /p-a1b2c3 */
+  /** 面板访问路径，如 / 或 /admin（留空默认 /） */
   panelPath: string
   /** 面板密码 */
   panelPassword: string
@@ -87,6 +92,8 @@ export interface PagesSplitDeployOptions {
   trojanPassword: string
   /** WS 路径（不含前导斜杠） */
   wsPath: string
+  /** 是否启用 VLESS WebSocket（默认 false：全新安装仅开启 XHTTP） */
+  enableWs?: boolean
   /** 是否启用 Trojan */
   enableTrojan: boolean
   /** 是否启用 XHTTP */
@@ -120,6 +127,13 @@ export interface PagesSplitDeployOptions {
    * 绑定成功后写进控制面 `DATA_HOST`，订阅里的节点 sni/host 用它。
    */
   dataHost?: string
+  /**
+   * 控制面自定义域名（可选，绑定到控制面 Pages 项目，如 `panel.example.com`）。
+   *
+   * 留空时沿用项目已有自定义域名，没有就用 `<controlProject>.pages.dev`。
+   * 指定时会校验 Zone 归属、防串号、绑定到控制面 Pages 项目、尽力补齐 Proxied CNAME 并轮询确认。
+   */
+  panelHost?: string
   /**
    * 域名生效确认的轮询预算（可选）。
    *
@@ -162,6 +176,12 @@ export interface PagesSplitDeployOptions {
   force?: boolean
   /** 本地产物的构建版本（用于版本比对；不传则不做版本跳过） */
   localBuild?: string
+  /**
+   * 是否允许联网拉取远程 GitHub Release 内核。
+   * 默认 false：始终直接使用本地 build 出的产物（packages/worker-core/dist 或 packages/cli/assets），
+   * 绝不偷偷下载上游源仓库的包覆盖本地修改。
+   */
+  useRemoteKernel?: boolean
   /** 部署完成后的等待与轮询配置 */
   wait?: { timeoutMs: number; intervalMs: number }
   /** 覆盖 API 地址（测试用；生产环境不要传） */
@@ -212,6 +232,8 @@ export interface PagesSplitDeployResult {
   phase?: 'ready' | 'domain-pending'
   /** 本次数据面节点域名（已绑定或待生效） */
   dataHost?: string
+  /** 本次控制面自定义域名（已绑定或待生效） */
+  panelHost?: string
   /** 本次数据面是否已启用 XHTTP Durable Object（XHTTP_HUB → EdgeSessionHub） */
   xhttpDo?: boolean
   /** Pages 模式下托管 EdgeSessionHub 的伴生 Worker 名（Workers 模式为空） */
@@ -650,7 +672,8 @@ export const LEGACY_RESOURCE_DEFAULTS: ReadonlyArray<{
   legacy: number
   next: number
 }> = [
-  { field: 'dataBudgetMB', legacy: 0, next: 512 },
+  { field: 'dataBudgetMB', legacy: 0, next: 64 },
+  { field: 'dataBudgetMB', legacy: 512, next: 64 },
   { field: 'relayRedialMax', legacy: 4, next: 2 },
 ]
 
@@ -706,7 +729,7 @@ async function writeEffectiveConfig(
     trojanPassword: string
     wsPath: string
   },
-  options: { enableTrojan: boolean; enableXhttp: boolean },
+  options: { enableWs?: boolean; enableTrojan: boolean; enableXhttp: boolean },
   warnings: string[],
   log: (m: string) => void
 ): Promise<void> {
@@ -756,8 +779,10 @@ async function writeEffectiveConfig(
     uuid: effective.uuid,
     trojanPassword: effective.trojanPassword,
     wsPath: effective.wsPath,
-    enableTrojan: options.enableTrojan,
-    enableXhttp: options.enableXhttp,
+    // 已有布尔开关以用户在面板保存的 KV 值为准；全新安装写入默认开关（仅 XHTTP 开启，WS/Trojan 关闭）。
+    enableWs: typeof migrated.config.enableWs === 'boolean' ? migrated.config.enableWs : (options.enableWs ?? false),
+    enableTrojan: typeof migrated.config.enableTrojan === 'boolean' ? migrated.config.enableTrojan : options.enableTrojan,
+    enableXhttp: typeof migrated.config.enableXhttp === 'boolean' ? migrated.config.enableXhttp : options.enableXhttp,
   }
 
   try {
@@ -868,7 +893,40 @@ async function resolveKernel(
     }
   }
 
-  // ---- 2. 远程优先，内置兜底 ----
+  // ---- 2. 默认直接使用本地构建产物（不联网拉取远程上游 Release）----
+  if (!options.useRemoteKernel) {
+    try {
+      const [controlLoaded, dataLoaded] = await Promise.all([
+        loadBuiltinBundleWithPath('control.js'),
+        loadBuiltinBundleWithPath('dataplane.js'),
+      ])
+      const build = extractBuildVersion(controlLoaded.code)
+      const source = `本地构建 ${VERSION}${build ? `（${build}）` : ''}`
+      log(`· 内核来源：${source}`)
+      log(`  · 控制面产物：${controlLoaded.path}`)
+      log(`  · 数据面产物：${dataLoaded.path}`)
+      return {
+        control: controlLoaded.code,
+        data: dataLoaded.code,
+        version: options.kernelVersion ?? VERSION,
+        build,
+        source,
+      }
+    } catch (err) {
+      warnings.push(
+        `本地内核产物加载失败：${err instanceof Error ? err.message : String(err)}`
+      )
+      return {
+        control: '',
+        data: '',
+        version: options.kernelVersion ?? '',
+        build: '',
+        source: '不可用',
+      }
+    }
+  }
+
+  // ---- 3. 显式要求远程内核（--remote-kernel）：远程优先，本地兜底 ----
   try {
     const bundle = await loadKernelBundle(VERSION, { log })
     log(`· 内核来源：${bundle.source}`)
@@ -880,8 +938,6 @@ async function resolveKernel(
       source: bundle.source,
     }
   } catch (err) {
-    // 内置产物也读不到 —— 部署无法继续，但**不抛错**，
-    // 由 deployWithBlockRetry 报「产物为空，跳过部署」。
     warnings.push(
       `内核产物加载失败：${err instanceof Error ? err.message : String(err)}`
     )
@@ -896,6 +952,22 @@ async function resolveKernel(
 }
 
 /**
+ * 规范化面板访问路径：
+ *   - 留空返回 `''`（由调用方按「首次默认 `/`、更新沿用原值」处理）；
+ *   - `'/'` 或 `'///'` 规范化为 `'/'`；
+ *   - 去掉前导重复斜杠与非根路径末尾斜杠，无前导斜杠时自动补齐（如 `p-abc` → `/p-abc`）。
+ *   - 含冒号或反斜杠时原样返回，交由 validateOptions 拦截（防止 MSYS Windows 路径混入）。
+ */
+export function normalizePanelPath(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim()
+  if (!trimmed) return ''
+  if (trimmed.includes(':') || trimmed.includes('\\')) return trimmed
+  if (/^\/+$/.test(trimmed)) return '/'
+  const stripped = trimmed.replace(/^\/+/, '').replace(/\/+$/, '')
+  return stripped ? `/${stripped}` : '/'
+}
+
+/**
  * 校验部署参数。
  *
  * 重点是路径类参数：MSYS / Git-Bash 会把以 `/` 开头的命令行参数
@@ -906,20 +978,33 @@ async function resolveKernel(
 function validateOptions(options: PagesSplitDeployOptions): string[] {
   const problems: string[] = []
 
-  const checkPath = (label: string, value: string): void => {
+  const checkWsPath = (label: string, value: string): void => {
     if (!value) return
     // 合法路径：单个前导斜杠 + 小写字母数字连字符，不含空格与冒号
     if (!/^\/[a-z0-9][a-z0-9-]{0,63}$/.test(value)) {
       problems.push(
         `${label} 含非法字符：${JSON.stringify(value)}。` +
           '若在 Git-Bash / MSYS 下传参，/ 开头的参数会被转换成 Windows 路径，' +
-          '请改用 --panel-path=p-abc 形式，或设置 MSYS_NO_PATHCONV=1。'
+          '请改用 --ws-path=/w-abc 或设置 MSYS_NO_PATHCONV=1。'
       )
     }
   }
 
-  checkPath('PANEL_PATH', options.panelPath)
-  checkPath('WS 路径', options.wsPath)
+  const checkPanelPath = (value: string): void => {
+    if (!value || !value.trim()) return
+    const norm = normalizePanelPath(value)
+    if (norm === '/') return
+    if (!/^\/[a-z0-9][a-z0-9-]{0,63}$/.test(norm)) {
+      problems.push(
+        `PANEL_PATH 含非法字符：${JSON.stringify(value)}。` +
+          '可填 /（默认根路径）或单段小写路径（如 /admin 或 --panel-path=admin）；' +
+          '若在 Git-Bash / MSYS 下传参被转成 Windows 路径，请设置 MSYS_NO_PATHCONV=1。'
+      )
+    }
+  }
+
+  checkPanelPath(options.panelPath)
+  checkWsPath('WS 路径', options.wsPath)
 
   // UUID 与密码同样不该含路径分隔符
   if (/:/.test(options.uuid)) {
@@ -944,13 +1029,27 @@ function validateOptions(options: PagesSplitDeployOptions): string[] {
   }
 
   // 域名语法在**任何写操作之前**校验（KV 创建由 command.ts 更早拦住）。
+  let normDataHost = ''
   try {
-    const host = normalizeDataHost(options.dataHost)
-    if (options.dataPlaneMode === 'workers' && !host) {
+    normDataHost = normalizeDataHost(options.dataHost)
+    if (options.dataPlaneMode === 'workers' && !normDataHost) {
       problems.push('Workers 模式必须填写数据面自定义域名（workers.dev 不能作为节点域名）')
     }
   } catch (err) {
     problems.push(err instanceof Error ? err.message : String(err))
+  }
+
+  let normPanelHost = ''
+  try {
+    normPanelHost = normalizePanelHost(options.panelHost)
+  } catch (err) {
+    problems.push(err instanceof Error ? err.message : String(err))
+  }
+
+  if (normDataHost && normPanelHost && normDataHost === normPanelHost) {
+    problems.push(
+      `控制面自定义域名（${normPanelHost}）与数据面自定义域名（${normDataHost}）不能相同（控制面不转发代理流量）`
+    )
   }
 
   return problems
@@ -1192,9 +1291,10 @@ export async function deployPagesSplit(
   }
 
   // 生效的配置：更新部署且要求保留凭据时，用 KV 里的旧值；
-  // 首次部署时对缺项生成随机值（调用方可以只传部分参数）。
+  // 首次部署时面板路径默认为 `/`，其余缺项生成随机值（调用方可以只传部分参数）。
+  const requestedPanelPath = normalizePanelPath(options.panelPath)
   let effective = {
-    panelPath: options.panelPath,
+    panelPath: requestedPanelPath,
     panelPassword: options.panelPassword,
     uuid: options.uuid,
     trojanPassword: options.trojanPassword,
@@ -1227,7 +1327,7 @@ export async function deployPagesSplit(
       // 沿用旧凭据：UUID / WS 路径不变，客户端订阅地址无需改动
       log('· 沿用已有 UUID / WS 路径 / 面板凭据（客户端订阅地址不变）')
       effective = {
-        panelPath: options.panelPath || manifest.credentials.panelPath,
+        panelPath: requestedPanelPath || normalizePanelPath(manifest.credentials.panelPath) || '/',
         panelPassword: options.panelPassword || manifest.credentials.panelPassword,
         uuid: options.uuid || manifest.credentials.uuid,
         trojanPassword: options.trojanPassword || manifest.credentials.trojanPassword,
@@ -1247,13 +1347,12 @@ export async function deployPagesSplit(
     const onlineVersion = manifest.kernelVersion?.trim() ?? ''
     const sameBuild = !!effectiveBuild && onlineBuild === effectiveBuild
 
-    // 降级保护：本次要部署的内核比线上**旧**时不部署。
-    //
-    // 什么时候会发生：线上跑的是远程更新的内核（如 0.7.6），
-    // 而这次远程不可达（离线 / 限流）→ 回退到内置的旧内核。
-    // 此时若照常部署，会把用户的线上内核**降级**到旧版本 ——
-    // 一次网络抖动不该导致内核回退。
+    // 降级保护：仅在显式开启远程内核模式（useRemoteKernel=true）时生效，
+    // 防止网络抖动导致远程拉取失败而静默回落到更旧的内置内核。
+    // 默认本地构建模式（!useRemoteKernel）始终以本地构建指纹（sameBuild）为准，
+    // 允许本地 fork 构建（如 0.82.0）覆盖先前由上游远程包（如 0.83.1）部署的实例。
     const wouldDowngrade =
+      Boolean(options.useRemoteKernel) &&
       !!onlineVersion &&
       !!kernel.version &&
       compareSemver(kernel.version, onlineVersion) < 0
@@ -1283,8 +1382,8 @@ export async function deployPagesSplit(
       )
     }
 
-    // 域名变了、或上次停在 domain-pending，都不算「同版本」：
-    // 前者必须把新域名绑上并写进控制面，后者还没发布过控制面。
+    // 域名变了、面板路径/密码变了、控制面域名变了、或上次停在 domain-pending，都不算「同版本」：
+    // 必须走完整配置/绑定/发布链路，让新设置真实生效。
     let requestedHostForSkip = ''
     try {
       requestedHostForSkip = normalizeDataHost(options.dataHost)
@@ -1294,6 +1393,32 @@ export async function deployPagesSplit(
     const manifestHost = (manifest.dataCustomDomain ?? '').trim().toLowerCase()
     const hostChanged = !!requestedHostForSkip && requestedHostForSkip !== manifestHost
     const pendingPhase = manifest.phase === 'domain-pending'
+
+    const manifestPanelPath = normalizePanelPath(manifest.credentials.panelPath) || '/'
+    const panelPathChanged = !!requestedPanelPath && requestedPanelPath !== manifestPanelPath
+    if (panelPathChanged && skipSameVersion && (sameBuild || wouldDowngrade)) {
+      log(`· 本次变更了面板路径（${manifestPanelPath} → ${requestedPanelPath}），忽略「同版本跳过」`)
+    }
+    const panelPasswordChanged =
+      !!options.panelPassword && options.panelPassword !== manifest.credentials.panelPassword
+    if (panelPasswordChanged && skipSameVersion && (sameBuild || wouldDowngrade)) {
+      log('· 本次变更了面板密码，忽略「同版本跳过」')
+    }
+
+    let requestedPanelHostForSkip = ''
+    try {
+      requestedPanelHostForSkip = normalizePanelHost(options.panelHost)
+    } catch {
+      /* 语法错误由 validateOptions 更早拦住 */
+    }
+    const manifestPanelHost = (manifest.controlCustomDomain ?? '').trim().toLowerCase()
+    const panelHostChanged =
+      !!requestedPanelHostForSkip && requestedPanelHostForSkip !== manifestPanelHost
+    if (panelHostChanged && skipSameVersion && (sameBuild || wouldDowngrade)) {
+      log(
+        `· 本次变更了控制面自定义域名（${manifestPanelHost || '未绑定'} → ${requestedPanelHostForSkip}），忽略「同版本跳过」`
+      )
+    }
 
     let domainStillReady = true
     if (!hostChanged && !pendingPhase && manifestHost) {
@@ -1314,6 +1439,20 @@ export async function deployPagesSplit(
       }
     }
 
+    let panelDomainStillReady = true
+    if (!panelHostChanged && requestedPanelHostForSkip) {
+      const binding = await checkPagesDomainBinding(
+        client,
+        options.accountId,
+        manifest.controlProject,
+        requestedPanelHostForSkip
+      )
+      panelDomainStillReady = binding.ok
+      if (!binding.ok) {
+        log(`· 同版本但控制面自定义域名 ${requestedPanelHostForSkip} 尚未就绪（${binding.status}），继续执行绑定确认`)
+      }
+    }
+
     const kernelPinned = Boolean(
       options.kernelPin?.trim() && normalizeKernelPin(options.kernelPin.trim())
     )
@@ -1326,10 +1465,14 @@ export async function deployPagesSplit(
       !kernelPinned &&
       !modeSwitchRequested &&
       !xhttpDoChanged &&
+      !panelPathChanged &&
+      !panelPasswordChanged &&
+      !panelHostChanged &&
       (sameBuild || wouldDowngrade) &&
       !hostChanged &&
       !pendingPhase &&
-      domainStillReady
+      domainStillReady &&
+      panelDomainStillReady
     ) {
       if (wouldDowngrade && !sameBuild) {
         log(
@@ -1344,6 +1487,7 @@ export async function deployPagesSplit(
       result.panelPassword = effective.panelPassword
       result.phase = 'ready'
       result.dataHost = manifestHost
+      result.panelHost = manifestPanelHost || undefined
       result.xhttpDo = prevXhttpDoForSkip
       result.xhttpDoWorker = manifest.xhttpDoWorker || undefined
       return result
@@ -1387,8 +1531,8 @@ export async function deployPagesSplit(
     log,
   })
 
-  // 首次部署：缺项的凭据生成随机值
-  if (!effective.panelPath) effective.panelPath = randomPanelPath()
+  // 首次部署：面板路径默认为 `/`，其余缺项生成随机值
+  if (!effective.panelPath) effective.panelPath = '/'
   if (!effective.panelPassword) effective.panelPassword = randomPassword()
   if (!effective.uuid) effective.uuid = randomUUID()
   if (!effective.trojanPassword) effective.trojanPassword = randomPassword()
@@ -1510,6 +1654,28 @@ export async function deployPagesSplit(
     }
   }
 
+  /* ---------------- 0e. 控制面自定义域名（--panel-host）：Zone 与防串号预检 ---------------- */
+
+  const panelHost = normalizePanelHost(options.panelHost)
+  if (panelHost && dataHost && panelHost === dataHost) {
+    throw new DataHostError(
+      `控制面自定义域名（${panelHost}）与数据面自定义域名（${dataHost}）不能相同（控制面不转发代理流量，请分开绑定）`
+    )
+  }
+  let panelZone: CloudflareZone | null = null
+  if (panelHost) {
+    panelZone = (await resolveDataHostZone(client, panelHost, log)).zone
+    const panelClash = await findControlHostClash(
+      client,
+      options.accountId,
+      controlName,
+      dataName,
+      panelHost
+    )
+    if (panelClash) throw new DataHostError(panelClash)
+    result.panelHost = panelHost
+  }
+
   // Workers 模式的权限预检必须在**创建任何资源之前**。
   if (dataMode === 'workers') {
     await preflightWorkersDataPlane(client, options.accountId, log, warnings)
@@ -1600,6 +1766,7 @@ export async function deployPagesSplit(
           uuid: effective.uuid,
           trojanPassword: effective.trojanPassword,
           wsPath: effective.wsPath,
+          enableWs: options.enableWs ?? false,
           enableTrojan: options.enableTrojan,
           enableXhttp: options.enableXhttp,
           resolvePreferred: options.resolvePreferred,
@@ -1648,7 +1815,7 @@ export async function deployPagesSplit(
       options.accountId,
       options.kvNamespaceId,
       effective,
-      { enableTrojan: options.enableTrojan, enableXhttp: options.enableXhttp },
+      { enableWs: options.enableWs ?? false, enableTrojan: options.enableTrojan, enableXhttp: options.enableXhttp },
       warnings,
       log
     )
@@ -1745,6 +1912,7 @@ export async function deployPagesSplit(
       uuid: effective.uuid,
       trojanPassword: effective.trojanPassword,
       wsPath: effective.wsPath,
+      enableWs: options.enableWs ?? false,
       enableTrojan: options.enableTrojan,
       enableXhttp: options.enableXhttp,
       resolvePreferred: options.resolvePreferred,
@@ -1904,6 +2072,14 @@ export async function deployPagesSplit(
             project: result.data.name,
             log,
           })
+          await ensurePagesCnameRecord(
+            client,
+            zone,
+            dataHost,
+            result.data.subdomain,
+            log,
+            warnings
+          )
         } catch (err) {
           warnings.push(
             `${err instanceof Error ? err.message : String(err)}\n` +
@@ -2018,19 +2194,72 @@ export async function deployPagesSplit(
     result.success = false
   }
 
+  // 绑定控制面自定义域名（--panel-host）：Pages 绑定 + 尽力补齐 Proxied CNAME + 轮询确认。
+  if (controlAttempt && panelHost) {
+    try {
+      await ensurePagesDomainBinding(client, options.accountId, {
+        host: panelHost,
+        project: result.control.name,
+        log,
+      })
+      await ensurePagesCnameRecord(
+        client,
+        panelZone,
+        panelHost,
+        result.control.subdomain,
+        log,
+        warnings
+      )
+      const panelReadiness = await pollDataDomainReady({
+        client,
+        accountId: options.accountId,
+        kind: 'pages',
+        host: panelHost,
+        resource: result.control.name,
+        expectedBuild: effectiveBuild,
+        timeoutMs: options.domainWait?.timeoutMs,
+        scheduleMs: options.domainWait?.scheduleMs,
+        log,
+      })
+      result.panelHost = panelHost
+      if (panelReadiness.ok) {
+        log(`✅ 控制面自定义域名已生效：https://${panelHost}${effective.panelPath}`)
+      } else {
+        warnings.push(
+          `控制面已发布，但自定义域名 ${panelHost} 在 ${panelReadiness.attempts} 轮确认后尚未就绪：\n` +
+            `  · 公共 DNS：${panelReadiness.dns.detail}\n` +
+            `  · 后台绑定：${panelReadiness.binding.detail}\n` +
+            `  · 控制面 HTTPS：${panelReadiness.https.detail}\n` +
+            `  → 可先用 https://${result.control.subdomain}${effective.panelPath} 访问，或稍后重跑同一 KV 继续确认。`
+        )
+      }
+    } catch (err) {
+      warnings.push(
+        `控制面自定义域名绑定失败（${panelHost}）：${err instanceof Error ? err.message : String(err)}\n` +
+          `  → 控制面已发布在 https://${result.control.subdomain}${effective.panelPath}；修复域名冲突后可重跑同一 KV 完成绑定。`
+      )
+      result.success = false
+    }
+  }
+
   /* ---------------- 4. 写回部署清单（下次更新靠它识别同源项目） ---------------- */
 
   if (result.success !== false && result.control.subdomain && result.data.subdomain) {
-    // 记录控制面自定义域名（只读展示用；绑定由控制面项目自己维护）。
-    let controlCustomDomain = ''
-    try {
-      controlCustomDomain = await readPagesCustomDomain(
-        client,
-        options.accountId,
-        result.control.name
-      )
-    } catch {
-      /* 读不到不阻断部署 */
+    // 记录控制面自定义域名（显式 --panel-host 优先；否则读取控制面项目当前已绑定的域名）。
+    let controlCustomDomain = panelHost
+    if (!controlCustomDomain) {
+      try {
+        controlCustomDomain = await readPagesCustomDomain(
+          client,
+          options.accountId,
+          result.control.name
+        )
+      } catch {
+        /* 读不到不阻断部署 */
+      }
+    }
+    if (controlCustomDomain && !result.panelHost) {
+      result.panelHost = controlCustomDomain
     }
     // 新数据面就绪后，清理不再需要的旧 Pages 伴生 DO Worker（例如关闭 --xhttp-do 或切到 Workers 自托管）
     if (
@@ -2125,6 +2354,7 @@ async function configureProject(
           // WS 路径：内核读 WS_PATH 或 PATH，这里两个都注入
           WS_PATH: { value: effective.wsPath },
           PATH: { value: effective.wsPath },
+          ENABLE_WS: { value: options.enableWs ? 'true' : 'false' },
           ENABLE_TROJAN: { value: options.enableTrojan ? 'true' : 'false' },
           ENABLE_XHTTP: { value: options.enableXhttp ? 'true' : 'false' },
           // 出站前自动 DoH 解析优选 IP（自研数据面用；默认开启）

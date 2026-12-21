@@ -1,7 +1,7 @@
 {
   "name": "cfpilot",
   "version": "0.82.0",
-  "description": "CFPilot —— Cloudflare Pages 代理部署与优选工具（交互菜单 + 子命令）",
+  "description": "CFPilot —— Cloudflare Pages / Workers 代理极简部署工具（交互菜单 + 子命令）",
   "type": "module",
   "license": "AGPL-3.0-only",
   "bin": {
@@ -16,7 +16,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "build": "node ../../scripts/build-edge-relay.mjs && node scripts/sync-asset.mjs && node scripts/build.mjs",
+    "build": "node scripts/sync-asset.mjs && node scripts/build.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "prepublishOnly": "node ../../scripts/sync-version.mjs packages/cli && npm run build"
   },

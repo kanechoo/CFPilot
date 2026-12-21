@@ -11,16 +11,16 @@ export function isXhttpMode(value: unknown): value is XhttpMode {
   return value === 'packet-up' || value === 'stream-one' || value === 'stream-up'
 }
 
-/** 未配置或历史脏值保留默认的 packet-up。 */
+/** 未配置或历史脏值默认使用 stream-one（单请求双工、零 JS 原生转发）。 */
 export function normalizeXhttpMode(value: unknown): XhttpMode {
-  return isXhttpMode(value) ? value : 'packet-up'
+  return isXhttpMode(value) ? value : 'stream-one'
 }
 
 export function isXhttpPreset(value: unknown): value is XhttpPreset {
   return value === 'cf-fast' || value === 'cdn-compat' || value === 'stream-split' || value === 'custom'
 }
 
-export function normalizeXhttpPreset(value: unknown, fallback: XhttpPreset = 'cdn-compat'): XhttpPreset {
+export function normalizeXhttpPreset(value: unknown, fallback: XhttpPreset = 'cf-fast'): XhttpPreset {
   return isXhttpPreset(value) ? value : fallback
 }
 

@@ -36,13 +36,17 @@ export interface Env {
   /** WebSocket 路径（`WS_PATH` 优先，兼容 `PATH`） */
   WS_PATH?: string
   PATH?: string
+  /** 是否启用 VLESS WebSocket 入站（默认 true；纯用 XHTTP 时可设 false 关闭） */
+  ENABLE_WS?: string
+  /** WebSocket 建连后双向空闲超时（ms，默认 120000；0 表示不限制） */
+  WS_IDLE_TIMEOUT_MS?: string
   /** 是否启用 Trojan 入站（兼容旧名 `TROJAN`） */
   ENABLE_TROJAN?: string
   TROJAN?: string
   /** 是否启用 XHTTP 入站（兼容旧名 `XHTTP`） */
   ENABLE_XHTTP?: string
   XHTTP?: string
-  /** 订阅下发的 XHTTP 模式，默认 packet-up（旧部署兼容） */
+  /** 订阅下发的 XHTTP 模式，默认 stream-one（单请求全双工，省额度无跨实例风险） */
   XHTTP_MODE?: string
   /** XHTTP 场景预设：cf-fast | cdn-compat | stream-split | custom */
   XHTTP_PRESET?: string
@@ -76,6 +80,8 @@ export interface Env {
   ECH_HOST?: string
   /** 自定义 ECH DNS（DoH 地址，留空用客户端默认） */
   ECH_DNS?: string
+  /** 是否在订阅节点里开启 UDP 支持（默认开启） */
+  SUB_UDP?: string
   /** 出站代理 IP 池 */
   PROXYIP?: string
   /** SOCKS5 代理 host:port */
@@ -323,6 +329,10 @@ export interface UserConfig {
    * 置 true 会放开通道与端口限制，代价是可能产生重复请求。
    */
   aggressiveRedial: boolean
+  /** 是否启用 VLESS WebSocket 入站（默认 true；纯用 XHTTP 时可关闭以阻断无关 WS 连接） */
+  enableWs?: boolean
+  /** WebSocket 建连后双向空闲超时（ms，默认 120000；0 表示不限制） */
+  wsIdleTimeoutMs?: number
   /** 是否启用 Trojan 入站 */
   enableTrojan: boolean
   /** 是否启用 XHTTP 入站 */
@@ -352,7 +362,7 @@ export interface UserConfig {
    *
    * 改成**显式勾选**后，订阅只包含用户真正要的形态。
    *
-   * 默认勾选 `vless-ws` + `vless-xhttp`：实测新版 mihomo 内核（1.19+）已稳定支持 XHTTP，两种形态兼容性都好，开箱即用；老客户端忽略不认识的 xhttp 节点，不影响 WS 节点。
+   * 默认仅勾选 `vless-xhttp`：全新安装仅启用 XHTTP 入站（WS / Trojan 默认关闭），订阅与服务端入站保持一致。
    */
   subVariants: string
   /**
@@ -396,6 +406,19 @@ export interface UserConfig {
   echHost: string
   /** 自定义 ECH DNS（DoH 地址），留空用客户端默认 */
   echDns: string
+  /**
+   * 是否在订阅节点里开启 UDP 支持（客户端侧能力）。
+   *
+   * 各内核开启/关闭 UDP 的语法不同，订阅引擎按格式分别适配：
+   *   - Clash / mihomo：写 `udp: true` / `udp: false`（省略时 mihomo 默认 false）；
+   *   - sing-box：开启时省略 `network`（允许 TCP+UDP）且为 VLESS 写 `packet_encoding: "xudp"`，
+   *     关闭时写 `network: "tcp"`（sing-box 无 `udp` 布尔字段，严格解码写 `udp` 会拒整份配置）；
+   *   - Xray / 分享链接：开启时附加 `udp=1`（Xray 出站原生支持 UDP，Shadowrocket / Loon 等识别 `udp=1`）；
+   *   - Surge：开启时附加 `udp-relay=true`。
+   *
+   * 默认开启。
+   */
+  subUdp: boolean
   /** 是否下发 TLS Fragment 参数（部分内核支持该扩展） */
   tlsFragment: boolean
   /** TLS Fragment 长度范围 */

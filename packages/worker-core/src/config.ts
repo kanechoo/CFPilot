@@ -34,7 +34,7 @@ export const SESSION_PREFIX = 'SESSION:'
 export const PANEL_PATH_KEY = 'PANEL_PATH'
 export const ADMIN_PW_HASH_KEY = 'ADMIN_PW_HASH'
 export const ADMIN_PW_PLAIN_KEY = 'ADMIN_PW_PLAIN'
-export const PANEL_PATH_DEFAULT = '/cfpilot'
+export const PANEL_PATH_DEFAULT = '/'
 
 export const DEFAULT_CONFIG: UserConfig = {
   uuid: '',
@@ -42,8 +42,8 @@ export const DEFAULT_CONFIG: UserConfig = {
   wsPath: '/vless',
   trojanPath: '/trojan',
   xhttpPath: '/xhttp',
-  xhttpMode: 'packet-up',
-  xhttpPreset: 'cdn-compat',
+  xhttpMode: 'stream-one',
+  xhttpPreset: 'cf-fast',
   xhttpAlpn: 'h2',
   xhttpXmux: true,
   xhttpMaxConcurrency: '8-16',
@@ -72,11 +72,12 @@ export const DEFAULT_CONFIG: UserConfig = {
   proxyMode: 'only' as ProxyMode,
   nat64: '',
   concurrentDial: true,
-  // 单连接流量熔断（512MB）：数据面不受 CpuBudget 约束，WS/XHTTP 长连接
-  // 在同一 invocation 里持续累积 CPU，Free 版 10ms 上限撞穿就是 1102。
-  // 512MB 对单连接是很大的量（正常浏览/视频不会触及），超限主动断流让
-  // 客户端重连，CPU 随新 invocation 归零。显式设 0 可恢复旧的不限制行为。
-  dataBudgetMB: 512,
+  // 单连接流量熔断（默认 64MB + 同步块数保护）：WS/XHTTP 长连接在同一 invocation 里
+  // 持续累积 CPU，Free 版 10ms CPU 上限下按 16 KiB/块约承载 2000~4000 块（32~64 MiB）。
+  // 此前 512MB 远高于 10ms 上限，大流量会直接触发平台 1102 硬杀（Worker exceeded CPU time limit）。
+  // 64MB 配合块数双维度计量在触达 10ms 前以 1013 温和切流，客户端透明重连开启新 CPU 预算；
+  // Paid 版用户显式设 0 可关闭限制。
+  dataBudgetMB: 64,
   // 出站拨号时序（P1 #11）：此前散落在 4 个调用点的硬编码常量，
   // 统一到这里，经 configFromEnv / mergeConfig 走 KV > env > default 三层。
   dialConnectMs: 5000,
@@ -115,25 +116,26 @@ export const DEFAULT_CONFIG: UserConfig = {
   // 连续失败 2 次后进入冷却、直接走池，冷却到期自动半开重试。
   pinnedHosts: '',
   useBuiltinRelay: true,
-  enableTrojan: true,
-  // XHTTP 出厂关闭（2026-11-29 真机）：XHTTP 入站没有「假活 → 换反代入口」兜底
-  // （那套只在 protocols/websocket-self.ts 里有）。YouTube / Google 443 在部分
-  // 边缘 colo 上 `connect()` 成功却零下行，XHTTP 节点接上就静默挂着 ——
-  // 真机表现为「页面能出、评论区一直转圈」。WS 形态有兜底可以自愈。
-  // 需要 XHTTP 的用户仍可在面板显式打开（或 ENABLE_XHTTP=true）。
-  enableXhttp: false,
+  // 全新安装默认仅启用 XHTTP（stream-one 原生 C++ 零 JS 转发），默认关闭 WS 与 Trojan，
+  // 避免无关 WS 测速连接堆积触发边缘 loadShed；需要 WS/Trojan 时可在面板随时开启。
+  enableWs: false,
+  // WebSocket 建连后双向空闲超时：默认 120s（早于 gstatic 240s Keep-Alive 与边缘 loadShed 窗口），0 = 关闭
+  wsIdleTimeoutMs: 120_000,
+  enableTrojan: false,
+  enableXhttp: true,
   subDomain: '',
   subProtocol: 'vless',
-  subTransport: 'ws',
-  // 出厂只下发 VLESS-WS（上面对 XHTTP 的说明同样适用于订阅）。
-  // 用户显式勾选且 enableXhttp=true 时才会出现 xhttp 节点（见 resolveSubVariants）。
-  subVariants: 'vless-ws',
+  subTransport: 'xhttp',
+  // 全新安装订阅默认仅下发 VLESS-XHTTP（与仅开启 XHTTP 入站对齐）
+  subVariants: 'vless-xhttp',
   subName: 'CFPilot',
   subPorts: '443',
   clientFingerprint: 'chrome',
   ech: false,
   echHost: 'cloudflare-ech.com',
   echDns: '',
+  // 订阅节点 UDP 支持默认关闭（需要 UDP 转发时可在面板开启）
+  subUdp: false,
   tlsFragment: false,
   tlsFragmentSize: '10-20',
   tlsFragmentDelay: '10-20',
@@ -175,6 +177,15 @@ function clampNum(value: unknown, fallback: number, min: number, max: number): n
   const n = num(value, fallback)
   if (!Number.isFinite(n)) return fallback
   return Math.max(min, Math.min(max, Math.round(n)))
+}
+
+/** 归一化 WebSocket 空闲超时（0 = 关闭；非 0 夹取到 5s~1h；非法/留空回退默认 120s） */
+function normalizeWsIdleTimeoutMs(value: unknown, fallback: number): number {
+  const n = num(value, fallback)
+  if (!Number.isFinite(n) || n < 0) return fallback
+  const rounded = Math.round(n)
+  if (rounded === 0) return 0
+  return Math.max(5_000, Math.min(3_600_000, rounded))
 }
 
 /** 合法的代理调度模式 */
@@ -269,11 +280,13 @@ export function configFromEnv(env: Env): UserConfig {
     relayPool: text(env.RELAY_POOL, ''),
     pinnedHosts: text(env.PINNED_HOSTS, DEFAULT_CONFIG.pinnedHosts),
     useBuiltinRelay: bool(env.USE_BUILTIN_RELAY, DEFAULT_CONFIG.useBuiltinRelay),
+    enableWs: bool(env.ENABLE_WS, DEFAULT_CONFIG.enableWs ?? false),
+    wsIdleTimeoutMs: normalizeWsIdleTimeoutMs(env.WS_IDLE_TIMEOUT_MS, DEFAULT_CONFIG.wsIdleTimeoutMs ?? 120_000),
     enableTrojan: bool(env.ENABLE_TROJAN ?? env.TROJAN, DEFAULT_CONFIG.enableTrojan),
     enableXhttp: bool(env.ENABLE_XHTTP ?? env.XHTTP, DEFAULT_CONFIG.enableXhttp),
     subDomain: '',
-    subProtocol: 'both',
-    subTransport: 'both',
+    subProtocol: DEFAULT_CONFIG.subProtocol,
+    subTransport: DEFAULT_CONFIG.subTransport,
     subVariants: text(env.SUB_VARIANTS, DEFAULT_CONFIG.subVariants),
     subName: text(env.SUB_NAME, DEFAULT_CONFIG.subName).trim() || DEFAULT_CONFIG.subName,
     subPorts: text(env.SUB_PORTS, DEFAULT_CONFIG.subPorts),
@@ -284,6 +297,7 @@ export function configFromEnv(env: Env): UserConfig {
     ech: bool(env.ECH, DEFAULT_CONFIG.ech),
     echHost: text(env.ECH_HOST, DEFAULT_CONFIG.echHost),
     echDns: text(env.ECH_DNS, DEFAULT_CONFIG.echDns),
+    subUdp: bool(env.SUB_UDP, DEFAULT_CONFIG.subUdp),
     tlsFragment: false,
     tlsFragmentSize: DEFAULT_CONFIG.tlsFragmentSize,
     tlsFragmentDelay: DEFAULT_CONFIG.tlsFragmentDelay,
@@ -404,6 +418,7 @@ export function mergeConfig(base: UserConfig, override: Partial<UserConfig>): Us
       key === 'resolvePreferred' ||
       key === 'aggressiveRedial' ||
       key === 'useBuiltinRelay' ||
+      key === 'enableWs' ||
       key === 'enableTrojan' ||
       key === 'enableXhttp' ||
       key === 'xhttpXmux' ||
@@ -415,6 +430,10 @@ export function mergeConfig(base: UserConfig, override: Partial<UserConfig>): Us
       key === 'unlockProbe'
     ) {
       ;(merged as unknown as Record<string, boolean>)[key] = bool(value, false)
+    } else if (key === 'wsIdleTimeoutMs') {
+      merged.wsIdleTimeoutMs = normalizeWsIdleTimeoutMs(value, DEFAULT_CONFIG.wsIdleTimeoutMs ?? 120_000)
+    } else if (key === 'subUdp') {
+      merged.subUdp = bool(value, DEFAULT_CONFIG.subUdp)
     } else if (key === 'dataBudgetMB') {
       // 留空 → 出厂 512；只有显式填 0 才表示「不限制」。
       // 早前走 num(value, 0)：Number('') 得 0，用户清空输入框点保存

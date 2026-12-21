@@ -118,6 +118,76 @@ export function parsePinnedHosts(text: string): PinnedEntry[] {
   return out
 }
 
+interface CompiledPinnedHosts {
+  readonly directExact: ReadonlyMap<string, PinnedEntry>
+  readonly directWild: ReadonlyArray<{ readonly suffix: string; readonly entry: PinnedEntry }>
+  readonly relayExact: ReadonlyMap<string, PinnedEntry>
+  readonly relayWild: ReadonlyArray<{ readonly suffix: string; readonly entry: PinnedEntry }>
+  readonly policyExact: ReadonlyMap<string, HostPolicy>
+  readonly policyWild: ReadonlyArray<{ readonly suffix: string; readonly policy: HostPolicy }>
+}
+
+/** 按原文缓存预编译后的 pinnedHosts 索引：消除每连接重复 4 次全文本 split + 正则解析 */
+const pinnedIndexCache = new Map<string, CompiledPinnedHosts>()
+const PINNED_INDEX_CACHE_MAX = 8
+
+function getCompiledPinnedHosts(text: string): CompiledPinnedHosts {
+  const hit = pinnedIndexCache.get(text)
+  if (hit) return hit
+
+  const entries = parsePinnedHosts(text)
+  const directExact = new Map<string, PinnedEntry>()
+  const directWild: Array<{ suffix: string; entry: PinnedEntry }> = []
+  const relayExact = new Map<string, PinnedEntry>()
+  const relayWild: Array<{ suffix: string; entry: PinnedEntry }> = []
+
+  for (const entry of entries) {
+    if (entry.host.startsWith('*.')) {
+      const suffix = entry.host.slice(1)
+      if (entry.relay) relayWild.push({ suffix, entry })
+      else directWild.push({ suffix, entry })
+    } else if (entry.relay) {
+      relayExact.set(entry.host, entry)
+    } else {
+      directExact.set(entry.host, entry)
+    }
+  }
+  directWild.sort((a, b) => b.suffix.length - a.suffix.length)
+  relayWild.sort((a, b) => b.suffix.length - a.suffix.length)
+
+  const policyExact = new Map<string, HostPolicy>()
+  const policyWildMap = new Map<string, HostPolicy>()
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    const parsed = parseHostPolicyValue(line)
+    if (!parsed) continue
+    if (parsed.host.startsWith('*.')) {
+      const suffix = parsed.host.slice(1)
+      const prev = policyWildMap.get(suffix)
+      policyWildMap.set(suffix, prev ? { ...prev, ...parsed.policy } : { ...parsed.policy })
+    } else {
+      const prev = policyExact.get(parsed.host)
+      policyExact.set(parsed.host, prev ? { ...prev, ...parsed.policy } : { ...parsed.policy })
+    }
+  }
+  const policyWild = [...policyWildMap.entries()]
+    .map(([suffix, policy]) => ({ suffix, policy }))
+    .sort((a, b) => b.suffix.length - a.suffix.length)
+
+  const compiled: CompiledPinnedHosts = {
+    directExact,
+    directWild,
+    relayExact,
+    relayWild,
+    policyExact,
+    policyWild,
+  }
+  if (pinnedIndexCache.size >= PINNED_INDEX_CACHE_MAX) pinnedIndexCache.clear()
+  pinnedIndexCache.set(text, compiled)
+  return compiled
+}
+
 /**
  * 取某个目标域名的固定落地 IP（**直连条目**，不含反代入口条目）。
  *
@@ -130,26 +200,15 @@ function pickPinned(
   wantRelay: boolean
 ): PinnedEntry | undefined {
   const host = String(hostname ?? '').trim().toLowerCase()
-  if (!host) return undefined
-  const entries = parsePinnedHosts(text)
-  let picked: PinnedEntry | undefined
-  let wildcard: PinnedEntry | undefined
-  let wildcardLen = -1
-  for (const entry of entries) {
-    if (entry.relay !== wantRelay) continue
-    if (entry.host === host) {
-      picked = entry
-      break
-    }
-    if (entry.host.startsWith('*.')) {
-      const suffix = entry.host.slice(1) // ".example.com"
-      if (host.endsWith(suffix) && suffix.length > wildcardLen) {
-        wildcard = entry
-        wildcardLen = suffix.length
-      }
-    }
+  if (!host || !text) return undefined
+  const index = getCompiledPinnedHosts(text)
+  const exact = wantRelay ? index.relayExact.get(host) : index.directExact.get(host)
+  if (exact) return exact
+  const wilds = wantRelay ? index.relayWild : index.directWild
+  for (const w of wilds) {
+    if (host.endsWith(w.suffix)) return w.entry
   }
-  return picked ?? wildcard
+  return undefined
 }
 
 /** 取某个目标域名的固定**直连落地 IP**（`域名=IP` 条目）。 */
@@ -233,33 +292,14 @@ function parseHostPolicyValue(line: string): { host: string; policy: HostPolicy 
  */
 export function hostPolicyFor(text: string, hostname: string): HostPolicy | undefined {
   const host = String(hostname ?? '').trim().toLowerCase()
-  if (!host) return undefined
-  let picked: HostPolicy | undefined
-  let wildcard: HostPolicy | undefined
-  let wildcardLen = -1
-  for (const raw of String(text ?? '').split(/\r?\n/)) {
-    const line = raw.trim()
-    if (!line || line.startsWith('#')) continue
-    const parsed = parseHostPolicyValue(line)
-    if (!parsed) continue
-    if (parsed.host === host) {
-      // 同域名拆成多行（如一行 stall:6000、一行 noredial）时合并全部策略
-      picked = { ...picked, ...parsed.policy }
-      continue
-    }
-    if (parsed.host.startsWith('*.')) {
-      const suffix = parsed.host.slice(1)
-      if (host.endsWith(suffix)) {
-        if (suffix.length > wildcardLen) {
-          wildcard = { ...parsed.policy }
-          wildcardLen = suffix.length
-        } else if (suffix.length === wildcardLen) {
-          wildcard = { ...wildcard, ...parsed.policy }
-        }
-      }
-    }
+  if (!host || !text) return undefined
+  const index = getCompiledPinnedHosts(text)
+  const exact = index.policyExact.get(host)
+  if (exact) return exact
+  for (const w of index.policyWild) {
+    if (host.endsWith(w.suffix)) return w.policy
   }
-  return picked ?? wildcard
+  return undefined
 }
 
 /** 面板校验：返回非法行号（1 起）。判据 = 「IP 条目」或「策略条目」二选一。 */

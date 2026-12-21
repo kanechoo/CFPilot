@@ -75,6 +75,8 @@ afterEach(() => {
 
 describe('直连/优选组按端点健康排序', () => {
   it('冷却中的优选 IP 排到队尾（不再每次抢在前面）', async () => {
+    // 让直连域名失败，使优选候选进入并发滑动窗口并可观测排序先后
+    failHosts = new Set(['target.example'])
     const base = {
       hostname: 'target.example',
       port: 443,

@@ -56,6 +56,8 @@ interface HealthState {
 }
 
 const HEALTH = new Map<string, HealthState>()
+const HEALTH_PRUNE_INTERVAL_MS = 30_000
+let lastHealthPruneAt = 0
 
 /** 端点唯一标识：来源 + 地址。与 proxyHealthKey 的口径一致（不含凭据）。 */
 export function endpointKey(source: string, host: string, port: number): string {
@@ -80,11 +82,15 @@ export function isEndpointCooled(key: string, now: number): boolean {
 function prune(now: number, keepKey?: string): void {
   // ⚠️ 冷却刚过期时不立刻删记录（H-3）：半开试探紧接着再失败时必须保留原 fails 计数，
   // 才能立刻重进冷却并翻倍退避（30s → 60s → … → 5min）。仅在冷却已过且距上次失败达到 FAIL_DECAY_MS 时清理。
-  for (const [key, state] of HEALTH) {
-    if (key === keepKey) continue
-    const cooldownDone = state.cooldownUntil <= now
-    const stale = now - state.lastFailAt >= FAIL_DECAY_MS
-    if (cooldownDone && stale) HEALTH.delete(key)
+  // 惰性节流：仅在容量触及上限或距上次清扫超 30s 时遍历全表，避免批量失败时连续 O(N) 扫描。
+  if (HEALTH.size >= MAX_ENTRIES || now - lastHealthPruneAt >= HEALTH_PRUNE_INTERVAL_MS) {
+    lastHealthPruneAt = now
+    for (const [key, state] of HEALTH) {
+      if (key === keepKey) continue
+      const cooldownDone = state.cooldownUntil <= now
+      const stale = now - state.lastFailAt >= FAIL_DECAY_MS
+      if (cooldownDone && stale) HEALTH.delete(key)
+    }
   }
   while (HEALTH.size >= MAX_ENTRIES) {
     const oldest = HEALTH.keys().next().value
@@ -140,6 +146,7 @@ export function sortByEndpointHealth<T>(
 /** 只给测试用 */
 export function clearEndpointHealth(): void {
   HEALTH.clear()
+  lastHealthPruneAt = 0
 }
 
 export function endpointHealthSize(): number {

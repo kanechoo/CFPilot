@@ -50,9 +50,11 @@ describe('ensureBootstrap 的 KV 写放大', () => {
     const store = new CountingStore()
     const ctx = await ensureBootstrap(store, 'my-secret-pw', '/p-a')
 
-    expect(store.puts).toBeGreaterThanOrEqual(1)
+    expect(store.puts).toBe(1)
     expect(store.data.get(ADMIN_PW_HASH_KEY)).toBeTruthy()
-    expect(store.data.get(PANEL_PATH_KEY)).toBe('/p-a')
+    // PANEL_PATH 不再写入 KV（纯环境变量驱动）
+    expect(store.data.has(PANEL_PATH_KEY)).toBe(false)
+    expect(ctx.panelPath).toBe('/p-a')
     expect(await verifyPassword(ctx, 'my-secret-pw')).toBe(true)
     expect(await verifyPassword(ctx, 'wrong')).toBe(false)
     // 注入密码时 KV 里不应留明文副本
@@ -128,8 +130,8 @@ describe('ensureBootstrap 的 KV 写放大', () => {
 
     const ctx = await ensureBootstrap(store, 'recover-pw', '/p-f')
 
-    // 路径 1 次 + 修复哈希 1 次；明文副本不存在所以不删
-    expect(store.puts).toBe(2)
+    // 仅修复哈希 1 次（PANEL_PATH 不写 KV，明文副本不存在所以不删）
+    expect(store.puts).toBe(1)
     expect(store.deletes).toBe(0)
     expect(await verifyPassword(ctx, 'recover-pw')).toBe(true)
   })

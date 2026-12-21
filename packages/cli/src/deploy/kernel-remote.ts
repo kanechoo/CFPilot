@@ -598,21 +598,23 @@ function moduleDir(): string {
  *   - `../../assets/`          源码目录下的同一份资产
  *   - `cwd/packages/worker-core/dist/` 以仓库根为 cwd 时的兜底
  */
-export async function loadBuiltinBundle(fileName: string): Promise<string> {
+export async function loadBuiltinBundleWithPath(
+  fileName: string
+): Promise<{ code: string; path: string }> {
   const override = process.env[LOCAL_DIR_ENV]?.trim()
   const candidates = override
     ? [resolve(override, fileName)]
     : [
-        resolve(moduleDir(), `../worker-core/dist/${fileName}`),
+        resolve(process.cwd(), `packages/worker-core/dist/${fileName}`),
         resolve(moduleDir(), `../../worker-core/dist/${fileName}`),
+        resolve(moduleDir(), `../worker-core/dist/${fileName}`),
         resolve(moduleDir(), `../assets/${fileName}`),
         resolve(moduleDir(), `../../assets/${fileName}`),
-        resolve(process.cwd(), `packages/worker-core/dist/${fileName}`),
       ]
   for (const candidate of candidates) {
     try {
       const text = await readFile(candidate, 'utf8')
-      if (text.length > 0) return text
+      if (text.length > 0) return { code: text, path: candidate }
     } catch {
       /* 试下一个 */
     }
@@ -620,6 +622,10 @@ export async function loadBuiltinBundle(fileName: string): Promise<string> {
   throw new Error(
     `未找到 ${fileName}，请先执行 npm run build -w @cfpilot/worker-core`
   )
+}
+
+export async function loadBuiltinBundle(fileName: string): Promise<string> {
+  return (await loadBuiltinBundleWithPath(fileName)).code
 }
 
 /** 从产物源码里提取构建指纹；读不到返回空串。 */

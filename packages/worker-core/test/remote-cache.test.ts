@@ -82,6 +82,7 @@ function makeConfig(over: Partial<UserConfig> = {}): UserConfig {
     ech: false,
     echHost: 'cloudflare-ech.com',
     echDns: '',
+    subUdp: true,
     tlsFragment: false,
     tlsFragmentSize: '10-20',
     tlsFragmentDelay: '10-20',

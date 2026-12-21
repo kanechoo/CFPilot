@@ -40,6 +40,7 @@ export class XhttpStreamUpload {
 
   constructor(payload: ReadableStream<Uint8Array>, request: Request, private readonly hooks: UploadHooks) {
     const reader = payload.getReader()
+    void reader.closed.catch(() => undefined)
     let responseController: ReadableStreamDefaultController<Uint8Array> | undefined
     let heartbeat: ReturnType<typeof setTimeout> | undefined
     const body = new ReadableStream<Uint8Array>({

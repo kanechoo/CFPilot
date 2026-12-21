@@ -24,55 +24,55 @@ const MAX_HOST_LENGTH = 253
 const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 
 /**
- * 规范化并校验「数据面自定义域名」。
+ * 规范化并校验自定义域名（默认用于数据面，可通过 label 复用于控制面）。
  *
  * 只接受裸域名：拒绝 scheme、端口、路径、query、通配符、IP 字面量与空标签。
  * 国际域名要求调用方先转 punycode（CLI 零运行时依赖，不引入 IDN 库）。
  */
-export function normalizeDataHost(raw: string | undefined): string {
+export function normalizeDataHost(raw: string | undefined, label = '数据面自定义域名'): string {
   let host = (raw ?? '').trim().toLowerCase()
   if (!host) return ''
   // 只接受裸域名：scheme 一律拒绝，避免把 URL 直接当主机名写进绑定/DATA_HOST。
   if (/^[a-z][a-z0-9+.-]*:\/\//.test(host)) {
     throw new DataHostError(
-      `数据面自定义域名只能是裸域名，不能带 scheme：${JSON.stringify(raw)}\n` +
-        '  → 例如 https://data.example.com 应填 data.example.com'
+      `${label}只能是裸域名，不能带 scheme：${JSON.stringify(raw)}\n` +
+        '  → 例如 https://example.com 应填 example.com'
     )
   }
   // 去掉末尾根点（FQDN 写法）—— 只允许一个
   if (host.endsWith('.')) host = host.slice(0, -1)
-  if (!host) throw new DataHostError('数据面自定义域名不能为空')
+  if (!host) throw new DataHostError(`${label}不能为空`)
   if (host.includes('/') || host.includes('?') || host.includes('#') || host.includes('@')) {
-    throw new DataHostError(`数据面自定义域名不能包含路径或查询参数：${JSON.stringify(raw)}`)
+    throw new DataHostError(`${label}不能包含路径或查询参数：${JSON.stringify(raw)}`)
   }
   if (host.includes(':')) {
     throw new DataHostError(
-      `数据面自定义域名不能带端口或 IPv6 字面量：${JSON.stringify(raw)}\n` +
+      `${label}不能带端口或 IPv6 字面量：${JSON.stringify(raw)}\n` +
         '  → 部署时只需填主机名，端口由 HTTPS 默认 443 提供。'
     )
   }
   if (host.includes('*')) {
-    throw new DataHostError(`数据面自定义域名不支持通配符：${JSON.stringify(raw)}`)
+    throw new DataHostError(`${label}不支持通配符：${JSON.stringify(raw)}`)
   }
   if (host.length > MAX_HOST_LENGTH) {
-    throw new DataHostError(`数据面自定义域名过长（${host.length} > ${MAX_HOST_LENGTH}）`)
+    throw new DataHostError(`${label}过长（${host.length} > ${MAX_HOST_LENGTH}）`)
   }
   // 非 ASCII（含中文域名）要求 punycode：不做隐式转换，避免与证书名不一致
   if (/[^\x00-\x7f]/.test(host)) {
     throw new DataHostError(
-      `数据面自定义域名必须是 punycode 形式（当前含非 ASCII 字符：${JSON.stringify(raw)}）\n` +
+      `${label}必须是 punycode 形式（当前含非 ASCII 字符：${JSON.stringify(raw)}）\n` +
         '  → 例如 中文.example.com 请填写 xn--fiq228c.example.com'
     )
   }
   const labels = host.split('.')
   if (labels.length < 2) {
-    throw new DataHostError(`数据面自定义域名必须是完整域名（至少两级）：${JSON.stringify(raw)}`)
+    throw new DataHostError(`${label}必须是完整域名（至少两级）：${JSON.stringify(raw)}`)
   }
-  for (const label of labels) {
-    if (!label) throw new DataHostError(`数据面自定义域名含空标签：${JSON.stringify(raw)}`)
-    if (!LABEL_RE.test(label)) {
+  for (const part of labels) {
+    if (!part) throw new DataHostError(`${label}含空标签：${JSON.stringify(raw)}`)
+    if (!LABEL_RE.test(part)) {
       throw new DataHostError(
-        `数据面自定义域名含非法标签 ${JSON.stringify(label)}：${JSON.stringify(raw)}\n` +
+        `${label}含非法标签 ${JSON.stringify(part)}：${JSON.stringify(raw)}\n` +
           '  → 标签只允许小写字母、数字与连字符，且不能以连字符开头或结尾。'
       )
     }
@@ -80,9 +80,14 @@ export function normalizeDataHost(raw: string | undefined): string {
   // 纯数字 TLD / 全数字标签 -> 拒绝（IPv4 字面量）
   const tld = labels[labels.length - 1]!
   if (/^[0-9]+$/.test(tld)) {
-    throw new DataHostError(`数据面自定义域名不能是 IP 字面量：${JSON.stringify(raw)}`)
+    throw new DataHostError(`${label}不能是 IP 字面量：${JSON.stringify(raw)}`)
   }
   return host
+}
+
+/** 规范化并校验「控制面自定义域名」 */
+export function normalizePanelHost(raw: string | undefined): string {
+  return normalizeDataHost(raw, '控制面自定义域名')
 }
 
 /** 按标签边界做最长后缀匹配；`badexample.com` 不得匹配 `example.com` */
@@ -504,6 +509,64 @@ export async function ensurePagesDomainBinding(
       `绑定 Pages 自定义域名 ${host} 失败：${detail}\n` +
         '  → 同一个自定义域名只能挂在一个 Pages 项目上；' +
         '若它还在旧项目上，请先到 Cloudflare 控制台从旧项目移除。'
+    )
+  }
+}
+
+/**
+ * 为 Pages 自定义域名补齐指向 `<project>.pages.dev` 的 Proxied CNAME（尽力而为）。
+ *
+ * Cloudflare Dashboard 绑定自定义域名时会自动代建 CNAME，而 REST API
+ * `POST /pages/projects/{name}/domains` 不会自动建 DNS 记录 —— 缺 CNAME 时
+ * 域名会一直卡在 `initializing`。
+ *
+ * 安全纪律：
+ *   - 已存在指向目标的 CNAME → 复用；
+ *   - 无任何记录 → 自动创建 Proxied CNAME；
+ *   - 已存在其它记录 → 绝不覆盖/删除，仅告警提示用户手工核对；
+ *   - Token 缺少 `Zone / DNS / Edit` 权限 → 告警提示手工添加 CNAME，不阻断部署。
+ */
+export async function ensurePagesCnameRecord(
+  client: CloudflareClient,
+  zone: CloudflareZone | null,
+  host: string,
+  pagesTarget: string,
+  log: (m: string) => void = () => {},
+  warnings: string[] = []
+): Promise<void> {
+  const target = pagesTarget.trim().toLowerCase().replace(/\.$/, '')
+  if (!zone || !target || !target.endsWith('.pages.dev')) return
+  try {
+    const records = await client.getDnsRecords(zone.id, host)
+    const list = Array.isArray(records) ? records : []
+    const matched = list.find(
+      (r) =>
+        r.type === 'CNAME' &&
+        (r.content ?? '').trim().toLowerCase().replace(/\.$/, '') === target
+    )
+    if (matched) {
+      log(`  · DNS CNAME 记录已存在：${host} → ${target}，复用`)
+      return
+    }
+    if (list.length > 0) {
+      const summary = list.map((r) => `${r.type} ${r.content}`).join(', ')
+      warnings.push(
+        `域名 ${host} 已有其它 DNS 记录（${summary}），未自动覆盖；` +
+          `若自定义域名长期未生效，请将 ${host} 的 CNAME 指向 ${target}（Proxied）。`
+      )
+      return
+    }
+    await client.createDnsRecord(zone.id, {
+      type: 'CNAME',
+      name: host,
+      content: target,
+      proxied: true,
+    })
+    log(`  · 已自动创建 DNS CNAME 记录：${host} → ${target}（Proxied）`)
+  } catch (err) {
+    warnings.push(
+      `未能自动创建 ${host} 的 DNS CNAME 记录（${err instanceof Error ? err.message : String(err)}）；` +
+        `如域名持续待生效，请到 Cloudflare DNS 添加 CNAME：${host} → ${target}（Proxied）。`
     )
   }
 }

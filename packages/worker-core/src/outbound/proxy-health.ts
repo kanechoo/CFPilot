@@ -84,13 +84,18 @@ interface HealthState {
 
 /** isolate 级的健康记忆 */
 const HEALTH = new Map<string, HealthState>()
+const HEALTH_PRUNE_INTERVAL_MS = 30_000
+let lastHealthPruneAt = 0
 
 function prune(now: number, keepKey?: string): void {
   // 冷却刚过期时不立刻删记录（H-3）：半开试探再失败需沿用 fails 翻倍退避
-  for (const [key, state] of HEALTH) {
-    if (key === keepKey) continue
-    if (state.cooldownUntil <= now && now - state.lastFailAt >= FAIL_DECAY_MS) {
-      HEALTH.delete(key)
+  if (HEALTH.size >= MAX_ENTRIES || now - lastHealthPruneAt >= HEALTH_PRUNE_INTERVAL_MS) {
+    lastHealthPruneAt = now
+    for (const [key, state] of HEALTH) {
+      if (key === keepKey) continue
+      if (state.cooldownUntil <= now && now - state.lastFailAt >= FAIL_DECAY_MS) {
+        HEALTH.delete(key)
+      }
     }
   }
   while (HEALTH.size >= MAX_ENTRIES) {
@@ -162,4 +167,5 @@ export function filterHealthy<T>(
 /** 只给测试用 */
 export function clearProxyHealth(): void {
   HEALTH.clear()
+  lastHealthPruneAt = 0
 }

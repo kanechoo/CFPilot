@@ -3,7 +3,7 @@
   "version": "0.82.0",
   "private": true,
   "type": "module",
-  "description": "CFPilot — Cloudflare Workers 代理微内核 + 真连接优选面板 + 本地优选器 + 中文部署向导",
+  "description": "CFPilot — Cloudflare Workers / Pages 代理内核（VLESS-WS / VLESS-XHTTP / Trojan-WS）+ 控制面 + 极简部署 CLI",
   "license": "AGPL-3.0-only",
   "author": "CFPilot Contributors",
   "repository": {
@@ -13,49 +13,38 @@
   "keywords": [
     "cloudflare",
     "workers",
+    "pages",
     "vless",
     "trojan",
     "xhttp",
+    "websocket",
     "proxy",
-    "subscription",
-    "ip-optimization"
+    "subscription"
   ],
   "workspaces": [
     "packages/worker-core",
-    "packages/cli",
-    "packages/cli-mesh",
-    "packages/ui"
+    "packages/cli"
   ],
   "engines": {
     "node": ">=20.10.0"
   },
   "scripts": {
     "build": "npm run build --workspaces --if-present && node scripts/make-pages-zip.mjs",
+    "cli": "node packages/cli/dist/cli.js",
     "zip:pages": "node scripts/make-pages-zip.mjs",
-    "check:geosite": "node scripts/check-geosite.mjs",
     "build:worker": "npm run build -w @cfpilot/worker-core",
-    "deploy:workers": "node scripts/deploy-workers-poc.mjs",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "vitest run",
     "test:watch": "vitest",
     "dev": "npm run dev -w @cfpilot/worker-core",
-    "verify": "npm run build && node scripts/check-kernel-desensitize.mjs && node scripts/check-panel-bundle.mjs && node scripts/check-edge-relay.mjs && npm run typecheck && npm run test && node scripts/check-geosite.mjs && node scripts/check-log-panel.mjs && node scripts/check-adapter-contract.mjs && node scripts/check-adapter-shape.mjs && node scripts/check-adapter-session.mjs && node scripts/check-ui-integration.mjs && node scripts/check-build-version.mjs && node scripts/check-installer-flow.mjs && node scripts/check-release-notes.mjs && node scripts/check-xhttp-probe-marker.mjs && node scripts/check-copy-format.mjs packages/ui/src/index.html packages/worker-core/src/ui/panel.html && node scripts/check-html-tags.mjs packages/ui/src/index.html packages/worker-core/src/ui/panel.html && node scripts/gen-builtin-sources.mjs --check",
-    "check:edge-relay": "node scripts/check-edge-relay.mjs",
+    "verify": "npm run build && node scripts/check-kernel-desensitize.mjs && node scripts/check-panel-bundle.mjs && npm run typecheck && npm run test && node scripts/check-geosite.mjs && node scripts/check-build-version.mjs && node scripts/check-copy-format.mjs packages/worker-core/src/ui/panel.html && node scripts/check-html-tags.mjs packages/worker-core/src/ui/panel.html",
     "check:desensitize": "node scripts/check-kernel-desensitize.mjs",
     "check:panel-bundle": "node scripts/check-panel-bundle.mjs",
-    "check:log-panel": "node scripts/check-log-panel.mjs",
-    "check:xhttp-probe": "node scripts/check-xhttp-probe-marker.mjs",
-    "check:adapter": "node scripts/check-adapter-contract.mjs",
-    "check:adapter-shape": "node scripts/check-adapter-shape.mjs",
-    "check:ui": "node scripts/check-ui-integration.mjs",
+    "check:geosite": "node scripts/check-geosite.mjs",
+    "check:build-version": "node scripts/check-build-version.mjs",
     "version:sync": "node scripts/sync-version.mjs",
     "version:bump": "node scripts/bump-version.mjs",
-    "clean": "node scripts/clean.mjs",
-    "check:build-version": "node scripts/check-build-version.mjs",
-    "check:installer-flow": "node scripts/check-installer-flow.mjs",
-    "check:release-notes": "node scripts/check-release-notes.mjs",
-    "publish:npm": "node scripts/publish-npm.mjs cfpilot && node scripts/publish-npm.mjs cfpilot-mesh",
-    "verify:npm": "node scripts/verify-npm-publish.mjs"
+    "clean": "node scripts/clean.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261021.1",
@@ -67,10 +56,7 @@
     "yaml": "^2.9.1"
   },
   "allowScripts": {
-    "electron@33.4.11": true,
     "esbuild@0.28.2": true,
-    "workerd@1.20261019.1": true,
-    "app-builder-bin": true,
-    "7zip-bin": true
+    "workerd@1.20261019.1": true
   }
 }

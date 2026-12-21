@@ -56,7 +56,7 @@ describe('Surge profile 渲染', () => {
   })
 
   it('同时勾选 Trojan 时生成 Trojan-WS 行', () => {
-    const body = renderSurge(makeCtx({ config: { subVariants: 'vless-ws,trojan' } }))
+    const body = renderSurge(makeCtx({ config: { enableTrojan: true, subVariants: 'vless-ws,trojan' } }))
     const trojan = body.split('\n').find((line) => line.includes('= trojan,')) ?? ''
     expect(trojan).toContain('password=trojan-secret')
     expect(trojan).toContain('ws=true')

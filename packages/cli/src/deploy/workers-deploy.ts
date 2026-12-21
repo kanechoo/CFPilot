@@ -94,6 +94,7 @@ export function workersBindings(options: {
   uuid: string
   trojanPassword: string
   wsPath: string
+  enableWs?: boolean
   enableTrojan: boolean
   enableXhttp: boolean
   resolvePreferred?: boolean
@@ -105,6 +106,7 @@ export function workersBindings(options: {
     { type: 'plain_text', name: 'TROJAN_PASSWORD', text: options.trojanPassword },
     { type: 'plain_text', name: 'WS_PATH', text: options.wsPath },
     { type: 'plain_text', name: 'PATH', text: options.wsPath },
+    { type: 'plain_text', name: 'ENABLE_WS', text: String(Boolean(options.enableWs)) },
     { type: 'plain_text', name: 'ENABLE_TROJAN', text: String(options.enableTrojan) },
     { type: 'plain_text', name: 'ENABLE_XHTTP', text: String(options.enableXhttp) },
   ]
@@ -249,6 +251,54 @@ export async function findNodeHostClash(
     for (const domain of domains) {
       if (domain.service !== dataPlaneName && (domain.hostname ?? '').trim().toLowerCase() === target) {
         return `节点域名 ${host} 已绑定在账号里的另一个 Worker（${domain.service}）上，不能同时用作数据面节点域名`
+      }
+    }
+  } catch {
+    /* 读不到就跳过 */
+  }
+  return ''
+}
+
+/**
+ * 检查控制面自定义域名是否「串号」：已被数据面、账号内 Worker 或其它 Pages 项目占用。
+ *
+ * 返回空串表示没问题；否则返回可直接展示的原因。
+ */
+export async function findControlHostClash(
+  client: CloudflareClient,
+  accountId: string,
+  controlProject: string,
+  dataPlaneName: string,
+  host: string
+): Promise<string> {
+  const target = host.trim().toLowerCase()
+  if (!target) return ''
+  try {
+    const domains = await client.listWorkerDomains(accountId)
+    for (const domain of domains) {
+      if ((domain.hostname ?? '').trim().toLowerCase() === target) {
+        return `控制面自定义域名 ${host} 已绑定在 Worker（${domain.service}）上，不能同时用作控制面域名`
+      }
+    }
+  } catch {
+    /* 读不到就跳过 */
+  }
+  if (dataPlaneName) {
+    try {
+      const records = await client.listPagesDomainRecords(accountId, dataPlaneName)
+      if (records.some((d) => (d.name ?? '').trim().toLowerCase() === target)) {
+        return `控制面自定义域名 ${host} 已绑定在数据面 Pages 项目 ${dataPlaneName} 上，控制面与数据面不能共用同一域名`
+      }
+    } catch {
+      /* 读不到就跳过 */
+    }
+  }
+  try {
+    const projects = await client.listPagesProjects(accountId)
+    for (const project of projects) {
+      if (!project?.name || project.name === controlProject) continue
+      if ((project.domains ?? []).some((d) => d.trim().toLowerCase() === target)) {
+        return `控制面自定义域名 ${host} 已绑定在另一个 Pages 项目（${project.name}）上，请先解绑或换一个域名`
       }
     }
   } catch {

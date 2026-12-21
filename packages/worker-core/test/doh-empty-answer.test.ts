@@ -32,8 +32,32 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('A 记录多源聚合', () => {
-  it('两家境外 DoH 返回不同 CDN 的 IP 时全部保留（不再第一家即停）', async () => {
+describe('A 记录按需多源聚合', () => {
+  it('主源返回全 CF 网段时自动补查 dns.google 并保留混合 CDN 的非 CF IP', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        calls.push(url)
+        if (url.includes('cloudflare-dns.com')) {
+          return jsonResponse({ Status: 0, Answer: [{ type: 1, data: '172.66.0.227' }] })
+        }
+        if (url.includes('dns.google')) {
+          return jsonResponse({ Status: 0, Answer: [{ type: 1, data: '151.101.194.146' }] })
+        }
+        return jsonResponse({ Status: 0, Answer: [] })
+      })
+    )
+    const result = await resolveEndpointIps('mixed.example', 443)
+    expect(result).toEqual([
+      { hostname: '172.66.0.227', port: 443 },
+      { hostname: '151.101.194.146', port: 443 },
+    ])
+    // 主源全 CF 时补查 dns.google，且不碰国内 DoH
+    expect(calls.filter((u) => u.includes('type=A'))).toHaveLength(2)
+    expect(calls.some((u) => u.includes('alidns') || u.includes('doh.pub'))).toBe(false)
+  })
+
+  it('主源已返回非 CF 落地 IP 时立即返回，省掉第二次 DoH 解析', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string) => {
@@ -41,20 +65,13 @@ describe('A 记录多源聚合', () => {
         if (url.includes('cloudflare-dns.com')) {
           return jsonResponse({ Status: 0, Answer: [{ type: 1, data: '151.101.194.146' }] })
         }
-        if (url.includes('dns.google')) {
-          return jsonResponse({ Status: 0, Answer: [{ type: 1, data: '172.66.0.227' }] })
-        }
-        return jsonResponse({ Status: 0, Answer: [] })
+        return jsonResponse({ Status: 0, Answer: [{ type: 1, data: '172.66.0.227' }] })
       })
     )
-    const result = await resolveEndpointIps('mixed.example', 443)
-    expect(result).toEqual([
-      { hostname: '151.101.194.146', port: 443 },
-      { hostname: '172.66.0.227', port: 443 },
-    ])
-    // 并行问前两家，且不碰国内 DoH
-    expect(calls.filter((u) => u.includes('type=A'))).toHaveLength(2)
-    expect(calls.some((u) => u.includes('alidns') || u.includes('doh.pub'))).toBe(false)
+    const result = await resolveEndpointIps('direct-noncf.example', 443)
+    expect(result).toEqual([{ hostname: '151.101.194.146', port: 443 }])
+    expect(calls.filter((u) => u.includes('type=A'))).toHaveLength(1)
+    expect(calls.some((u) => u.includes('dns.google'))).toBe(false)
   })
 
   it('两家都网络失败时回落串行兜底链路', async () => {
@@ -89,8 +106,8 @@ describe('DoH 空应答短路', () => {
     const txtCalls = calls.filter((u) => u.includes('type=TXT'))
     expect(txtCalls).toHaveLength(1)
     expect(txtCalls[0]).toContain('cloudflare-dns.com')
-    // A 记录并行问前两家境外 DoH（多源聚合），但两家国内 DoH 完全不该被碰到
-    expect(calls.filter((u) => u.includes('type=A'))).toHaveLength(2)
+    // 权威空应答直接短路：A 记录同样只问主源，不碰第二家与国内 DoH
+    expect(calls.filter((u) => u.includes('type=A'))).toHaveLength(1)
     expect(calls.some((u) => u.includes('alidns') || u.includes('doh.pub'))).toBe(false)
   })
 
@@ -106,8 +123,8 @@ describe('DoH 空应答短路', () => {
     const result = await resolveEndpointIps('nxdomain.example', 443)
     expect(result).toEqual([])
     expect(calls.filter((u) => u.includes('type=TXT'))).toHaveLength(1)
-    // NXDOMAIN 是权威应答：A 只问前两家境外 DoH 并合并，不继续轮询国内
-    expect(calls.filter((u) => u.includes('type=A'))).toHaveLength(2)
+    // NXDOMAIN 是权威应答：A 记录主源返回即停，不继续轮询
+    expect(calls.filter((u) => u.includes('type=A'))).toHaveLength(1)
     expect(calls.some((u) => u.includes('alidns') || u.includes('doh.pub'))).toBe(false)
   })
 
@@ -157,25 +174,34 @@ describe('DoH 空应答短路', () => {
     ])
   })
 
-  it('同一域名的并发解析共用一个在途请求（singleflight，审计 B6）', async () => {
+  it('隔离跨请求在途 Promise（防 Workers I/O 上下文冲突），仅缓存已完成纯数据结果', async () => {
+    let seq = 0
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string) => {
         calls.push(url)
-        // 延迟一拍，确保 6 个并发解析都在首个完成前发起
+        const id = ++seq
+        // 模拟请求 A 提前取消/失败，验证请求 B 不会被共享在途 Promise 一起拖垮
         await new Promise((r) => setTimeout(r, 5))
+        if (id === 1 && url.includes('type=A')) throw new Error('request A cancelled')
         if (url.includes('type=TXT')) return jsonResponse({ Status: 0, Answer: [] })
         return jsonResponse({ Status: 0, Answer: [{ type: 1, data: '93.184.216.34' }] })
       })
     )
 
-    const results = await Promise.all(
-      Array.from({ length: 6 }, () => resolveEndpointIps('concurrent.example', 443))
-    )
-    for (const r of results) expect(r).toContainEqual({ hostname: '93.184.216.34', port: 443 })
-    // 6 并发共用一次解析：一次 TXT + 前两家 A（而非 6×3）
-    expect(calls.filter((u) => u.includes('type=TXT'))).toHaveLength(1)
-    expect(calls.filter((u) => u.includes('type=A'))).toHaveLength(2)
+    const [r1, r2] = await Promise.all([
+      resolveEndpointIps('isolated.example', 443, { skipTxt: true }),
+      resolveEndpointIps('isolated.example', 443, { skipTxt: true }),
+    ])
+    // 两者均能独立拿到结果，互不因对端取消产生跨请求 I/O 报错
+    expect(r1).toContainEqual({ hostname: '93.184.216.34', port: 443 })
+    expect(r2).toContainEqual({ hostname: '93.184.216.34', port: 443 })
+
+    // 完成后纯数据写入缓存，后续解析零 fetch 命中
+    const callsAfterWarmup = calls.length
+    const r3 = await resolveEndpointIps('isolated.example', 443, { skipTxt: true })
+    expect(r3).toEqual([{ hostname: '93.184.216.34', port: 443 }])
+    expect(calls.length).toBe(callsAfterWarmup)
   })
 
   it('空应答短缓存：重复解析不再发 DoH（负缓存，审计 B14）', async () => {

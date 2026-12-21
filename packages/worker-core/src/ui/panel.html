@@ -659,8 +659,8 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
           <div class="field">
             <label for="cfgXhttpMode">XHTTP 订阅模式</label>
             <select id="cfgXhttpMode" aria-describedby="cfgXhttpModeHelp">
-              <option value="packet-up">packet-up（分包上行，默认）</option>
-              <option value="stream-one">stream-one（单请求双工，省额度无跨实例风险）</option>
+              <option value="stream-one">stream-one（单请求双工，默认，省额度无跨实例风险）</option>
+              <option value="packet-up">packet-up（分包上行，高兼容）</option>
               <option value="stream-up">stream-up（上下行分离）</option>
             </select>
             <p class="hint" id="cfgXhttpModeHelp">服务端同时受理三种模式，仅控制订阅下发；CF 直连首选<code>stream-one</code>。</p>
@@ -781,17 +781,24 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         </div>
         <div class="check-group">
           <label class="check-pill"><input type="checkbox" id="cfgVarVlessWs" /> VLESS + WebSocket（全客户端通用）</label>
-<label class="check-pill"><input type="checkbox" id="cfgVarVlessXhttp" /> VLESS + XHTTP（新版 mihomo 1.19+ 支持）</label>
+          <label class="check-pill"><input type="checkbox" id="cfgVarVlessXhttp" checked /> VLESS + XHTTP（新版 mihomo 1.19+ 支持）</label>
           <label class="check-pill"><input type="checkbox" id="cfgVarTrojan" /> Trojan + WebSocket</label>
         </div>
         <p class="tip">
           订阅仅会为上方勾选的协议形态生成节点。若勾选 Trojan 或 XHTTP，请确保下方对应的服务端入站开关处于启用状态。
-          <br>全部未勾选，后端会回落到 VLESS + WebSocket（保证订阅不为空）。
-          <br><b>XHTTP 支持三种模式</b>：默认 packet-up，可选 stream-one 或 stream-up；流式模式保留默认 gRPC 流式请求头以避免 Cloudflare 边缘缓冲上行 POST。
+          <br>全部未勾选时，后端会优先回落到已启用的协议形态（默认 VLESS + XHTTP，保证订阅不为空）。
+          <br><b>XHTTP 支持三种模式</b>：默认 stream-one，可选 packet-up 或 stream-up；流式模式保留默认 gRPC 流式请求头以避免 Cloudflare 边缘缓冲上行 POST。
         </p>
       </div>
 
       <div class="grid" style="margin-top:12px">
+        <div class="switch-box" style="margin-bottom:0">
+          <div class="sw-info">
+            <label class="sw-title" for="cfgEnableWs">启用服务端 VLESS WebSocket 入站监听</label>
+            <div class="sw-desc">纯用 XHTTP 时可关闭此开关，避免旧订阅或测速流量占用 WS 连接槽位。</div>
+          </div>
+          <input type="checkbox" id="cfgEnableWs" />
+        </div>
         <div class="switch-box" style="margin-bottom:0">
           <div class="sw-info">
             <label class="sw-title" for="cfgEnableTrojan">启用服务端 Trojan 入站监听</label>
@@ -804,7 +811,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
             <label class="sw-title" for="cfgEnableXhttp">启用服务端 XHTTP 入站监听</label>
             <div class="sw-desc">允许数据面接收并处理 VLESS XHTTP 流式 POST 请求。</div>
           </div>
-          <input type="checkbox" id="cfgEnableXhttp" />
+          <input type="checkbox" id="cfgEnableXhttp" checked />
         </div>
       </div>
 
@@ -940,14 +947,21 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         <input type="checkbox" id="cfgEchOn" />
       </div>
 
+      <div class="switch-box">
+        <div class="sw-info">
+          <label class="sw-title" for="cfgSubUdp">开启订阅节点 UDP 支持（SUB_UDP）</label>
+          <div class="sw-desc">默认关闭，开启后按客户端内核差异自动适配：<b>Clash / Mihomo</b> 下发 <code>udp: true</code>；<b>sing-box</b> 保持 TCP/UDP 并为 VLESS 下发 <code>packet_encoding: "xudp"</code>（关闭时写入 <code>network: "tcp"</code>）；<b>Xray / 分享链接</b>附加 <code>udp=1</code>（Xray 出站原生支持 UDP）；<b>Surge</b> 附加 <code>udp-relay=true</code>。</div>
+        </div>
+        <input type="checkbox" id="cfgSubUdp" />
+      </div>
+
       <div class="grid" style="margin-top:12px">
         <div class="field">
           <label>单连接流量上限（MB，0 = 不限制）</label>
-          <input id="cfgDataBudget" type="number" min="0" max="102400" step="1" placeholder="512" />
+          <input id="cfgDataBudget" type="number" min="0" max="102400" step="1" placeholder="64" />
           <p class="tip">
-            <b>默认 512</b>。单连接累计传输超过该值即断开；
-            <b>下载大文件</b>超上限会断开一次，不支持断点续传的客户端可调高。
-            填 0 = 不限制，慢速客户端的数据会一直堆积，极端情况下触发内存上限（1101）。
+            <b>默认 64</b>（适配 Free 计划 10ms CPU 预算，附带块数温和轮换）。单连接累计传输达到上限即返回 1013 让客户端重连换新 CPU 预算；
+            <b>Paid 计划</b>可调高或填 0（不限制）。
           </p>
         </div>
         <div class="field">
@@ -1324,9 +1338,9 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     $('cfgWsPath').value = c.wsPath || '';
     $('cfgTrojanPath').value = c.trojanPath || '';
     $('cfgXhttpPath').value = c.xhttpPath || '';
-    var xMode = ['packet-up', 'stream-one', 'stream-up'].indexOf(c.xhttpMode) >= 0 ? c.xhttpMode : 'packet-up';
+    var xMode = ['packet-up', 'stream-one', 'stream-up'].indexOf(c.xhttpMode) >= 0 ? c.xhttpMode : 'stream-one';
     $('cfgXhttpMode').value = xMode;
-    var xPreset = ['cf-fast', 'cdn-compat', 'stream-split', 'custom'].indexOf(c.xhttpPreset) >= 0 ? c.xhttpPreset : 'cdn-compat';
+    var xPreset = ['cf-fast', 'cdn-compat', 'stream-split', 'custom'].indexOf(c.xhttpPreset) >= 0 ? c.xhttpPreset : 'cf-fast';
     $('cfgXhttpPreset').value = xPreset;
     $('cfgXhttpAlpn').value = ['h2', 'h3'].indexOf(c.xhttpAlpn) >= 0 ? c.xhttpAlpn : 'h2';
     $('cfgXhttpXmux').checked = c.xhttpXmux !== false;
@@ -1357,17 +1371,17 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         if (c.subTransport === 'xhttp' || c.subTransport === 'both') legacy.push('vless-xhttp');
       }
       if (c.subProtocol === 'trojan' || c.subProtocol === 'both') legacy.push('trojan');
-      variants = legacy.length ? legacy : ['vless-ws','vless-xhttp'];
+      variants = legacy.length ? legacy : ['vless-xhttp'];
     }
     $('cfgVarVlessWs').checked = variants.indexOf('vless-ws') >= 0;
     $('cfgVarVlessXhttp').checked = variants.indexOf('vless-xhttp') >= 0;
     $('cfgVarTrojan').checked = variants.indexOf('trojan') >= 0;
 
-    // 两个开关的默认值都按「未显式关闭即为开启」判断：
-    // 早期 XHTTP 用 `=== true`，而部署默认写的是 false，于是新建实例里这个开关永远是关的，
-    // 用户在面板里勾了也不生效（2026-10-28 报障）。现在部署默认 true，面板可随时关。
-    var trojanEnabled = c.enableTrojan !== false;
+    // 全新安装默认仅启用 XHTTP，关闭 WS 与 Trojan；面板可随时独立切换
+    var wsEnabled = c.enableWs === true;
+    var trojanEnabled = c.enableTrojan === true;
     var xhttpEnabled = c.enableXhttp !== false;
+    $('cfgEnableWs').checked = wsEnabled;
     $('cfgEnableTrojan').checked = trojanEnabled;
     $('cfgEnableXhttp').checked = xhttpEnabled;
 
@@ -1391,10 +1405,11 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     $('cfgEchHost').value = c.echHost || 'cloudflare-ech.com';
     $('cfgEchDns').value = c.echDns || '';
     syncEchFields();
+    $('cfgSubUdp').checked = c.subUdp === true;
     $('cfgConcurrent').checked = c.concurrentDial !== false;
     $('cfgResolvePreferred').checked = c.resolvePreferred !== false;
     $('cfgAggressiveRedial').checked = !!c.aggressiveRedial;
-    $('cfgDataBudget').value = c.dataBudgetMB == null ? 512 : c.dataBudgetMB;
+    $('cfgDataBudget').value = c.dataBudgetMB == null ? 64 : c.dataBudgetMB;
     var relayRedial = Number(c.relayRedialMax);
     $('cfgRelayRedial').value = String(Number.isFinite(relayRedial) ? Math.min(8, Math.max(1, Math.round(relayRedial))) : 2);
 
@@ -1691,6 +1706,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     { key: 'ech', id: 'cfgEchOn', bool: true },
     { key: 'echHost', id: 'cfgEchHost' },
     { key: 'echDns', id: 'cfgEchDns' },
+    { key: 'subUdp', id: 'cfgSubUdp', bool: true },
     { key: 'concurrentDial', id: 'cfgConcurrent', bool: true },
     { key: 'dataBudgetMB', id: 'cfgDataBudget' },
     { key: 'relayRedialMax', id: 'cfgRelayRedial' },
@@ -1731,8 +1747,9 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
       ech: $('cfgEchOn').checked,
       echHost: $('cfgEchHost').value.trim() || 'cloudflare-ech.com',
       echDns: $('cfgEchDns').value.trim(),
+      subUdp: $('cfgSubUdp').checked,
       concurrentDial: $('cfgConcurrent').checked,
-      dataBudgetMB: (function () { var raw = $('cfgDataBudget').value.trim(); if (!raw) return 512; var n = Math.round(Number(raw)); return Number.isFinite(n) ? Math.min(102400, Math.max(0, n)) : 512; })(),
+      dataBudgetMB: (function () { var raw = $('cfgDataBudget').value.trim(); if (!raw) return 64; var n = Math.round(Number(raw)); return Number.isFinite(n) ? Math.min(102400, Math.max(0, n)) : 64; })(),
       // 1-8 与 config-validate 同口径：面板先夹紧，后端再校验一次。
       relayRedialMax: Math.min(8, Math.max(1, Number($('cfgRelayRedial').value) || 2)),
       addApi: $('cfgAddApi').value,
@@ -1953,6 +1970,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
           $('cfgVarVlessXhttp').checked ? 'vless-xhttp' : '',
           $('cfgVarTrojan').checked ? 'trojan' : ''
         ].filter(Boolean).join(','),
+        enableWs: $('cfgEnableWs').checked,
         enableTrojan: $('cfgEnableTrojan').checked,
         enableXhttp: $('cfgEnableXhttp').checked
       }, '入站配置已保存');

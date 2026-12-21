@@ -34,11 +34,10 @@ import {
   ADMIN_PW_HASH_KEY,
   ADMIN_PW_PLAIN_KEY,
   ONE_TIME_TOKEN_PREFIX,
-  PANEL_PATH_KEY,
   PANEL_PATH_DEFAULT,
   SESSION_PREFIX,
 } from './config'
-import { randomHex, randomAlnum, sha256Hex, timingSafeEqual } from './util'
+import { randomHex, sha256Hex, timingSafeEqual } from './util'
 
 export const SESSION_COOKIE = 'cfpilot_sess'
 const SESSION_TTL = 60 * 60 * 24 // 24 小时
@@ -63,8 +62,6 @@ const KDF_PREFIX = 'pbkdf2'
 
 /** KV 陈旧读宽限期间的引导临时状态（只用于 KvStore；不替代持久化值）。 */
 const bootstrapState = {
-  panelAbsentSince: 0,
-  pendingPanelPath: null as string | null,
   passwordAbsentSince: 0,
   pendingPasswordHash: null as string | null,
   pendingGeneratedPassword: null as string | null,
@@ -165,51 +162,31 @@ function normalizePath(path: string): string {
 }
 
 /**
+ * 解析面板访问路径：仅以环境变量 `PANEL_PATH` 为准，未设置或为空时默认返回 `/`。
+ *
+ * 不再读写 KV 中的 `PANEL_PATH` 键，彻底消除「环境变量与 KV 双源并存、改完环境变量
+ * 重新部署仍被旧 KV 值覆盖」的冲突，同时支持根路径 `/` 零 KV 读写直接打开面板。
+ */
+export function resolvePanelPath(envPath?: string): string {
+  const trimmed = (envPath ?? '').trim()
+  if (!trimmed) return PANEL_PATH_DEFAULT
+  const normalized = normalizePath(trimmed)
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized
+}
+
+/**
  * 首次启动引导：确定面板路径与密码哈希。
  *
- * 优先级：**环境变量 > KV**。环境变量变化时会同步刷新 KV，
- * 这样「重新部署并注入新密码」能立即生效，不会被旧值挡住。
+ * - 面板路径：纯由环境变量 `PANEL_PATH` 决定（默认 `/`），不落盘 KV。
+ * - 面板密码：优先级 **环境变量 > KV**；环境变量变化时会同步刷新 KV。
  */
 export async function ensureBootstrap(
   store: Store,
   envPassword?: string,
   envPath?: string
 ): Promise<AuthContext> {
-  /* ---- 面板路径 ---- */
-  let panelPath = (await store.get(PANEL_PATH_KEY)) ?? ''
-  const envPathNorm = envPath && envPath.trim() ? normalizePath(envPath) : ''
-  if (envPathNorm) {
-    bootstrapState.panelAbsentSince = 0
-    bootstrapState.pendingPanelPath = null
-    // 环境变量优先：与 KV 不一致时以环境变量为准并回写
-    if (panelPath !== envPathNorm) {
-      panelPath = envPathNorm
-      await store.put(PANEL_PATH_KEY, panelPath)
-    }
-  } else if (panelPath) {
-    bootstrapState.panelAbsentSince = 0
-    bootstrapState.pendingPanelPath = null
-  } else if (!(store instanceof KvStore)) {
-    panelPath = normalizePath(`${PANEL_PATH_DEFAULT}-${randomAlnum(6)}`)
-    await store.put(PANEL_PATH_KEY, panelPath)
-  } else {
-    // KV 读不到键不等于首次引导：可能只是最终一致性传播窗口内的陈旧读。
-    const now = Date.now()
-    if (bootstrapState.panelAbsentSince === 0) bootstrapState.panelAbsentSince = now
-    if (now - bootstrapState.panelAbsentSince <= BOOTSTRAP_ABSENT_GRACE_MS) {
-      if (!bootstrapState.pendingPanelPath) {
-        bootstrapState.pendingPanelPath = normalizePath(`${PANEL_PATH_DEFAULT}-${randomAlnum(6)}`)
-      }
-      panelPath = bootstrapState.pendingPanelPath
-    } else {
-      // 宽限期满落盘时复用窗口内已展示过的 pendingPanelPath，避免用户首次打开的地址瞬间 404（H-5）
-      panelPath =
-        bootstrapState.pendingPanelPath ?? normalizePath(`${PANEL_PATH_DEFAULT}-${randomAlnum(6)}`)
-      await store.put(PANEL_PATH_KEY, panelPath)
-      bootstrapState.panelAbsentSince = 0
-      bootstrapState.pendingPanelPath = null
-    }
-  }
+  /* ---- 面板路径（纯环境变量，默认 /，不读写 KV） ---- */
+  const panelPath = resolvePanelPath(envPath)
 
   /* ---- 密码 ---- */
   // ⚠️ 这一段绝不能无条件写 KV —— 写入放大是三个因素叠加出来的：

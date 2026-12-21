@@ -20,11 +20,11 @@ ${NAME} deploy —— 双面部署（控制面 Pages + 数据面 Pages/Workers�
   --kv-title <title>     新建 KV 时使用的标题
   --new-kv               强制新建一个 KV 命名空间（用于部署第 2、3… 个实例）
   --list-kv              列出该账号下的 KV 与其中的 CFPilot 实例，不执行部署
-  --kernel-version <版本> 指定本次部署的内核版本（回滚用）
+  --kernel-version <版本> 指定远程内核版本（回滚用；不传 = 默认部署本地 build 产物）
                          取值：内核序号 202612051139 / 内核 tag kernel-v202612051139
-                         或发行版版本号 0.73.0；不传 = 自动用最新内核
-                         指定后不再自动选版，因此可以退回旧内核
-  --list-kernels         列出可指定的内核版本，不执行部署
+                         或发行版版本号 0.73.0
+  --remote-kernel        显式允许联网拉取远程 GitHub Release 内核（默认关闭，始终用本地构建）
+  --list-kernels         列出可指定的远程内核版本，不执行部署
 
   --control <name>       控制面 Pages 项目名（默认随机）
   --data <name>          数据面名称（Pages 项目名 / Worker 脚本名，默认随机）
@@ -37,7 +37,9 @@ ${NAME} deploy —— 双面部署（控制面 Pages + 数据面 Pages/Workers�
                          · pages：可选。留空则沿用项目已有自定义域名，
                            没有就用 <project>.pages.dev。
                          绑定成功后写进控制面 DATA_HOST，订阅里的节点地址用它。
-  --panel-path <path>    面板访问路径（默认随机）
+  --panel-host <host>    控制面自定义域名（可选，如 panel.example.com），绑定到控制面 Pages 项目
+                         若 Token 具备 Zone / DNS / Edit 权限，会自动创建指向 <control>.pages.dev 的 Proxied CNAME
+  --panel-path <path>    面板访问路径（默认 /，直接访问根路径即可打开；仅由环境变量 PANEL_PATH 决定）
   --mode <mode>          部署模式：auto（默认，自动判断）/ fresh（全新部署，自动新建 KV）/ update（强制更新）
   --force                忽略版本检查，强制重新部署
   --force-kv             跳过 KV 归属校验（明知该 KV 属于别的实例仍然继续）
@@ -74,7 +76,7 @@ ${NAME} deploy —— 双面部署（控制面 Pages + 数据面 Pages/Workers�
 版本跳过:
   每次构建会生成 git短hash-时间戳 的版本号并写入产物。
   线上版本一致、数据面形态未变、域名绑定与版本端点都确认可用时才跳过。
-  上次停在 domain-pending 或本次改了 --data-host 都不会跳过。
+  上次停在 domain-pending 或本次改了 --data-host / --panel-host / --panel-path 都不会跳过。
   加 --force 可强制重新部署。
 
 产物来源:

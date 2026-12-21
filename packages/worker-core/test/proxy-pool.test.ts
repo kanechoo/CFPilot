@@ -143,6 +143,7 @@ describe('数据面出站池汇总（逻辑与 routes/data.ts 的 collectProxies
     ech: false,
     echHost: 'cloudflare-ech.com',
     echDns: '',
+    subUdp: true,
   }
 
   it('PROXYIP 按直连落地汇总，SOCKS5/HTTP 各自按类型汇总', () => {

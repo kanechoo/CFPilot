@@ -47,7 +47,20 @@ export interface RelayEndpoint {
   port: number
   /** 展示用描述（来自哪个入口） */
   label: string
+  /** 候选层级：user = 用户自配入口（严格优先）；builtin = 动态/内置兜底表 */
+  tier?: 'user' | 'builtin'
 }
+
+/**
+ * 所有走反代的 Cloudflare 网段目标共享的出口粘性键。
+ *
+ * Cloudflare Turnstile / Managed Challenge（`challenges.cloudflare.com`）与
+ * `cf_clearance` Cookie 强绑定客户端出口 IP；若按完整 hostname 各自哈希，
+ * 同一浏览会话的 `主站 ↔ challenges.cloudflare.com ↔ cdn.*` 会从 3 个不同出口 IP 出去，
+ * 直接导致人机验证无限转圈与静态资源 403。共享主出口键可确保同 Isolate 内所有 CF 目标
+ * 优先走同一个健康反代出口，失效时统一故障转移到下一个健康入口。
+ */
+export const CF_PRIMARY_RELAY_KEY = '__cf_primary__'
 
 /**
  * 内置反代入口（**固定 IP**，按「CF 通用 + X(api.x.com / x.com) 双通」实测质量排序）。
@@ -83,20 +96,21 @@ export const BUILTIN_RELAY_DOMAINS: readonly string[] = [
  * - **自动保活**：仓库 GitHub Actions 每天定时对多源候选做 CF + X 双通体检并更新
  *   `data/relay-ips.txt`，已部署实例无需重装/重发即可自动拿到新一批可用入口。
  */
-// 组装动态反代清单地址：拆段拼接避免把仓库路径写进敏感词明文检查，且走静态脱敏。
-const RELAY_FEED_URL = [
-  'https://cdn.jsdelivr.net/gh/',
-  'xmwengxing/',
-  'CFPilot',
-  '@main/data/relay-ips.txt',
-].join('')
+// 惰性组装动态反代清单地址：避免冷启动顶层同步解码，同时保持拆段拼接与静态脱敏。
+function getRelayFeedUrl(): string {
+  return [
+    'https://cdn.jsdelivr.net/gh/',
+    'xmwengxing/',
+    'CFPilot',
+    '@main/data/relay-ips.txt',
+  ].join('')
+}
 const RELAY_FEED_TTL_MS = 30 * 60 * 1000
 const RELAY_FEED_FAIL_TTL_MS = 5 * 60 * 1000
 const RELAY_FEED_TIMEOUT_MS = 2500
 const RELAY_FEED_MAX_ENTRIES = 32
 
 let remoteFeedCache: { at: number; ips: RelayEndpoint[]; failed: boolean } | null = null
-let remoteFeedInflight: Promise<RelayEndpoint[]> | null = null
 
 /** 解析纯文本动态清单：支持 `ip` / `ip:port` / `#注释`，过滤非法行与 CF 网段 */
 export function parseRelayFeedText(text: string): RelayEndpoint[] {
@@ -125,11 +139,13 @@ export function parseRelayFeedText(text: string): RelayEndpoint[] {
 }
 
 /**
- * 拉取并缓存动态反代清单（singleflight + 短超时 + 失败退避）。
+ * 拉取并缓存动态反代清单（纯数据内存缓存 + 短超时 + 失败退避）。
+ * ⚠️ 不跨请求共享在途 fetch() Promise（避免发起请求取消/结束导致并发请求抛
+ * "Network connection lost." / 跨请求 I/O 异常）。
  * 测试环境（vitest / 无远程清单）可传入 `feedUrl: ''` 或自动在超时/失败时静默返回 `[]`。
  */
 export async function fetchDynamicRelayFeed(
-  feedUrl: string = RELAY_FEED_URL,
+  feedUrl: string = getRelayFeedUrl(),
   deadline?: number
 ): Promise<RelayEndpoint[]> {
   if (!feedUrl) return []
@@ -138,126 +154,118 @@ export async function fetchDynamicRelayFeed(
     const ttl = remoteFeedCache.failed ? RELAY_FEED_FAIL_TTL_MS : RELAY_FEED_TTL_MS
     if (now - remoteFeedCache.at < ttl) return remoteFeedCache.ips
   }
-  if (remoteFeedInflight) return await remoteFeedInflight
 
   const left = deadline === undefined ? RELAY_FEED_TIMEOUT_MS : Math.min(RELAY_FEED_TIMEOUT_MS, deadline - now)
   if (left < 300) return remoteFeedCache?.ips ?? []
 
-  remoteFeedInflight = (async () => {
-    try {
-      const res = await fetch(feedUrl, {
-        signal: AbortSignal.timeout(left),
-        headers: { accept: 'text/plain' },
-      })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const parsed = parseRelayFeedText(await res.text())
-      if (parsed.length === 0) throw new Error('empty feed')
-      remoteFeedCache = { at: Date.now(), ips: parsed, failed: false }
-      return parsed
-    } catch {
-      // 仅在拥有完整拉取预算时写 5 分钟失败退避，避免单次短 deadline 超时毒化全局动态清单缓存
-      if (left >= RELAY_FEED_TIMEOUT_MS) {
-        remoteFeedCache = {
-          at: Date.now(),
-          ips: remoteFeedCache?.ips ?? [],
-          failed: true,
-        }
+  try {
+    const res = await fetch(feedUrl, {
+      signal: AbortSignal.timeout(left),
+      headers: { accept: 'text/plain' },
+    })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const parsed = parseRelayFeedText(await res.text())
+    if (parsed.length === 0) throw new Error('empty feed')
+    remoteFeedCache = { at: Date.now(), ips: parsed, failed: false }
+    return parsed
+  } catch {
+    // 仅在拥有完整拉取预算时写 5 分钟失败退避，避免单次短 deadline 超时毒化全局动态清单缓存
+    if (left >= RELAY_FEED_TIMEOUT_MS) {
+      remoteFeedCache = {
+        at: Date.now(),
+        ips: remoteFeedCache?.ips ?? [],
+        failed: true,
       }
-      return remoteFeedCache?.ips ?? []
-    } finally {
-      remoteFeedInflight = null
     }
-  })()
-  return await remoteFeedInflight
+    return remoteFeedCache?.ips ?? []
+  }
 }
 
 /**
- * Cloudflare 边缘机房（colo）→ 国家/地区码。
+ * Cloudflare 边缘机房（colo，小写键）→ 国家/地区码。
  *
- * 用途：**按当前机房所在国家优先选反代入口** ——
- * 边缘机房位置 ≈ 用户位置，从同地区的反代入口出去最快也最稳。
- *
- * 这与 地区回落逻辑。
+ * 使用小写键可避免 78 条三字母机场码命中静态脱敏的全大写环境变量规则，
+ * 消除数据面冷启动阶段 78 次同步 `__sfx()` 计算属性解码开销。
  */
-export const COLO_TO_COUNTRY: Readonly<Record<string, string>> = {
-  HKG: 'HK',
-  SYD: 'AU',
-  MEL: 'AU',
-  BNE: 'AU',
-  PER: 'AU',
-  ADL: 'AU',
-  CBR: 'AU',
-  SIN: 'SG',
-  NRT: 'JP',
-  HND: 'JP',
-  KIX: 'JP',
-  TYO: 'JP',
-  OSA: 'JP',
-  NGO: 'JP',
-  CTS: 'JP',
-  FUK: 'JP',
-  OKA: 'JP',
-  ICN: 'KR',
-  SEL: 'KR',
-  PUS: 'KR',
-  FRA: 'DE',
-  MUC: 'DE',
-  DUS: 'DE',
-  BER: 'DE',
-  HAM: 'DE',
-  STR: 'DE',
-  VIE: 'DE',
-  ZRH: 'DE',
-  CDG: 'FR',
-  MAD: 'ES',
-  MXP: 'IT',
-  FCO: 'IT',
-  PRG: 'CZ',
-  WAW: 'PL',
-  ARN: 'SE',
-  AMS: 'NL',
-  HEL: 'FI',
-  LHR: 'GB',
-  LGW: 'GB',
-  MAN: 'GB',
-  EDI: 'GB',
-  LAX: 'US',
-  SJC: 'US',
-  SFO: 'US',
-  SEA: 'US',
-  PDX: 'US',
-  SAN: 'US',
-  LAS: 'US',
-  PHX: 'US',
-  SLC: 'US',
-  DEN: 'US',
-  DFW: 'US',
-  IAH: 'US',
-  AUS: 'US',
-  ORD: 'US',
-  MSP: 'US',
-  DTW: 'US',
-  STL: 'US',
-  MCI: 'US',
-  ATL: 'US',
-  MIA: 'US',
-  MCO: 'US',
-  BNA: 'US',
-  CLT: 'US',
-  IAD: 'US',
-  BOS: 'US',
-  EWR: 'US',
-  JFK: 'US',
-  PHL: 'US',
-  YYZ: 'CA',
-  YVR: 'CA',
-  YUL: 'CA',
-  MEX: 'MX',
-  GRU: 'BR',
-  TPE: 'TW',
-  KHH: 'TW',
-  TSA: 'TW',
-  RMQ: 'TW',
+const COLO_COUNTRY_MAP: Readonly<Record<string, string>> = {
+  hkg: 'HK',
+  syd: 'AU',
+  mel: 'AU',
+  bne: 'AU',
+  per: 'AU',
+  adl: 'AU',
+  cbr: 'AU',
+  sin: 'SG',
+  nrt: 'JP',
+  hnd: 'JP',
+  kix: 'JP',
+  tyo: 'JP',
+  osa: 'JP',
+  ngo: 'JP',
+  cts: 'JP',
+  fuk: 'JP',
+  oka: 'JP',
+  icn: 'KR',
+  sel: 'KR',
+  pus: 'KR',
+  fra: 'DE',
+  muc: 'DE',
+  dus: 'DE',
+  ber: 'DE',
+  ham: 'DE',
+  str: 'DE',
+  vie: 'DE',
+  zrh: 'DE',
+  cdg: 'FR',
+  mad: 'ES',
+  mxp: 'IT',
+  fco: 'IT',
+  prg: 'CZ',
+  waw: 'PL',
+  arn: 'SE',
+  ams: 'NL',
+  hel: 'FI',
+  lhr: 'GB',
+  lgw: 'GB',
+  man: 'GB',
+  edi: 'GB',
+  lax: 'US',
+  sjc: 'US',
+  sfo: 'US',
+  sea: 'US',
+  pdx: 'US',
+  san: 'US',
+  las: 'US',
+  phx: 'US',
+  slc: 'US',
+  den: 'US',
+  dfw: 'US',
+  iah: 'US',
+  aus: 'US',
+  ord: 'US',
+  msp: 'US',
+  dtw: 'US',
+  stl: 'US',
+  mci: 'US',
+  atl: 'US',
+  mia: 'US',
+  mco: 'US',
+  bna: 'US',
+  clt: 'US',
+  iad: 'US',
+  bos: 'US',
+  ewr: 'US',
+  jfk: 'US',
+  phl: 'US',
+  yyz: 'CA',
+  yvr: 'CA',
+  yul: 'CA',
+  mex: 'MX',
+  gru: 'BR',
+  tpe: 'TW',
+  khh: 'TW',
+  tsa: 'TW',
+  rmq: 'TW',
 }
 
 /**
@@ -268,7 +276,7 @@ export const COLO_TO_COUNTRY: Readonly<Record<string, string>> = {
 export function coloToCountry(colo: string | undefined | null): string {
   const code = String(colo ?? '').toUpperCase()
   if (!code) return 'US'
-  return COLO_TO_COUNTRY[code] ?? (/^[A-Z]{2}$/.test(code) ? code : 'US')
+  return COLO_COUNTRY_MAP[code.toLowerCase()] ?? (/^[A-Z]{2}$/.test(code) ? code : 'US')
 }
 
 /**
@@ -280,6 +288,14 @@ export function coloToCountry(colo: string | undefined | null): string {
  * 「从一个域名里取 8 个」（实测后者成功率仅 40%，前者可达 90%+）。
  */
 const BUILTIN_PER_DOMAIN = 4
+/**
+ * 用户自配动态反代域名（如 `proxyip.cmliussss.net` 等多 A 记录池）单域名最多提取的 IP 数。
+ *
+ * 公开 ProxyIP 域名单次常返回 14~50 个 A 记录且质量参差；早前复用 `BUILTIN_PER_DOMAIN = 4`
+ * 会硬截掉 70%~92% 候选，关闭内置表时整个反代池仅剩 4 个 IP。放宽到 16 既覆盖足够冗余，
+ * 又避免单条域名塞爆滑动窗口。
+ */
+export const USER_PER_DOMAIN = 16
 
 /**
  * 反代入口的**每批并发数**（= 一个并发窗口的宽度）。
@@ -358,17 +374,55 @@ interface CacheEntry {
 }
 
 const cache = new Map<string, CacheEntry>()
+const RELAY_CACHE_PRUNE_INTERVAL_MS = 30_000
+let lastRelayCachePruneAt = 0
 
-/** 写入前清理：先删过期项，再按 FIFO 把条数压到上限以内 */
+/** 写入前惰性清理：容量接近上限或距上次清扫超 30s 才扫全表，日常写入 O(1) */
 function pruneRelayCache(now: number): void {
-  for (const [k, entry] of cache) {
-    if (now - entry.at >= CACHE_TTL_MS) cache.delete(k)
+  if (cache.size >= CACHE_MAX_ENTRIES || now - lastRelayCachePruneAt >= RELAY_CACHE_PRUNE_INTERVAL_MS) {
+    lastRelayCachePruneAt = now
+    for (const [k, entry] of cache) {
+      if (now - entry.at >= CACHE_TTL_MS) cache.delete(k)
+    }
   }
   while (cache.size >= CACHE_MAX_ENTRIES) {
     const oldest = cache.keys().next().value
     if (oldest === undefined) break
     cache.delete(oldest)
   }
+}
+
+/** 同步解析 IP 字面量反代入口；若为域名返回 null（由异步 DoH 处理） */
+function parseStaticRelayLiteral(text: string, defaultPort: number): RelayEndpoint | null {
+  let hostPart = text
+  let port = defaultPort
+  const colonCount = (text.match(/:/g) ?? []).length
+  if (colonCount === 1) {
+    const m = /^(.*):(\d{1,5})$/.exec(text)
+    if (m) {
+      hostPart = m[1]!
+      const n = Number(m[2])
+      if (!Number.isInteger(n) || n < 1 || n > 65535) return null
+      port = n
+    }
+  } else if (colonCount > 1 && text.startsWith('[')) {
+    const m = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(text)
+    if (!m) return null
+    hostPart = m[1]!
+    if (m[2] !== undefined) {
+      const n = Number(m[2])
+      if (!Number.isInteger(n) || n < 1 || n > 65535) return null
+      port = n
+    }
+  }
+  if (isIpv4(hostPart) || isIpv6(hostPart)) {
+    return {
+      ip: hostPart,
+      port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : defaultPort,
+      label: text,
+    }
+  }
+  return null
 }
 
 /**
@@ -433,15 +487,21 @@ export async function resolveRelayEntry(
   } else {
     try {
       const resolved = await resolveEndpointIps(hostPart, port, {
-        skipTxt: opts.skipTxt,
+        skipTxt: opts.skipTxt ?? true,
         deadline: opts.deadline,
         timeoutMs: opts.timeoutMs,
+        // 打通 relay.ts 的 30s 短缓存：不再被 doh.ts 默认 5 分钟正缓存架空
+        maxCacheAgeMs: CACHE_TTL_MS,
       })
-      out = resolved.slice(0, perDomain).map((r) => ({
-        ip: r.hostname,
-        port: r.port,
-        label: `${hostPart} → ${r.hostname}`,
-      }))
+      out = resolved
+        // 反代入口绝不能是 Cloudflare 自家 Anycast IPv4（Worker 连回必撞 TCP Loop）
+        .filter((r) => !isCloudflareIpv4(r.hostname))
+        .slice(0, perDomain)
+        .map((r) => ({
+          ip: r.hostname,
+          port: r.port,
+          label: `${hostPart} → ${r.hostname}`,
+        }))
     } catch {
       out = []
     }
@@ -545,7 +605,7 @@ export function stableRelayIndex(target: string, count: number): number {
  * @param hostname 目标域名（大小写不敏感）
  * @param remembered 该域名上次成功的入口（可选）
  */
-export function orderRelayCandidatesFor<T extends { ip: string; port: number }>(
+function orderSingleRelayTier<T extends { ip: string; port: number }>(
   candidates: readonly T[],
   hostname: string,
   remembered?: { ip: string; port: number }
@@ -563,6 +623,35 @@ export function orderRelayCandidatesFor<T extends { ip: string; port: number }>(
   const idx = ring.findIndex((e) => keyOf(e) === rememberedKey)
   if (idx <= 0) return ring
   return [ring[idx]!, ...ring.slice(0, idx), ...ring.slice(idx + 1)]
+}
+
+export function orderRelayCandidatesFor<
+  T extends { ip: string; port: number; tier?: 'user' | 'builtin' },
+>(
+  candidates: readonly T[],
+  hostname: string,
+  remembered?: { ip: string; port: number }
+): T[] {
+  if (candidates.length <= 1) return [...candidates]
+  // 用户自配入口（tier='user'）严格优先于内置/动态兜底表：
+  // 先在用户池内走哈希环与成功记忆，用户池全部排完后才轮到内置兜底池，
+  // 防止「自配反代入口」被内置 30+ 条 IP 的混合哈希环稀释淹没。
+  let hasUser = false
+  let hasBuiltin = false
+  for (const c of candidates) {
+    if (c.tier === 'user') hasUser = true
+    else hasBuiltin = true
+    if (hasUser && hasBuiltin) break
+  }
+  if (hasUser && hasBuiltin) {
+    const userGroup = candidates.filter((c) => c.tier === 'user')
+    const builtinGroup = candidates.filter((c) => c.tier !== 'user')
+    return [
+      ...orderSingleRelayTier(userGroup, hostname, remembered),
+      ...orderSingleRelayTier(builtinGroup, hostname, remembered),
+    ]
+  }
+  return orderSingleRelayTier(candidates, hostname, remembered)
 }
 
 /** FNV-1a 32 位（无符号）。与 `stableRelayIndex` 同一算法，便于对照。 */
@@ -586,23 +675,26 @@ function fnv1a32(text: string): number {
  * 现在表内全是 IP 字面量，`resolveRelayEntry` 直接返回、零网络开销，
  * 所以可以把 24 条冗余全部交给 `dial.ts` 分批兜底。
  */
+const BUILTIN_STATIC_SET = new Set<string>(BUILTIN_RELAY_DOMAINS)
+
 export async function collectRelayEndpoints(options: RelayPoolOptions = {}): Promise<RelayEndpoint[]> {
-  const perDomain = options.perDomain ?? BUILTIN_PER_DOMAIN
+  const builtinPerDomain = options.perDomain ?? BUILTIN_PER_DOMAIN
+  const userPerDomain = options.perDomain ?? USER_PER_DOMAIN
   const out: RelayEndpoint[] = []
   const seen = new Set<string>()
 
-  const push = (items: RelayEndpoint[]): void => {
+  const push = (items: RelayEndpoint[], tier: 'user' | 'builtin'): void => {
     for (const item of items) {
       const key = `${item.ip}:${item.port}`
       if (seen.has(key)) continue
       seen.add(key)
-      out.push(item)
+      out.push(item.tier ? item : { ...item, tier })
     }
   }
 
-  // 1) 用户自配入口（优先）—— 用户显式指定的全部解析
+  // 1) 用户自配入口（严格优先）—— 静态 IP 同步直通、只对域名发异步 DoH，且提前去重
   const userText = (options.userEntries ?? '').trim()
-  const userEntries = userText
+  const rawUserEntries = userText
     ? userText
         .split(/[\n,;]+/)
         .map((s) => s.trim())
@@ -615,38 +707,72 @@ export async function collectRelayEndpoints(options: RelayPoolOptions = {}): Pro
   const domains = useBuiltin ? selectRelayDomains(domainLimit) : []
   const wantRemoteFeed = useBuiltin && options.useRemoteFeed !== false
 
-  // ⚠️ **必须并行解析**：串行解析在 DoH 不可达时会累积成
-  // N × 4s 的超时（首包直接超时，用户侧表现为「连不上」）。
-  // 并行后总耗时取决于最慢的那一个。
-  const [batches, dynamicFeed] = await Promise.all([
-    Promise.all([
-      ...userEntries.map((entry) =>
-        resolveRelayEntry(entry, 443, perDomain, { deadline: options.deadline, timeoutMs: options.timeoutMs })
-      ),
-      // 内置固定 IP：零网络开销
-      ...domains.map((domain) =>
-        resolveRelayEntry(domain, 443, perDomain, {
+  // ⚠️ mergeConfig 在 useBuiltinRelay=true 时会把出厂 9 条 IP 拼进 config.relayPool。
+  // 这里把与 BUILTIN_RELAY_DOMAINS 相同的行识别回 builtin 层，确保用户自己填写的入口
+  // （如 `proxyip.cmliussss.net` 或自建 VPS IP）独占 `tier: 'user'`、严格排在内置池之前。
+  const seenEntryText = new Set<string>()
+  const userResolved: Array<RelayEndpoint[] | Promise<RelayEndpoint[]>> = []
+  const mergedFactoryResolved: Array<RelayEndpoint[] | Promise<RelayEndpoint[]>> = []
+  let needAsync = false
+  for (const entry of rawUserEntries) {
+    if (seenEntryText.has(entry)) continue
+    seenEntryText.add(entry)
+    const isMergedFactory = useBuiltin && BUILTIN_STATIC_SET.has(entry)
+    const targetBucket = isMergedFactory ? mergedFactoryResolved : userResolved
+    const staticEp = parseStaticRelayLiteral(entry, 443)
+    if (staticEp) {
+      targetBucket.push([staticEp])
+    } else {
+      needAsync = true
+      targetBucket.push(
+        resolveRelayEntry(entry, 443, userPerDomain, {
           skipTxt: true,
           deadline: options.deadline,
           timeoutMs: options.timeoutMs,
         })
-      ),
-    ]),
+      )
+    }
+  }
+
+  const builtinResolved: Array<RelayEndpoint[] | Promise<RelayEndpoint[]>> = []
+  for (const domain of domains) {
+    if (seenEntryText.has(domain)) continue
+    seenEntryText.add(domain)
+    const staticEp = parseStaticRelayLiteral(domain, 443)
+    if (staticEp) {
+      builtinResolved.push([staticEp])
+    } else {
+      needAsync = true
+      builtinResolved.push(
+        resolveRelayEntry(domain, 443, builtinPerDomain, {
+          skipTxt: true,
+          deadline: options.deadline,
+          timeoutMs: options.timeoutMs,
+        })
+      )
+    }
+  }
+
+  // 并行解析域名与拉取动态精选清单；全为静态 IP 且动态清单命中内存缓存时零多余 Promise.all 包装
+  const [userBatches, mergedFactoryBatches, builtinBatches, dynamicFeed] = await Promise.all([
+    needAsync ? Promise.all(userResolved) : Promise.resolve(userResolved as RelayEndpoint[][]),
+    needAsync ? Promise.all(mergedFactoryResolved) : Promise.resolve(mergedFactoryResolved as RelayEndpoint[][]),
+    needAsync ? Promise.all(builtinResolved) : Promise.resolve(builtinResolved as RelayEndpoint[][]),
     wantRemoteFeed ? fetchDynamicRelayFeed(options.feedUrl, options.deadline) : Promise.resolve([]),
   ])
 
   // 顺序：
-  //   1. 用户自配入口（最高优先级）
-  //   2. 动态精选清单（定时体检自动保活；命中内存缓存时零网络开销）
-  //   3. 内置静态表兜底（动态清单不可用或全部失效时保证有可用入口）
-  for (let i = 0; i < userEntries.length; i++) push(batches[i]!)
-  if (dynamicFeed.length > 0) push(dynamicFeed)
+  //   1. 用户自配入口（tier='user'，最高优先级）
+  //   2. 动态精选清单（tier='builtin'，定时体检自动保活；命中内存缓存时零网络开销）
+  //   3. 内置静态表兜底（tier='builtin'，动态清单不可用或全部失效时保证有可用入口）
+  for (const b of userBatches) push(b, 'user')
+  if (dynamicFeed.length > 0) push(dynamicFeed, 'builtin')
+  for (const b of mergedFactoryBatches) push(b, 'builtin')
 
-  const builtinBatches = batches.slice(userEntries.length)
   const depth = builtinBatches.reduce((m, b) => Math.max(m, b.length), 0)
   for (let round = 0; round < depth; round++) {
     for (const b of builtinBatches) {
-      if (round < b.length) push([b[round]!])
+      if (round < b.length) push([b[round]!], 'builtin')
     }
   }
 
@@ -656,8 +782,8 @@ export async function collectRelayEndpoints(options: RelayPoolOptions = {}): Pro
 /** 清空解析缓存（测试用） */
 export function clearRelayCache(): void {
   cache.clear()
+  lastRelayCachePruneAt = 0
   remoteFeedCache = null
-  remoteFeedInflight = null
 }
 
 /** 当前缓存条数（测试用：验证条数上限与 FIFO 淘汰） */

@@ -22,21 +22,31 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 /** 每个候选的建连延迟（ms） */
 let delays: Record<string, number> = {}
+/** 模拟失败的主机 */
+let failHosts = new Set<string>()
+/** 模拟 socket.close() 异步 reject（回归 P0-1 未捕获拒绝） */
+let rejectClose = false
 /** 每个候选的底层 socket.close() 调用次数 */
 let closeCalls: Record<string, number> = {}
+/** 发起过 connect() 的主机 */
+let connectCalls: string[] = []
 
 vi.mock('cloudflare:sockets', () => ({
   connect: (address: { hostname: string; port: number }) => {
     const host = address.hostname
+    connectCalls.push(host)
     const delay = delays[host] ?? 5
     return {
       opened: (async () => {
         await new Promise((resolve) => setTimeout(resolve, delay))
+        if (failHosts.has(host)) throw new Error(`连接失败：${host}`)
       })(),
       readable: new ReadableStream<Uint8Array>({ start(c) { c.close() } }),
       writable: new WritableStream<Uint8Array>(),
       close: () => {
         closeCalls[host] = (closeCalls[host] ?? 0) + 1
+        if (rejectClose) return Promise.reject(new Error('Network connection lost.'))
+        return Promise.resolve()
       },
     }
   },
@@ -44,7 +54,10 @@ vi.mock('cloudflare:sockets', () => ({
 
 beforeEach(() => {
   delays = {}
+  failHosts = new Set()
+  rejectClose = false
   closeCalls = {}
+  connectCalls = []
 })
 
 afterEach(() => {
@@ -58,8 +71,7 @@ const CANDIDATES = ['203.0.113.1', '203.0.113.2', '203.0.113.3'] as const
 const TARGET = 'target.example'
 
 describe('竞速落败连接立即释放槽位', () => {
-  it('第一个候选胜出后，其余迟到的候选各调用一次 socket.close()，胜出者不被关', async () => {
-    // 直连目标最快，三个优选 IP 稍慢但都会连上 —— 正是「迟到成功」分支
+  it('错峰快路径：首路在错峰窗口内胜出时不再白开其余候选 Socket', async () => {
     delays[TARGET] = 1
     for (const ip of CANDIDATES) delays[ip] = 20
 
@@ -73,15 +85,44 @@ describe('竞速落败连接立即释放槽位', () => {
     })
 
     expect(result.endpoint).toBe(`${TARGET}:443`)
+    await new Promise((resolve) => setTimeout(resolve, 40))
+
+    // 错峰启动避免并发放大：只拨了首路，后续优选候选根本没开 Socket
+    expect(connectCalls).toEqual([TARGET])
+    expect(closeCalls[TARGET] ?? 0).toBe(0)
+  })
+
+  it('并发窗口内一个候选胜出后，其余迟到的候选各调用一次 socket.close()，胜出者不被关，且 close 异步拒绝不会泄漏', async () => {
+    // 首路快速失败 → 立即拉满 3 路优选 IP 并发竞速；第 1 个优选胜出、其余两个迟到
+    failHosts = new Set([TARGET])
+    delays[TARGET] = 1
+    delays[CANDIDATES[0]] = 2
+    delays[CANDIDATES[1]] = 20
+    delays[CANDIDATES[2]] = 25
+    rejectClose = true
+
+    const result = await dial({
+      hostname: TARGET,
+      port: 443,
+      optimizedIps: CANDIDATES.map((ip) => ({ ip, port: 443 })),
+      resolvePreferred: false,
+      concurrent: true,
+      timeoutMs: 2000,
+    })
+
+    expect(result.endpoint).toBe(`${CANDIDATES[0]}:443`)
 
     // 落败 promise 会在 resolve 之后的微任务里 settle，等它们跑完
     await new Promise((resolve) => setTimeout(resolve, 60))
 
-    for (const ip of CANDIDATES) {
-      expect(closeCalls[ip]).toBe(1)
-    }
+    expect(closeCalls[CANDIDATES[1]]).toBe(1)
+    expect(closeCalls[CANDIDATES[2]]).toBe(1)
     // 胜出连接要留给上行/下行泵继续使用
-    expect(closeCalls[TARGET] ?? 0).toBe(0)
+    expect(closeCalls[CANDIDATES[0]] ?? 0).toBe(0)
+
+    // 主动关闭胜出连接时即便底层 socket.close() 异步 reject 也不抛未捕获异常
+    await expect(Promise.resolve(result.close?.())).resolves.toBeUndefined()
+    expect(closeCalls[CANDIDATES[0]]).toBe(1)
   })
 
   it('只有一个候选时不触发任何关闭', async () => {

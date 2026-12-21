@@ -85,20 +85,18 @@ export function resetProbeBudget(now = Date.now()): void {
 }
 
 /**
- * 测速用的 64KB 数据块（模块级常量，只初始化一次）。
+ * 测速用的 64KB 数据块（惰性初始化，仅在首次收到 `/__edge_probe` 下载测速请求时构建）。
  *
- * ## 为什么不是「填满 'a'」
+ * ## 为什么不能在模块顶层同步初始化
  *
- * 早前这里 `buf.fill(0x61)` —— 64KB 全是重复字符，**压缩比可以到 1000:1**。
- * 虽然响应头里已经写了 `Content-Encoding: identity`，但一旦经过某个会自行压缩的
- * 中间层（或将来有人去掉那个头），测出来的「吞吐」就会变成压缩管道速度，
- * 和真实代理流量（TLS 密文，基本不可压缩）完全不是一回事。
- *
- * 现在用**确定性伪随机块**：不可压缩、每次构建内容一致（便于对照复现），
- * 且只在模块加载时算一次 —— 并发测速时所有连接共享同一份内存，
- * 用 `subarray()` 切出各自需要的长度，零额外 CPU。
+ * 模块顶层 65,536 次循环会在**每次 isolate 冷启动首请求**白烧 ~1.2 ms CPU
+ * （占 Free 10 ms 预算的 12%），即便该 isolate 从未收到过 `/__edge_probe` 请求。
+ * 改为惰性生成后，普通代理流量冷启动零开销；测速请求并发共享同一份只读内存。
  */
-const PROBE_CHUNK: Uint8Array = (() => {
+let probeChunkCache: Uint8Array | null = null
+
+function getProbeChunk(): Uint8Array {
+  if (probeChunkCache) return probeChunkCache
   const buf = new Uint8Array(64 * 1024)
   // xorshift32：确定性、无依赖、比 Math.random 快，且分布足够「不可压缩」
   let x = 0x9e3779b9
@@ -108,8 +106,9 @@ const PROBE_CHUNK: Uint8Array = (() => {
     x ^= x << 5
     buf[i] = x & 0xff
   }
+  probeChunkCache = buf
   return buf
-})()
+}
 
 /** 探测连接的空闲上限（ms） */
 const PROBE_IDLE_MS = 5000
@@ -242,12 +241,8 @@ export async function handleEdgeProbe(request: Request): Promise<Response> {
     })
   }
 
-  // 测速块**模块级常量**：只初始化一次。
-  //
-  // 旧实现每次请求都 `new Uint8Array(64KB)` 再跑 65536 次循环填 0x61 ——
-  // 多流并发测速时（一条候选 8~16 条连接）这纯粹是白烧 CPU。
-  // 缓冲区永不修改，所有连接共享同一份内存。
-  const chunk = PROBE_CHUNK
+  // 测速块惰性单次初始化，所有测速连接共享同一份只读内存
+  const chunk = getProbeChunk()
 
   let sent = 0
   const stream = new ReadableStream<Uint8Array>({

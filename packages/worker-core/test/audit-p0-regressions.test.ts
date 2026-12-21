@@ -341,6 +341,7 @@ describe('P0 审计回归：CSV / 订阅渲染 / 路由规则 / 配置与鉴权�
         trojanPassword: 'p,w#1;2',
         ech: true,
         clientFingerprint: 'chrome',
+        enableTrojan: true,
         subVariants: 'trojan',
       },
       domain: 'demo.pages.dev',

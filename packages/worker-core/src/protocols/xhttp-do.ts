@@ -21,14 +21,14 @@ export class EdgeSessionHub {
 
   async fetch(request: Request): Promise<Response> {
     try {
-      const runtime = await getCompiledDataPlane(this.env)
-      const url = new URL(request.url)
-      const route = parseXhttpRoute(url.pathname, runtime.xhttpBase)
-      if (!route || !runtime.config.enableXhttp) return neutralPage(200)
       const ctx =
         typeof this.state?.waitUntil === 'function'
           ? { waitUntil: (promise: Promise<unknown>) => this.state!.waitUntil!(promise) }
           : undefined
+      const runtime = await getCompiledDataPlane(this.env, ctx)
+      const url = new URL(request.url)
+      const route = parseXhttpRoute(url.pathname, runtime.xhttpBase)
+      if (!route || !runtime.config.enableXhttp) return neutralPage(200)
       return (
         (await handleXhttp(request, runtime.config, runtime.proxies, ctx, route)) ??
         neutralPage(200)

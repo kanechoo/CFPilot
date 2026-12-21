@@ -122,15 +122,32 @@ describe('relay 的流量熔断回调', () => {
 })
 
 describe('dataBudgetMB 配置项', () => {
-  it('默认 512MB 熔断，防止长连接吃穿账号 CPU 配额', () => {
-    expect(DEFAULT_CONFIG.dataBudgetMB).toBe(512)
-    expect(configFromEnv({} as Env).dataBudgetMB).toBe(512)
+  it('默认 64MB 熔断（适配 Free 10ms CPU 预算），防止长连接撞穿 CPU 配额', () => {
+    expect(DEFAULT_CONFIG.dataBudgetMB).toBe(64)
+    expect(configFromEnv({} as Env).dataBudgetMB).toBe(64)
   })
 
-  it('显式 0 关闭熔断（保留旧行为作为逃生口）', () => {
+  it('显式 0 关闭熔断（保留旧行为作为 Paid / 逃生口）', () => {
     expect(configFromEnv({ DATA_BUDGET_MB: '0' } as unknown as Env).dataBudgetMB).toBe(0)
     expect(mergeConfig(configFromEnv({} as Env), { dataBudgetMB: 0 }).dataBudgetMB).toBe(0)
     expect(new TrafficMeter(0).enabled).toBe(false)
+    expect(TrafficMeter.forDataBudget(0).enabled).toBe(false)
+  })
+
+  it('TrafficMeter.forDataBudget 同时提供字节与块数双维度保护', () => {
+    const meter = TrafficMeter.forDataBudget(1)
+    expect(meter.enabled).toBe(true)
+    // 小包洪泛：每块 100 字节远未达 1MB，但达到块数上限（512 块）即触发轮换
+    let hit = false
+    for (let i = 0; i < 600; i++) {
+      if (meter.add(100)) {
+        hit = true
+        break
+      }
+    }
+    expect(hit).toBe(true)
+    expect(meter.exceededBy).toBe('chunks')
+    expect(meter.chunks).toBe(513)
   })
 
   it('默认值真的会触发熔断（不是只改了配置数字）', () => {
@@ -150,7 +167,7 @@ describe('dataBudgetMB 配置项', () => {
     expect(mergeConfig(base, { dataBudgetMB: 256 }).dataBudgetMB).toBe(256)
     // 面板 / KV 里可能存成字符串
     expect(mergeConfig(base, { dataBudgetMB: '64' as unknown as number }).dataBudgetMB).toBe(64)
-    expect(mergeConfig(base, { dataBudgetMB: 'abc' as unknown as number }).dataBudgetMB).toBe(512)
+    expect(mergeConfig(base, { dataBudgetMB: 'abc' as unknown as number }).dataBudgetMB).toBe(64)
   })
 })
 

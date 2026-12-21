@@ -120,25 +120,33 @@ export function ipv4ToInt(ip: string): number | null {
   return value >>> 0
 }
 
-/** IPv4 网段表：[基址, 前缀长度, 类别, 原因] */
-const IPV4_RULES: ReadonlyArray<readonly [string, number, BlockedTargetKind, string]> = [
-  ['0.0.0.0', 8, 'unspecified', '未指定地址'],
-  ['10.0.0.0', 8, 'private', '私有网段'],
-  ['100.64.0.0', 10, 'cgnat', '运营商级 NAT 网段'],
-  ['127.0.0.0', 8, 'loopback', '环回地址'],
-  ['169.254.0.0', 16, 'link-local', '链路本地 / 云元数据地址'],
-  ['172.16.0.0', 12, 'private', '私有网段'],
-  ['192.168.0.0', 16, 'private', '私有网段'],
-  ['224.0.0.0', 4, 'multicast', '组播地址'],
-  ['240.0.0.0', 4, 'reserved', '保留地址'],
-]
+/** 惰性编译 IPv4 规则为 `[网络号, 掩码, 类别, 原因]`，消除冷启动顶层解码与热路径重复字符串拆分 */
+let compiledIpv4Rules: ReadonlyArray<readonly [number, number, BlockedTargetKind, string]> | null = null
+
+function getCompiledIpv4Rules(): ReadonlyArray<readonly [number, number, BlockedTargetKind, string]> {
+  if (compiledIpv4Rules) return compiledIpv4Rules
+  const rules: ReadonlyArray<readonly [string, number, BlockedTargetKind, string]> = [
+    ['0.0.0.0', 8, 'unspecified', '未指定地址'],
+    ['10.0.0.0', 8, 'private', '私有网段'],
+    ['100.64.0.0', 10, 'cgnat', '运营商级 NAT 网段'],
+    ['127.0.0.0', 8, 'loopback', '环回地址'],
+    ['169.254.0.0', 16, 'link-local', '链路本地 / 云元数据地址'],
+    ['172.16.0.0', 12, 'private', '私有网段'],
+    ['192.168.0.0', 16, 'private', '私有网段'],
+    ['224.0.0.0', 4, 'multicast', '组播地址'],
+    ['240.0.0.0', 4, 'reserved', '保留地址'],
+  ]
+  compiledIpv4Rules = rules.map(([base, prefix, kind, reason]) => {
+    const baseValue = ipv4ToInt(base) ?? 0
+    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0
+    return [((baseValue & mask) >>> 0), mask, kind, reason] as const
+  })
+  return compiledIpv4Rules
+}
 
 function checkIpv4Int(value: number): BlockedTarget | null {
-  for (const [base, prefix, kind, reason] of IPV4_RULES) {
-    const baseValue = ipv4ToInt(base)
-    if (baseValue === null) continue
-    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0
-    if (((value & mask) >>> 0) === ((baseValue & mask) >>> 0)) return { kind, reason }
+  for (const [net, mask, kind, reason] of getCompiledIpv4Rules()) {
+    if (((value & mask) >>> 0) === net) return { kind, reason }
   }
   return null
 }

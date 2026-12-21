@@ -8,19 +8,29 @@
 import type { Env, UserConfig } from '../types'
 import { createStore, type Store, } from '../store'
 import { loadConfig } from '../config'
-import { ensureBootstrap, type AuthContext } from '../auth'
+import { ensureBootstrap, resolvePanelPath, type AuthContext } from '../auth'
 import type { SubFormat } from '../sub-engine'
 import { parseProxyPool, type ProxyEndpoint } from '../outbound/proxy-pool'
 import { uuidToBytes } from '../protocols/vless'
 
 const CONFIG_TTL_MS = 15_000
+/**
+ * 数据面热路径预编译快照缓存策略：
+ * - 60s 内直接命中内存快照（相比 15s 降低 75% 热态 KV 读与 JSON.parse/mergeConfig CPU）；
+ * - 60s~300s 间命中 stale-while-revalidate：立即返回现有快照并由首个请求通过
+ *   `ctx.waitUntil` 发起单次后台刷新（仅使用当次请求的 env，绝不跨请求共享 I/O），
+ *   消除 `test delay` 等并发突发时的 KV 惊群穿透。
+ */
+const DATA_CONFIG_FRESH_MS = 60_000
+const DATA_CONFIG_STALE_MS = 300_000
+const DATA_REFRESH_GUARD_MS = 10_000
 const AUTH_TTL_MS = 60_000
 
 /**
- * 数据面热路径不可变预编译快照（15s TTL）。
+ * 数据面热路径不可变预编译快照（60s 鲜活 + 300s 后台静默刷新）。
  *
  * 将代理池正则解析、路径归一化、UUID 字节解码等从「每次请求重复做」收敛为
- * 「每 15 秒配置刷新做一次」，显著压低 packet-up/stream-one 的单请求 CPU 开销。
+ * 「按鲜活窗口刷新一次」，显著压低 packet-up/stream-one 的单请求 CPU 开销。
  */
 export interface CompiledDataPlane {
   readonly config: UserConfig
@@ -35,6 +45,9 @@ interface Caches {
   configAt: number
   compiled: CompiledDataPlane | null
   compiledAt: number
+  refreshing: boolean
+  refreshStartedAt: number
+  epoch: number
   auth: AuthContext | null
   authAt: number
 }
@@ -44,6 +57,9 @@ const caches: Caches = {
   configAt: 0,
   compiled: null,
   compiledAt: 0,
+  refreshing: false,
+  refreshStartedAt: 0,
+  epoch: 0,
   auth: null,
   authAt: 0,
 }
@@ -76,23 +92,55 @@ export function compileDataPlane(config: UserConfig): CompiledDataPlane {
   })
 }
 
-export async function getCompiledDataPlane(env: Env): Promise<CompiledDataPlane> {
-  const now = Date.now()
-  if (caches.compiled && now - caches.compiledAt < CONFIG_TTL_MS) return caches.compiled
+async function refreshCompiledDataPlane(env: Env, expectedEpoch: number): Promise<CompiledDataPlane> {
   const store = getStore(env)
-  const config = await getConfig(store, env)
+  const config = await loadConfig(store, env)
   const compiled = compileDataPlane(config)
-  caches.compiled = compiled
-  // 继承底层 config 的加载时刻，避免两层 15s 缓存叠加拉长到 30s 陈旧
-  caches.compiledAt = caches.configAt || now
+  if (caches.epoch === expectedEpoch) {
+    const at = Date.now()
+    caches.config = config
+    caches.configAt = at
+    caches.compiled = compiled
+    caches.compiledAt = at
+  }
   return compiled
 }
 
+export async function getCompiledDataPlane(
+  env: Env,
+  ctx?: { waitUntil(promise: Promise<unknown>): void }
+): Promise<CompiledDataPlane> {
+  const now = Date.now()
+  if (caches.compiled) {
+    const age = now - caches.compiledAt
+    if (age < DATA_CONFIG_FRESH_MS) return caches.compiled
+    if (age < DATA_CONFIG_STALE_MS && ctx?.waitUntil) {
+      if (!caches.refreshing || now - caches.refreshStartedAt >= DATA_REFRESH_GUARD_MS) {
+        caches.refreshing = true
+        caches.refreshStartedAt = now
+        const epoch = caches.epoch
+        ctx.waitUntil(
+          refreshCompiledDataPlane(env, epoch)
+            .catch(() => undefined)
+            .finally(() => {
+              if (caches.epoch === epoch) caches.refreshing = false
+            })
+        )
+      }
+      return caches.compiled
+    }
+  }
+  return await refreshCompiledDataPlane(env, caches.epoch)
+}
+
 export function invalidateConfig(): void {
+  caches.epoch += 1
   caches.config = null
   caches.configAt = 0
   caches.compiled = null
   caches.compiledAt = 0
+  caches.refreshing = false
+  caches.refreshStartedAt = 0
 }
 
 /**
@@ -117,7 +165,10 @@ export function invalidateAuth(): void {
 }
 
 export async function getAuth(store: Store, env: Env): Promise<AuthContext> {
-  if (caches.auth && Date.now() - caches.authAt < AUTH_TTL_MS) return caches.auth
+  const expectedPath = resolvePanelPath(env.PANEL_PATH)
+  if (caches.auth && Date.now() - caches.authAt < AUTH_TTL_MS && caches.auth.panelPath === expectedPath) {
+    return caches.auth
+  }
   const auth = await ensureBootstrap(store, env.PANEL_PASSWORD, env.PANEL_PATH)
   caches.auth = auth
   caches.authAt = Date.now()

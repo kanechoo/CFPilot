@@ -57,6 +57,8 @@ export class UplinkQueue {
 
   /** 已入队但尚未写完的字节数 */
   private queuedBytes = 0
+  /** 当前仍在链上排队/执行的任务数（用于判断队列是否完全空闲） */
+  private pendingTasks = 0
   /** 是否已经因超限停止接收（只回调一次，之后写入直接丢弃） */
   private overflowed = false
   private readonly maxQueuedBytes: number
@@ -74,8 +76,16 @@ export class UplinkQueue {
    * 内部链尾单独吞掉异常，只用于串行化。
    */
   run<T>(task: () => Promise<T>): Promise<T> {
+    this.pendingTasks++
     const result = this.tail.then(task)
-    this.tail = result.catch(() => undefined)
+    this.tail = result.then(
+      () => {
+        this.pendingTasks--
+      },
+      () => {
+        this.pendingTasks--
+      }
+    )
     return result
   }
 
@@ -108,5 +118,10 @@ export class UplinkQueue {
   /** 当前积压字节（诊断与测试用） */
   get queuedByteCount(): number {
     return this.queuedBytes
+  }
+
+  /** 队列当前完全空闲且未溢出（稳态直写快路径前置条件） */
+  get isIdle(): boolean {
+    return this.pendingTasks === 0 && this.queuedBytes === 0 && !this.overflowed
   }
 }

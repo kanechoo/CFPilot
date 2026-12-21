@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release 标签名（留空则使用 package.json 的版本号，例如 v0.82.0）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release Assets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build and verify
+        run: npm run verify
+
+      - name: Verify release artifacts exist
+        run: |
+          for f in CFPilot-control.zip CFPilot-dataplane.zip _worker.js; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Missing or empty release artifact: $f"
+              exit 1
+            fi
+          done
+          ls -lh CFPilot-control.zip CFPilot-dataplane.zip _worker.js
+
+      - name: Resolve release tag & notes
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            VER="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          BUILD_ID="$(node -e "import { readFileSync } from 'node:fs'; import { extractBuild } from './scripts/kernel-build-id.mjs'; console.log(extractBuild(readFileSync('packages/worker-core/dist/control.js', 'utf8')) || 'unknown')")"
+          CHECKSUMS="$(sha256sum CFPilot-control.zip CFPilot-dataplane.zip _worker.js)"
+
+          cat <<EOF > release_notes.md
+          ## CFPilot ${TAG}
+
+          内核构建指纹：\`${BUILD_ID}\`
+
+          ### 附件说明
+          - \`CFPilot-control.zip\` — 控制面（管理面板 + 订阅生成），用于 Cloudflare Pages 上传部署
+          - \`CFPilot-dataplane.zip\` — 数据面（VLESS-WS / VLESS-XHTTP / Trojan-WS），用于 Cloudflare Pages 上传部署
+          - \`_worker.js\` — 数据面脚本源码（与 \`CFPilot-dataplane.zip\` 内一致），用于 Cloudflare Workers 直接粘贴部署
+
+          ### SHA-256
+          \`\`\`
+          ${CHECKSUMS}
+          \`\`\`
+          EOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              CFPilot-control.zip \
+              CFPilot-dataplane.zip \
+              _worker.js \
+              --clobber
+            gh release edit "$TAG" --notes-file release_notes.md
+          else
+            gh release create "$TAG" \
+              CFPilot-control.zip \
+              CFPilot-dataplane.zip \
+              _worker.js \
+              --target "$GITHUB_SHA" \
+              --title "CFPilot ${TAG}" \
+              --notes-file release_notes.md
+          fi

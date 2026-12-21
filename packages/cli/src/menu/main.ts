@@ -1,5 +1,5 @@
 /**
- * 主菜单
+ * 主菜单（极简部署版）
  */
 
 import { NAME, VERSION } from '../shared/version'
@@ -11,8 +11,6 @@ type Action =
   | 'deploy-new'
   | 'deploy-update'
   | 'status'
-  | 'scan'
-  | 'relay'
   | 'change-password'
   | 'token-check'
   | 'config'
@@ -33,18 +31,16 @@ function statusLines(): string[] {
 export async function runMenu(): Promise<void> {
   for (;;) {
     clearScreen()
-    box(`${NAME} v${VERSION}`, ['Cloudflare Pages 代理部署与优选'], 52)
+    box(`${NAME} v${VERSION}`, ['Cloudflare 代理部署工具（Pages / Workers）'], 52)
     process.stdout.write('\n')
     process.stdout.write(c.gray('  当前状态\n'))
     for (const line of statusLines()) process.stdout.write(`  ${line}\n`)
     process.stdout.write('\n')
 
     const action = await select<Action>('请选择操作', [
-      { label: '部署新实例', value: 'deploy-new', hint: '全新部署一套 Pages 双项目' },
-      { label: '更新现有实例', value: 'deploy-update', hint: '沿用凭据，只更新内核' },
+      { label: '部署新实例', value: 'deploy-new', hint: '控制面 Pages + 数据面 Pages / Workers' },
+      { label: '更新现有实例', value: 'deploy-update', hint: '沿用凭据，更新内核或切换数据面形态' },
       { label: '查看实例状态', value: 'status', hint: '读取线上部署信息' },
-      { label: '本地优选（真连接测速）', value: 'scan', hint: '扫描可用 IP' },
-      { label: '反代优选（出站链路体检）', value: 'relay', hint: '测候选代理能否转发到你' },
       { label: '修改面板密码', value: 'change-password' },
       { label: '检查 Token 权限', value: 'token-check' },
       { label: '配置（Token / 账号 / KV）', value: 'config' },
@@ -74,16 +70,6 @@ export async function runMenu(): Promise<void> {
         case 'status': {
           const { menuStatus } = await import('./status')
           await menuStatus()
-          break
-        }
-        case 'scan': {
-          const { menuScan } = await import('./scan')
-          await menuScan()
-          break
-        }
-        case 'relay': {
-          const { menuRelayScan } = await import('./scan')
-          await menuRelayScan()
           break
         }
         case 'change-password': {

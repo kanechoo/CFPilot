@@ -63,9 +63,19 @@ describe('面板配置字段接线', () => {
     expect(block).not.toContain('enableXhttp')
   })
 
-  it('资源上限文案与当前默认值一致（默认 512，不再是「默认 0」）', () => {
-    expect(html).toContain('默认 512')
-    // 旧文案「默认 0 = 不限制」必须已被替换：改默认值却留着旧提示会误导用户
+  it('资源上限文案与当前默认值一致（默认 64，不再是「默认 0」或「默认 512」）', () => {
+    expect(html).toContain('默认 64')
     expect(html).not.toContain('默认 0 = 不限制')
+  })
+
+  it('节点 UDP 支持勾选框位于 ECH 开关下方，默认关闭且读/写/脏检测齐全', () => {
+    const echPos = html.indexOf('id="cfgEchOn"')
+    const udpPos = html.indexOf('id="cfgSubUdp"')
+    expect(echPos).toBeGreaterThan(0)
+    expect(udpPos).toBeGreaterThan(echPos)
+    expect(html).toContain('<input type="checkbox" id="cfgSubUdp" />')
+    expect(html).toContain("$('cfgSubUdp').checked = c.subUdp === true")
+    expect(html).toContain("{ key: 'subUdp', id: 'cfgSubUdp', bool: true }")
+    expect(html).toContain("subUdp: $('cfgSubUdp').checked")
   })
 })

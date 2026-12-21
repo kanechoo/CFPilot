@@ -89,22 +89,62 @@ export const DEFAULT_CPU_BUDGET_MS = 8
  * - 超限后由调用方主动结束连接（`close` / `error`），不是在这里抛异常 ——
  *   数据面没有可以捕获异常的调用栈，异常只会变成未处理拒绝。
  */
+/**
+ * 按字节预算折算的默认块数配额比例（每 MiB 允许 64 块，单连接下限 512 块）。
+ *
+ * 在 Cloudflare Workers Free（10 ms CPU/请求）上，真实 CPU 消耗同时受
+ * 「字节数」与「跨界块数（V8↔workerd C++ FFI）」双重驱动：
+ * 16 MiB 的 4 KiB 小包（4096 块）与 64 MiB 的 16 KiB 大包（4096 块）
+ * 消耗的跨界 CPU 几乎相同。引入块数上限可防止小包洪泛绕过字节预算直接击穿 10 ms。
+ */
+export const DEFAULT_CHUNKS_PER_MB = 64
+export const MIN_CHUNK_BUDGET = 512
+
 export class TrafficMeter {
   private total = 0
+  private chunkCount = 0
+  private hitReason: 'bytes' | 'chunks' | null = null
 
   /**
-   * @param limitBytes 上限字节数；<= 0 表示不限制
+   * @param limitBytes 上限字节数；<= 0 表示不限制字节
+   * @param limitChunks 上限块数；<= 0 表示不限制块数（默认 0，保持旧构造调用完全兼容）
    */
-  constructor(private readonly limitBytes: number) {}
+  constructor(
+    private readonly limitBytes: number,
+    private readonly limitChunks: number = 0
+  ) {}
 
-  /** 是否设置了上限 */
+  /**
+   * 按 `dataBudgetMB` 构造字节 + 块数双维度计量器。
+   * `<= 0`（Paid 套餐或显式关闭）时同时关闭字节与块数两项限制。
+   */
+  static forDataBudget(dataBudgetMB: number): TrafficMeter {
+    if (!Number.isFinite(dataBudgetMB) || dataBudgetMB <= 0) {
+      return new TrafficMeter(0, 0)
+    }
+    const limitBytes = dataBudgetMB * 1024 * 1024
+    const limitChunks = Math.max(MIN_CHUNK_BUDGET, Math.round(dataBudgetMB * DEFAULT_CHUNKS_PER_MB))
+    return new TrafficMeter(limitBytes, limitChunks)
+  }
+
+  /** 是否设置了上限（字节或块数任一开启） */
   get enabled(): boolean {
-    return this.limitBytes > 0
+    return this.limitBytes > 0 || this.limitChunks > 0
   }
 
   /** 已计量字节数 */
   get bytes(): number {
     return this.total
+  }
+
+  /** 已计量块数 */
+  get chunks(): number {
+    return this.chunkCount
+  }
+
+  /** 触发超限的维度（未超限时为 null） */
+  get exceededBy(): 'bytes' | 'chunks' | null {
+    return this.hitReason
   }
 
   /**
@@ -113,9 +153,18 @@ export class TrafficMeter {
    * @returns true 表示**本次记录后已超限**，调用方应立即结束连接
    */
   add(bytes: number): boolean {
-    if (this.limitBytes <= 0 || bytes <= 0) return false
+    if ((this.limitBytes <= 0 && this.limitChunks <= 0) || bytes <= 0) return false
     this.total += bytes
-    return this.total > this.limitBytes
+    this.chunkCount += 1
+    if (this.limitBytes > 0 && this.total > this.limitBytes) {
+      this.hitReason = 'bytes'
+      return true
+    }
+    if (this.limitChunks > 0 && this.chunkCount > this.limitChunks) {
+      this.hitReason = 'chunks'
+      return true
+    }
+    return false
   }
 }
 

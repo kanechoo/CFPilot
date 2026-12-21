@@ -37,6 +37,7 @@
  * 所以必须交给 `outbound/route.ts` 做降权处理，不能直接信。
  */
 import { isIpv4, isIpv6 } from '../protocols/address'
+import { isCloudflareIpv4 } from './route'
 
 /**
  * TXT 优选库列表的**结束哨兵**。
@@ -108,14 +109,9 @@ interface CacheEntry {
 
 const cache = new Map<string, CacheEntry>()
 
-/**
- * 在途解析 Promise 表（singleflight，审计 B6）。
- *
- * 同一未缓存域名的 N 条并发连接原先各自发 TXT+A（最多 8 次子请求），
- * 浏览器 6 并发即可吃掉大量 50 子请求配额并倍增首包延迟。
- * 现在并发解析共用同一个在途 Promise，每类型只发一次查询。
- */
-const inflight = new Map<string, Promise<DnsAnswer[]>>()
+/** 惰性清扫节流时刻（避免每次写缓存都 O(N) 遍历全表） */
+const CACHE_PRUNE_INTERVAL_MS = 30_000
+let lastCachePruneAt = 0
 
 /** 缓存条目的有效 TTL：正结果长缓存，负结果短缓存。 */
 function entryTtl(entry: CacheEntry): number {
@@ -147,6 +143,13 @@ export interface ResolveEndpointOptions {
    * 但 14 个域名就是 14 次 —— 免费计划单请求 50 次子请求的配额仍要省着用。
    */
   skipTxt?: boolean
+  /**
+   * 缓存最大有效时长上限（ms，可选；默认沿用模块内置 5 分钟正缓存 / 30 秒负缓存）。
+   *
+   * 用于动态反代域名（如 `proxyip.cmliussss.net` 这类高频轮换的 A 记录池）：
+   * 避免 `relay.ts` 的 30 秒短缓存过期后仍被 `doh.ts` 的 5 分钟缓存锁死在已失效 IP 上。
+   */
+  maxCacheAgeMs?: number
 }
 
 /** 判断是否 IPv4 / IPv6 字面量 */
@@ -258,50 +261,60 @@ async function queryAll(
 }
 
 /**
- * A 记录**多源聚合**：并行问前两家境外 DoH，合并去重。
+ * A 记录按需多源查询：优先单查主境外 DoH（`cloudflare-dns.com`），
+ * 仅在主源返回全 CF 网段 IP 或网络失败时补查 `dns.google` 并合并去重。
  *
- * ## 为什么 A 不能「第一家即停」
+ * ## 为什么改为「主源优先、按需补查」
  *
- * 有些站点把流量分散在多家 CDN 上，DNS 逐次轮询返回其中一批 IP
- * （真机实测：同一个域名，A 家返回 Fastly 段、B 家返回 Cloudflare 段）。
- * 而这两类落地节点的待遇可能完全不同：一类稳定放行，另一类会被站点自己的
- * Bot 管理按出口判定并直接 403。**只取第一家，就等于把「这次能不能打开」
- * 押在 DNS 轮询结果上** —— 表现为「有时能打开，刷新一下又不行」。
- * 并行问两家、把两类 IP 都拿到，后面的选路才能稳定地挑可用的一类。
- *
- * ## 语义边界（与 queryAll 的短路优化不冲突）
- *
- * - TXT 仍走 `queryAll` 的「第一家权威应答即停」—— TXT 是优选 IP 库，
- *   绝大多数域名没有这一项，串行跨回国查询是真机首包延迟的主因，必须保留短路。
- * - 这里**并行**问前两家（不串行累加延迟），且只多一次子请求。
- * - 任一家给出权威应答（哪怕为空）就以聚合结果为准：
- *   NXDOMAIN / 空应答不会被误判成「查询失败」而继续轮询国内 DoH。
- * - 只有**两家都网络失败**（null）才回落到原有的串行兜底链路。
+ * - 若主源已返回至少一个非 CF 网段 IP，直接返回即可（省掉 50% 的 DoH
+ *   `fetch` + `JSON.parse` CPU 与子请求配额）；
+ * - 若主源返回的全是 CF 网段（典型多 CDN 混合站点，另一家 DoH 可能返回
+ *   Fastly/Akamai 等可直接出站的网段），再补查 `dns.google` 合并两家结果，
+ *   保留多 CDN 容错能力；
+ * - 若主源返回权威空应答（NXDOMAIN / NODATA），立即短路不碰第二家与国内 DoH；
+ * - 若两家境外 DoH 均网络失败，回落剩余国内 DoH 串行兜底（不再重查前两家）。
  */
 async function queryAllA(name: string, opts: ResolveEndpointOptions): Promise<QueryOutcome> {
-  // 与 queryAll 一致：预算耗尽时一次查询都不发起（已在飞的不受控，但至少不新增）
   if (opts.deadline !== undefined && Date.now() >= opts.deadline) {
     return { records: [], authoritative: false }
   }
-  const providers = DOH_PROVIDERS.slice(0, 2)
   const perQuery = opts.timeoutMs ?? DOH_TIMEOUT_MS
-  const remaining = opts.deadline !== undefined ? opts.deadline - Date.now() : Number.POSITIVE_INFINITY
-  const budget = Math.max(50, Math.min(perQuery, remaining))
-  const results = await Promise.all(providers.map((p) => dohQuery(p, name, 'A', budget)))
+  const remainingOf = (): number =>
+    opts.deadline !== undefined ? opts.deadline - Date.now() : Number.POSITIVE_INFINITY
+  const budgetOf = (): number => Math.max(50, Math.min(perQuery, remainingOf()))
 
-  const merged: string[] = []
-  const seen = new Set<string>()
-  let authoritative = false
-  for (const answers of results) {
-    if (answers === null) continue
-    authoritative = true
-    for (const ip of answers) {
-      if (seen.has(ip)) continue
-      seen.add(ip)
-      merged.push(ip)
+  const primary = await dohQuery(DOH_PROVIDERS[0]!, name, 'A', budgetOf())
+  if (primary !== null) {
+    // 权威空应答（NXDOMAIN/NODATA）或已拿到至少一个非 CF 落地 IP → 无需再查第二家
+    const allCf = primary.length > 0 && primary.every((ip) => isCloudflareIpv4(ip))
+    if (!allCf) {
+      return { records: primary, authoritative: true }
+    }
+    // 主源全为 CF 网段 → 若预算尚余，补查 dns.google 探测是否存在非 CF 混合 CDN 落点
+    if (opts.deadline === undefined || Date.now() < opts.deadline) {
+      const secondary = await dohQuery(DOH_PROVIDERS[1]!, name, 'A', budgetOf())
+      if (secondary && secondary.length > 0) {
+        const merged: string[] = [...primary]
+        const seen = new Set<string>(primary)
+        for (const ip of secondary) {
+          if (seen.has(ip)) continue
+          seen.add(ip)
+          merged.push(ip)
+        }
+        return { records: merged, authoritative: true }
+      }
+    }
+    return { records: primary, authoritative: true }
+  }
+
+  // 主源网络失败 → 尝试第二家境外 DoH
+  if (opts.deadline === undefined || Date.now() < opts.deadline) {
+    const secondary = await dohQuery(DOH_PROVIDERS[1]!, name, 'A', budgetOf())
+    if (secondary !== null) {
+      return { records: secondary, authoritative: true }
     }
   }
-  if (authoritative) return { records: merged, authoritative: true }
+
   // 两家境外 DoH 都网络失败 → 仅回落剩余国内 DoH，不再重查前两家（M-10）
   return await queryAll(name, 'A', opts, DOH_PROVIDERS.slice(2))
 }
@@ -379,22 +392,25 @@ export async function resolveEndpointIps(
   // 缓存键含小写域名与 skipTxt 标志，避免大小写分裂及 skipTxt=true/false 串扰（M-10）
   const key = `${normalized}:${port}:${opts.skipTxt ? 'notxt' : 'txt'}`
   const hit = cache.get(key)
-  if (hit && Date.now() - hit.at < entryTtl(hit)) {
+  const hitMaxAge =
+    hit && opts.maxCacheAgeMs !== undefined
+      ? Math.min(entryTtl(hit), Math.max(0, opts.maxCacheAgeMs))
+      : hit
+        ? entryTtl(hit)
+        : 0
+  if (hit && Date.now() - hit.at < hitMaxAge) {
     // 命中即移到末尾，让「最久没用」排在最前，淘汰时近似 LRU
     cache.delete(key)
     cache.set(key, hit)
     return hit.ips
   }
 
-  // singleflight：同一域名的并发解析共用一个在途 Promise（审计 B6），
-  // 避免 N 条并发连接各自发 TXT+A 打穿子请求配额、倍增首包延迟。
-  const existing = inflight.get(key)
-  if (existing) return existing
-  const task = resolveUncached(target, port, key, opts).finally(() => {
-    inflight.delete(key)
-  })
-  inflight.set(key, task)
-  return task
+  // ⚠️ 禁止跨请求共享在途 fetch() Promise：
+  // Cloudflare Workers 规定每次 fetch() 属于发起请求的 I/O 上下文；
+  // 跨请求复用在途 Promise 在发起请求提前取消/结束时会让等待方撞
+  // "Network connection lost." / "Cannot perform I/O on behalf of a different request"。
+  // 模块级缓存只存已完成解析的纯数据结果（cache），绝不挂在途 Promise。
+  return await resolveUncached(target, port, key, opts)
 }
 
 /** 实际发起 DoH 查询并写缓存（含负缓存）。由 resolveEndpointIps 经 singleflight 调用。 */
@@ -474,8 +490,11 @@ async function resolveUncached(
   // 表现却是「刚才还能打开，刷新一下全部 -1」。
   if (deduped.length > 0 || aOutcome.authoritative) {
     const now = Date.now()
-    for (const [k, v] of cache) {
-      if (now - v.at >= entryTtl(v)) cache.delete(k)
+    if (cache.size >= CACHE_MAX_ENTRIES || now - lastCachePruneAt >= CACHE_PRUNE_INTERVAL_MS) {
+      lastCachePruneAt = now
+      for (const [k, v] of cache) {
+        if (now - v.at >= entryTtl(v)) cache.delete(k)
+      }
     }
     while (cache.size >= CACHE_MAX_ENTRIES) {
       const oldest = cache.keys().next().value
@@ -490,5 +509,5 @@ async function resolveUncached(
 /** 清空解析缓存（测试用） */
 export function clearDnsCache(): void {
   cache.clear()
-  inflight.clear()
+  lastCachePruneAt = 0
 }

@@ -234,10 +234,10 @@ describe('拨号并发宽度收敛到平台上限（6 条）', () => {
     const message = (caught as Error).message
     expect(message.length).toBeGreaterThan(0)
     // 总候选数 / 并发宽度 / 具体失败原因都要保留（诊断不能丢）。
-    // P1 #7 后改为滑动窗口，错误文案里的「分 N 批」变成「最多 6 个并发」。
+    // 主直连/优选组收敛到 DIRECT_CONCURRENT_WIDTH（3）以消除无谓败者 Socket 放大。
     expect(message).toContain('均失败')
     expect(message).toContain('滑动窗口')
-    expect(message).toContain('最多 6 个并发')
+    expect(message).toContain('最多 3 个并发')
     expect(message).toContain('连接失败')
     expect(message).toContain(OPTIMIZED_HOSTS[0]!)
   })

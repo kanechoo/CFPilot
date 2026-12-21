@@ -65,18 +65,24 @@ describe('ensureBootstrap 凭据优先级', () => {
     expect(await store.get(ADMIN_PW_PLAIN_KEY)).toBeNull()
   })
 
-  it('KV 已有旧值时，环境变量覆盖它（核心回归）', async () => {
+  it('KV 已有旧值时，环境变量覆盖密码且 PANEL_PATH 不再写入或被 KV 劫持（核心回归）', async () => {
     const store = new MemoryStore()
+    // 模拟历史版本在 KV 中残留的 PANEL_PATH
+    await store.put(PANEL_PATH_KEY, '/p-legacy-kv')
     // 先按旧凭据引导一次
     await ensureBootstrap(store, 'old-password', '/p-old')
-    expect(await store.get(PANEL_PATH_KEY)).toBe('/p-old')
 
-    // 重新部署并注入新凭据：必须生效
+    // 重新部署并注入新凭据：必须生效；PANEL_PATH 仅由环境变量决定，不写入 KV
     const ctx = await ensureBootstrap(store, 'new-password', '/p-new')
     expect(ctx.panelPath).toBe('/p-new')
     expect(await verifyPassword(ctx, 'new-password')).toBe(true)
     expect(await verifyPassword(ctx, 'old-password')).toBe(false)
-    expect(await store.get(PANEL_PATH_KEY)).toBe('/p-new')
+    // KV 中残留的旧 PANEL_PATH 不会被新引导覆写，也不会覆盖环境变量
+    expect(await store.get(PANEL_PATH_KEY)).toBe('/p-legacy-kv')
+
+    // 删掉 PANEL_PATH 环境变量后，直接回落默认根路径 /，不再被 KV 旧值劫持
+    const ctxDefault = await ensureBootstrap(store, 'new-password', undefined)
+    expect(ctxDefault.panelPath).toBe('/')
   })
 
   it('环境变量变化后会清掉 KV 里的明文副本', async () => {
@@ -99,28 +105,32 @@ describe('ensureBootstrap 凭据优先级', () => {
     expect(await verifyPassword(ctx, ctx.generatedPassword!)).toBe(true)
   })
 
-  it('环境变量未提供路径时沿用 KV 里的路径', async () => {
+  it('环境变量未提供 PANEL_PATH 时默认返回根路径 /（忽略 KV 旧值）', async () => {
     const store = new MemoryStore()
+    await store.put(PANEL_PATH_KEY, '/p-stale-kv')
     await ensureBootstrap(store, 'pw1', '/p-keep')
     const ctx = await ensureBootstrap(store, 'pw1', undefined)
-    expect(ctx.panelPath).toBe('/p-keep')
+    expect(ctx.panelPath).toBe('/')
   })
 
-  it('路径规范化：补齐前导斜杠并去除重复斜杠', async () => {
+  it('路径规范化：补齐前导斜杠、去除重复与末尾斜杠，根路径保持 /', async () => {
     const store = new MemoryStore()
     const ctx = await ensureBootstrap(store, 'pw', 'p-x')
     expect(ctx.panelPath).toBe('/p-x')
 
     const store2 = new MemoryStore()
-    const ctx2 = await ensureBootstrap(store2, 'pw', '//p-y')
+    const ctx2 = await ensureBootstrap(store2, 'pw', '//p-y/')
     expect(ctx2.panelPath).toBe('/p-y')
+
+    const store3 = new MemoryStore()
+    const ctx3 = await ensureBootstrap(store3, 'pw', '///')
+    expect(ctx3.panelPath).toBe('/')
   })
 
-  it('空字符串环境变量按「未提供」处理', async () => {
+  it('空字符串环境变量按「未提供」处理：路径默认为 /，密码随机生成', async () => {
     const store = new MemoryStore()
     const ctx = await ensureBootstrap(store, '   ', '  ')
-    // 两项都未提供：路径随机生成，密码随机生成并留明文
-    expect(ctx.panelPath).toMatch(/^\/cfpilot-[a-z0-9]{6}$/)
+    expect(ctx.panelPath).toBe('/')
     expect(ctx.generatedPassword).toBeTruthy()
   })
 })

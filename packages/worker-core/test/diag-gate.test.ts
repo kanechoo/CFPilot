@@ -180,11 +180,17 @@ describe('入站路径的非协议访问静默化', () => {
   })
 })
 
-describe('控制面：静态路径不触发鉴权引导', () => {
-  it('GET / → 中性页，且一次 KV 读都没有发生', async () => {
-    // 故意不给 PANEL_PASSWORD / PANEL_PATH：一旦走到 getAuth，它会读 KV →
-    // throwingKv 抛错，用例直接失败。
+describe('控制面：面板路径与静态路径均不触发 KV 读', () => {
+  it('未设置 PANEL_PATH 时 GET / 直接打开面板，且一次 KV 读都没有发生', async () => {
     const env: Env = { KV: throwingKv() }
+    const res = await controlPlane(new Request('https://panel.example.com/'), env)
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-type')).toContain('text/html')
+    expect(await res.text()).toContain('CFPilot 管理控制台')
+  })
+
+  it('显式设置了自定义 PANEL_PATH 时，GET / 返回中性页且不读 KV', async () => {
+    const env: Env = { KV: throwingKv(), PANEL_PATH: '/my-panel' }
     const res = await controlPlane(new Request('https://panel.example.com/'), env)
     await expectNeutralPage(res)
   })
@@ -197,9 +203,7 @@ describe('控制面：静态路径不触发鉴权引导', () => {
     }
   })
 
-  it('面板路径本身仍能打开（黑名单不能误伤自定义 PANEL_PATH）', async () => {
-    // 面板路径不带扩展名 → 必须继续走 getAuth 并返回面板 HTML，
-    // 否则「省 KV 读」的优化会把面板自己打成 404。
+  it('面板路径本身仍能打开（支持自定义 PANEL_PATH 与根路径 /）', async () => {
     const env: Env = { UUID, WS_PATH, PANEL_PATH: '/my-panel', PANEL_PASSWORD: 'test-pw' }
     const res = await controlPlane(new Request('https://panel.example.com/my-panel'), env)
     expect(res.status).toBe(200)

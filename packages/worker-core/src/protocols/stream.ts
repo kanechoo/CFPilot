@@ -357,12 +357,28 @@ export class DownlinkPacer {
       })
   ) {}
 
-  async onChunk(bytes: number): Promise<void> {
+  /**
+   * 同步累计字节并判断本次是否需要让出事件循环。
+   *
+   * 99%+ 的下行数据块未达阈值，用同步判断避免在热循环里每块都
+   * 分配一个已解决的 Promise 并挂起/恢复 `pumpDown` 的 async 状态机。
+   */
+  shouldYield(bytes: number): boolean {
     this.sinceYield += bytes
-    if (this.sinceYield < this.threshold) return
+    if (this.sinceYield < this.threshold) return false
     this.sinceYield = 0
     this.yields += 1
-    await this.yieldOnce()
+    return true
+  }
+
+  /** 实际执行一次事件循环让步（仅在 `shouldYield()` 返回 true 时调用） */
+  yieldNow(): Promise<void> {
+    return this.yieldOnce()
+  }
+
+  async onChunk(bytes: number): Promise<void> {
+    if (!this.shouldYield(bytes)) return
+    await this.yieldNow()
   }
 
   get yieldCount(): number {

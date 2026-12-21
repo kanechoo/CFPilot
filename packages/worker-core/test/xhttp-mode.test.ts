@@ -29,28 +29,30 @@ function context(mode: XhttpMode): RenderContext {
 }
 
 describe('XHTTP mode configuration', () => {
-  it('keeps packet-up as the default for old configurations', () => {
-    expect(DEFAULT_CONFIG.xhttpMode).toBe('packet-up')
-    expect(configFromEnv({}).xhttpMode).toBe('packet-up')
-    expect(mergeConfig(configFromEnv({ XHTTP_MODE: 'stream-one' }), {}).xhttpMode).toBe('stream-one')
+  it('uses stream-one (cf-fast) as the default for fresh installations', () => {
+    expect(DEFAULT_CONFIG.xhttpMode).toBe('stream-one')
+    expect(DEFAULT_CONFIG.xhttpPreset).toBe('cf-fast')
+    expect(configFromEnv({}).xhttpMode).toBe('stream-one')
+    expect(configFromEnv({}).xhttpPreset).toBe('cf-fast')
+    expect(mergeConfig(configFromEnv({ XHTTP_MODE: 'packet-up' }), {}).xhttpMode).toBe('packet-up')
   })
 
   it.each(MODES)('reads %s from environment and gives KV precedence', (mode) => {
     const env = configFromEnv({ XHTTP_MODE: mode })
     expect(env.xhttpMode).toBe(mode)
-    expect(mergeConfig(configFromEnv({ XHTTP_MODE: 'packet-up' }), { xhttpMode: mode }).xhttpMode).toBe(mode)
+    expect(mergeConfig(configFromEnv({ XHTTP_MODE: 'stream-one' }), { xhttpMode: mode }).xhttpMode).toBe(mode)
     expect(validateConfigPatch({ xhttpMode: mode })).toEqual([])
   })
 
   it.each([undefined, null, '', 'auto', 'STREAM-ONE', 42, {}, []])(
-    'normalizes unknown mode %j to packet-up',
+    'normalizes unknown mode %j to stream-one',
     (value) => {
-      expect(normalizeXhttpMode(value)).toBe('packet-up')
+      expect(normalizeXhttpMode(value)).toBe('stream-one')
     },
   )
 
   it('normalizes invalid environment modes and rejects invalid explicit API patches', () => {
-    expect(configFromEnv({ XHTTP_MODE: 'invalid' }).xhttpMode).toBe('packet-up')
+    expect(configFromEnv({ XHTTP_MODE: 'invalid' }).xhttpMode).toBe('stream-one')
     expect(validateConfigPatch({ xhttpMode: 'invalid' })).toEqual([
       { field: 'xhttpMode', message: 'xhttpMode 必须是 packet-up、stream-one 或 stream-up' },
     ])
@@ -61,7 +63,7 @@ describe('XHTTP mode configuration', () => {
   it('normalizes an invalid persisted mode instead of leaking it into subscriptions', async () => {
     const store = new MemoryStore()
     await store.put(CONFIG_KEY, JSON.stringify({ ...context('packet-up').config, xhttpMode: 'invalid' }))
-    expect((await loadConfig(store, { XHTTP_MODE: 'stream-one' })).xhttpMode).toBe('packet-up')
+    expect((await loadConfig(store, { XHTTP_MODE: 'packet-up' })).xhttpMode).toBe('stream-one')
   })
 
   it.each(MODES)('retains %s through configuration export and import', (mode) => {

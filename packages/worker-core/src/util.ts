@@ -150,6 +150,9 @@ export async function readBodyLimited(request: Request, maxBytes: number): Promi
       /* 已释放 */
     }
   }
+  if (chunks.length === 0) return new Uint8Array(0)
+  // 单 chunk 快路径：packet-up 等小/中包请求绝大多数只读出 1 块，直接零拷贝返回
+  if (chunks.length === 1) return chunks[0]!
   const out = new Uint8Array(total)
   let offset = 0
   for (const chunk of chunks) {

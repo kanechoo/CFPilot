@@ -119,9 +119,9 @@ export async function menuDeploy(mode: 'fresh' | 'update'): Promise<void> {
   }
 
   if (mode === 'fresh') {
-    const plane = await select('数据面部署形态', [
-      { label: 'Pages（默认）', value: 'pages', hint: '自定义域名可选' },
-      { label: 'Workers', value: 'workers', hint: '必须填自定义域名，工具会真实绑定' },
+    const plane = await select('数据面部署形态（控制面固定部署在 Pages）', [
+      { label: 'Pages（控制面 Pages + 数据面 Pages）', value: 'pages', hint: '自定义域名可选' },
+      { label: 'Workers（控制面 Pages + 数据面 Workers）', value: 'workers', hint: '必须填自定义域名，工具会真实绑定' },
     ])
     if (!plane) {
       status('info', '已取消')
@@ -142,6 +142,13 @@ export async function menuDeploy(mode: 'fresh' | 'update'): Promise<void> {
       ).trim()
       if (host) flags['data-host'] = host
     }
+    const panelHost = (
+      await ask('控制面自定义域名（可选，如 panel.example.com，留空用 <project>.pages.dev）', {
+        allowEmpty: true,
+      })
+    ).trim()
+    if (panelHost) flags['panel-host'] = panelHost
+
     const enableDo = await confirm(
       '是否开启 XHTTP Durable Object（仅 packet-up/stream-up 跨实例零失配需要；stream-one 无需开启）？',
       false
@@ -155,6 +162,36 @@ export async function menuDeploy(mode: 'fresh' | 'update'): Promise<void> {
     }
     flags['new-kv'] = true
   } else {
+    const planeChoice = await select('数据面部署形态（控制面固定部署在 Pages）', [
+      { label: '保持现有形态（默认）', value: 'keep', hint: '沿用部署清单记录的 Pages / Workers 形态' },
+      { label: '切换到 Workers 数据面', value: 'workers', hint: '控制面 Pages + 数据面 Workers，需填自定义域名' },
+      { label: '切换到 Pages 数据面', value: 'pages', hint: '控制面 Pages + 数据面 Pages，自定义域名可选' },
+    ])
+    if (!planeChoice) {
+      status('info', '已取消')
+      return
+    }
+    if (planeChoice === 'workers') {
+      flags['data-plane'] = 'workers'
+      const host = (
+        await ask('数据面自定义域名（从 Pages 迁移必填；已是 Workers 可留空沿用原域名）', { allowEmpty: true })
+      ).trim()
+      if (host) flags['data-host'] = host
+    } else if (planeChoice === 'pages') {
+      flags['data-plane'] = 'pages'
+      const host = (
+        await ask('数据面自定义域名（可选，留空沿用已有域名或 pages.dev）', { allowEmpty: true })
+      ).trim()
+      if (host) flags['data-host'] = host
+    }
+
+    const panelHost = (
+      await ask('控制面自定义域名（可选，留空保持现有域名，如 panel.example.com）', {
+        allowEmpty: true,
+      })
+    ).trim()
+    if (panelHost) flags['panel-host'] = panelHost
+
     const doChoice = await select('XHTTP Durable Object（仅 packet-up/stream-up 需要，绑定在数据面）', [
       { label: '保持现有设置（默认）', value: 'keep', hint: '不改动当前是否开启 DO' },
       { label: '开启并创建 DO', value: 'on', hint: '创建 EdgeSessionHub 并绑定 XHTTP_HUB 到数据面' },
@@ -253,8 +290,9 @@ export async function menuChangePassword(): Promise<void> {
       uuid: '',
       trojanPassword: '',
       wsPath: '',
-      enableTrojan: true,
-      enableXhttp: false,
+      enableWs: false,
+      enableTrojan: false,
+      enableXhttp: true,
       mode: 'update',
       keepCredentials: true,
       skipSameVersion: false,
@@ -281,8 +319,9 @@ export async function menuTokenCheck(): Promise<void> {
   }
 
   const scope = await select('检查范围', [
-    { label: '基础权限', value: 'basic', hint: '账号 / KV / Workers（部署必需）' },
-    { label: '含自定义域名', value: 'domain', hint: '额外检查 Zone 权限' },
+    { label: '基础权限（Pages 双项目）', value: 'basic', hint: '账号 / KV / Pages（部署必需）' },
+    { label: '含自定义域名（Pages）', value: 'domain', hint: '额外检查 Zone 权限' },
+    { label: 'Workers 数据面 + 自定义域名', value: 'workers', hint: '额外检查 Workers Scripts / Routes 与 Zone 权限' },
   ])
   if (scope === null) return
 
@@ -292,7 +331,8 @@ export async function menuTokenCheck(): Promise<void> {
   try {
     const result = await checkTokenPermissions({
       token,
-      expectCustomDomain: scope === 'domain',
+      expectCustomDomain: scope === 'domain' || scope === 'workers',
+      expectWorkers: scope === 'workers',
     })
     process.stdout.write(renderTokenCheck(result))
   } catch (err) {

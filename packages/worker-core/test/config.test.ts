@@ -141,11 +141,11 @@ describe('mergeConfig 的反代入口池', () => {
 })
 
 describe('配置值归一化', () => {
-  it('dataBudgetMB 留空回落到 512，显式 0 才是不限制', () => {
+  it('dataBudgetMB 留空回落到 64，显式 0 才是不限制', () => {
     const base = configFromEnv({} as Env)
-    expect(mergeConfig(base, { dataBudgetMB: '' as unknown as number }).dataBudgetMB).toBe(512)
+    expect(mergeConfig(base, { dataBudgetMB: '' as unknown as number }).dataBudgetMB).toBe(64)
     expect(mergeConfig(base, { dataBudgetMB: 0 }).dataBudgetMB).toBe(0)
-    expect(mergeConfig(base, { dataBudgetMB: 'abc' as unknown as number }).dataBudgetMB).toBe(512)
+    expect(mergeConfig(base, { dataBudgetMB: 'abc' as unknown as number }).dataBudgetMB).toBe(64)
     expect(mergeConfig(base, { dataBudgetMB: 999999 }).dataBudgetMB).toBe(102400)
   })
 

@@ -22,19 +22,20 @@ import {
 } from './pages-deploy'
 import {
   extractBuildVersion,
-  fetchRemoteKernelInfo,
-  hasKernelUpdate,
   loadBuiltinBundle,
   listKernelPins,
   normalizeKernelPin,
-  resolveKernelTarget,
 } from './kernel-remote'
-import { normalizeDataHost, pickActivePagesDomain, resolveDataHostZone } from './domain'
-import { findNodeHostClash } from './workers-deploy'
+import {
+  normalizeDataHost,
+  normalizePanelHost,
+  pickActivePagesDomain,
+  resolveDataHostZone,
+} from './domain'
+import { findControlHostClash, findNodeHostClash } from './workers-deploy'
 import { randomWorkerName } from './utils'
 import { DEPLOY_HELP } from './help'
 import { renderTokenCheck, checkTokenPermissions } from './token-check'
-import { compareSemver } from '../shared/version-util'
 import { VERSION } from '../shared/version'
 
 export async function listKvInstances(client: CloudflareClient, accountId: string): Promise<void> {
@@ -43,15 +44,8 @@ export async function listKvInstances(client: CloudflareClient, accountId: strin
   const instances = await listCfPilotNamespaces(client, accountId)
   const instanceIds = new Set(instances.map((i) => i.id))
 
-  // 远程最新内核版本：查不到就是 null（离线 / 限流 / 没有带内核的发行版）。
-  //
-  // ⚠️ 这里**不阻塞**主流程 —— 查不到时只是少一行「远程」信息，
-  // 绝不能因为 GitHub 不可达就让「检查状态」失败。
-  const remote = await fetchRemoteKernelInfo({ timeoutMs: 8000 })
-  // 与桌面版同一口径：判断「有没有内核更新」只看**线上 build** 与
-  // 「现在部署会用的那份」是否一致（见 resolveKernelTarget 的说明）。
-  // 早前拿通道序号比「包里内置的锚点」，于是部署完仍然提示有更新。
-  const target = await resolveKernelTarget(VERSION, 8000)
+  // 以本地 build 出的内核指纹为准（不连上游 GitHub 仓库）。
+  const localBuild = (await readLocalBuild()) ?? ''
 
   for (const ns of namespaces) {
     const instance = instances.find((i) => i.id === ns.id)
@@ -71,39 +65,30 @@ export async function listKvInstances(client: CloudflareClient, accountId: strin
       } catch {
         /* 读不到就显示清单里的生产域名，不影响其它信息 */
       }
-      // 线上内核版本：清单里的 kernelVersion（semver）。
-      // 旧清单没有这个字段 → 空串 → 显示「未知」，绝不显示 "unknown"。
       const online = instance.manifest.kernelVersion?.trim() || '未知'
       const onlineBuild = instance.manifest.build?.trim() || ''
-      const verdict = target.blocked
-        ? '（通道内核要求更高工具版本，本次不升级）'
-        : hasKernelUpdate(target, onlineBuild)
-          ? '可升级'
-          : '已是最新'
+      const updatable = Boolean(localBuild && onlineBuild !== localBuild)
+      const verdict = updatable ? '可更新到本地构建' : '与本地构建一致'
       const doTag = instance.manifest.xhttpDo ? ' ｜ XHTTP DO：已启用' : ''
       process.stdout.write(
         `  ● ${ns.id}  ${ns.title}\n` +
           `      实例：控制面 ${instance.manifest.controlProject} / 数据面 ${instance.manifest.dataProject}${doTag}\n` +
           `      域名：${controlHost}${controlPending} / ${instance.manifest.dataSubdomain}\n` +
           `      部署于 ${instance.manifest.at}，版本 ${onlineBuild || '未知'}\n` +
-          `      内核：线上 ${online} ｜ 目标 ${target.version}（${target.build || '未知'}）${verdict}\n`
+          `      内核：线上 ${online}（${onlineBuild || '未知'}）｜ 本地构建 ${VERSION}（${localBuild || '未知'}）${verdict}\n`
       )
     } else {
       process.stdout.write(`  ○ ${ns.id}  ${ns.title}  （不含 CFPilot 实例）\n`)
     }
   }
 
-  // 总结：口径与每个实例的判定一致 —— 只回答「线上是不是目标内核」。
-  if (remote || target.channel) {
-    const pending = instances.filter((i) => hasKernelUpdate(target, i.manifest.build))
+  if (localBuild && instances.length > 0) {
+    const pending = instances.filter((i) => (i.manifest.build?.trim() || '') !== localBuild)
     const hint =
       pending.length === 0
-        ? `所有实例都已是目标内核 ${target.version}（${target.build || '未知'}），无需更新。`
-        : `${pending.length} 个实例可升级到目标内核 ${target.version}（${target.build || '未知'}）。`
+        ? `所有实例都已与本地构建 ${VERSION}（${localBuild}）一致，无需更新。`
+        : `${pending.length} 个实例可更新到本地构建 ${VERSION}（${localBuild}）。`
     process.stdout.write(`\n${hint}\n`)
-    if (target.fromChannel) {
-      process.stdout.write('目标内核来自内核热更新通道（kernel-latest），与工具版本无关。\n')
-    }
   }
 
   process.stdout.write(
@@ -324,8 +309,12 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
   const dataPlaneMode = dataPlaneRaw ? (dataPlaneRaw as 'pages' | 'workers') : undefined
   // 两种形态都支持自定义域名：Pages 可选，Workers 必填（首次）。
   let dataHost = flagString(args, 'data-host') || ''
-  const controlName = flagString(args, 'control') || randomWorkerName()
-  const dataName = flagString(args, 'data') || randomWorkerName()
+  // 控制面自定义域名（可选，绑定到控制面 Pages 项目）
+  let panelHost = flagString(args, 'panel-host') || ''
+  const controlFlag = flagString(args, 'control') || ''
+  const dataFlag = flagString(args, 'data') || ''
+  const controlName = controlFlag || randomWorkerName()
+  const dataName = dataFlag || randomWorkerName()
 
   /* ---------------- KV 解析：定位本次要部署的实例 ---------------- */
 
@@ -342,11 +331,20 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
 
   const forceNewKv = flagBool(args, 'new-kv') || mode === 'fresh'
   const existing = await listCfPilotNamespaces(client, resolvedAccount)
+  const matchedExisting = !forceNewKv
+    ? kvId
+      ? existing.find((item) => item.id === kvId)
+      : existing.length === 1
+        ? existing[0]
+        : undefined
+    : undefined
+  const preflightControlName = controlFlag || matchedExisting?.manifest.controlProject || controlName
+  const preflightDataName = dataFlag || matchedExisting?.manifest.dataProject || dataName
 
   // Workers 模式没有可复用的绑定、又没填域名 → 立即阻断。
   // 这一步必须在建 KV 之前：否则会留下一个没有清单、没有可用域名的空实例。
   if (dataPlaneMode === 'workers' && !dataHost) {
-    const target = existing.find((item) => item.id === kvId)
+    const target = matchedExisting
     const reusable =
       mode !== 'fresh' &&
       !forceNewKv &&
@@ -369,12 +367,47 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
     try {
       dataHost = normalizeDataHost(dataHost)
       await resolveDataHostZone(client, dataHost, (m) => process.stdout.write(`${m}\n`))
-      const clash = await findNodeHostClash(client, resolvedAccount, controlName, dataName, dataHost)
+      const clash = await findNodeHostClash(
+        client,
+        resolvedAccount,
+        preflightControlName,
+        preflightDataName,
+        dataHost
+      )
       if (clash) throw new Error(clash)
     } catch (err) {
       process.stderr.write(
         `✗ 节点域名预检失败：${err instanceof Error ? err.message : String(err)}\n` +
           '  → 未创建任何资源。请修正 --data-host（或 Token 的 Zone 读取权限）后重试。\n'
+      )
+      process.exitCode = 1
+      return
+    }
+  }
+
+  if (panelHost) {
+    try {
+      panelHost = normalizePanelHost(panelHost)
+      const effectiveDataHost =
+        dataHost || (matchedExisting?.manifest.dataCustomDomain ?? '').trim().toLowerCase()
+      if (effectiveDataHost && panelHost === effectiveDataHost) {
+        throw new Error(
+          `控制面自定义域名（${panelHost}）与数据面自定义域名（${effectiveDataHost}）不能相同（控制面不转发代理流量）`
+        )
+      }
+      await resolveDataHostZone(client, panelHost, (m) => process.stdout.write(`${m}\n`))
+      const clash = await findControlHostClash(
+        client,
+        resolvedAccount,
+        preflightControlName,
+        preflightDataName,
+        panelHost
+      )
+      if (clash) throw new Error(clash)
+    } catch (err) {
+      process.stderr.write(
+        `✗ 控制面域名预检失败：${err instanceof Error ? err.message : String(err)}\n` +
+          '  → 未创建任何资源。请修正 --panel-host（或 Token 的 Zone 读取权限）后重试。\n'
       )
       process.exitCode = 1
       return
@@ -461,11 +494,10 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
     uuid,
     trojanPassword,
     wsPath,
-    enableTrojan: true,
-    // XHTTP 默认开启（2026-10-28 用户要求）：
-    // 数据面上它只是多一条「必须带合法 VLESS 头」的 POST 路由，开了不影响安全；
-    // 想关在面板「入站配置 → 启用服务端 XHTTP 入站监听」关即可
-    //（KV 配置优先级高于环境变量，面板开关会覆盖这里的默认值）。
+    // 全新安装默认仅启用 XHTTP（stream-one），关闭 WS 与 Trojan，防无关 WS 测速连接堆积；
+    // 想开启或调整可在面板「入站配置」随时切换（KV 配置优先级高于环境变量）。
+    enableWs: false,
+    enableTrojan: false,
     enableXhttp: true,
     // XHTTP Durable Object（可选，默认关闭；更新时未传则沿用清单里的设置）
     enableXhttpDo:
@@ -473,6 +505,7 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
     // 数据面形态：不传 = 沿用清单；显式传且与清单不一致 = 切换形态
     dataPlaneMode,
     dataHost: dataHost || undefined,
+    panelHost: panelHost || undefined,
     mode,
     keepCredentials,
     skipSameVersion,
@@ -482,14 +515,22 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
       ? true
       : flagBool(args, 'resolve-preferred'),
     localBuild,
-    // 指定内核版本（回滚 / 钉版本）；不传 = 按「通道 > Release > 内置」自动选版
+    // 默认始终部署本地 build 出的产物，仅在显式传 --remote-kernel 时才连 GitHub Release
+    useRemoteKernel: flagBool(args, 'remote-kernel'),
+    // 指定内核版本（回滚 / 钉版本）；不传 = 默认使用本地构建产物
     kernelPin: kernelPin || undefined,
     log: (m) => process.stdout.write(`${m}\n`),
   })
 
   process.stdout.write(`\n${'─'.repeat(52)}\n`)
-  if (result.control.subdomain) {
-    process.stdout.write(`控制面：https://${result.control.subdomain}${result.panelPath ?? ''}\n`)
+  const panelSuffix = result.panelPath ?? '/'
+  if (result.panelHost) {
+    process.stdout.write(`控制面：https://${result.panelHost}${panelSuffix}\n`)
+    if (result.control.subdomain && result.control.subdomain !== result.panelHost) {
+      process.stdout.write(`控制面备用：https://${result.control.subdomain}${panelSuffix}\n`)
+    }
+  } else if (result.control.subdomain) {
+    process.stdout.write(`控制面：https://${result.control.subdomain}${panelSuffix}\n`)
   }
   if (result.dataHost) process.stdout.write(`节点域名：https://${result.dataHost}\n`)
   else if (result.data.subdomain) process.stdout.write(`数据面：https://${result.data.subdomain}\n`)

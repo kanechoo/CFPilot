@@ -7,7 +7,6 @@
 import type { Env } from './types'
 import { routeDataPlane } from './routes/data'
 import { neutralPage } from './ui/neutral'
-import { VERSION_PATH, versionResponse } from './version'
 
 export { EdgeSessionHub } from './protocols/xhttp-do'
 
@@ -18,7 +17,8 @@ export default {
     ctx?: { waitUntil(promise: Promise<unknown>): void }
   ): Promise<Response> {
     try {
-      if (new URL(request.url).pathname === VERSION_PATH) return versionResponse()
+      // VERSION_PATH 已由 routeDataPlane 内部在首个 URL 解析后直接处理，
+      // 避免每条数据面请求重复执行两次 `new URL(request.url)`。
       return (await routeDataPlane(request, env, ctx)) ?? neutralPage(200)
     } catch {
       return neutralPage(500)

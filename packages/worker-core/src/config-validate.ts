@@ -425,6 +425,15 @@ export function validateConfigPatch(patch: Record<string, unknown>): FieldError[
   if (has('dohBudgetMs')) checkRange(Number(patch.dohBudgetMs), 'dohBudgetMs', 200, 5000, errors)
   if (has('dialStallMs')) checkRange(Number(patch.dialStallMs), 'dialStallMs', 500, 15000, errors)
   if (has('relayRedialMax')) checkRange(Number(patch.relayRedialMax), 'relayRedialMax', 1, 8, errors)
+  if (has('wsIdleTimeoutMs')) {
+    const v = Number(patch.wsIdleTimeoutMs)
+    if (!Number.isFinite(v) || (v !== 0 && (v < 5000 || v > 3_600_000))) {
+      errors.push({
+        field: 'wsIdleTimeoutMs',
+        message: 'wsIdleTimeoutMs 必须是 0（关闭）或 5000~3600000 之间的毫秒数',
+      })
+    }
+  }
 
   if (has('subPorts')) {
     const raw = String(patch.subPorts ?? '').trim()

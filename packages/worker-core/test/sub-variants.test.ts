@@ -10,6 +10,7 @@
  * 客户端测速全是 -1，看起来像节点坏了。
  */
 import { describe, expect, it } from 'vitest'
+import { DEFAULT_CONFIG, configFromEnv } from '../src/config'
 import {
   ALL_SUB_VARIANTS,
   WS_ONLY_VARIANTS,
@@ -86,9 +87,10 @@ describe('resolveSubVariants', () => {
     expect(got).toEqual(['vless-ws'])
   })
 
-  it('空配置回落到 vless-ws（订阅不为空）', () => {
-    expect(resolveSubVariants('', config())).toEqual(['vless-ws'])
-    expect(resolveSubVariants(undefined, config())).toEqual(['vless-ws'])
+  it('空配置优先回落到已启用的 vless-xhttp（订阅不为空）', () => {
+    expect(resolveSubVariants('', config())).toEqual(['vless-xhttp'])
+    expect(resolveSubVariants(undefined, config())).toEqual(['vless-xhttp'])
+    expect(resolveSubVariants('', config({ enableXhttp: false }))).toEqual(['vless-ws'])
   })
 
   it('格式不支持某形态时剔除它', () => {
@@ -136,7 +138,7 @@ describe('订阅节点数按形态展开', () => {
     const yaml = renderClash(ctx({ config: config({ subVariants: 'vless-ws,vless-xhttp' }) }))
     expect(yaml).toContain('network: xhttp')
     expect(yaml).toContain('xhttp-opts:')
-    expect(yaml).toContain('mode: packet-up')
+    expect(yaml).toContain('mode: stream-one')
     expect(yaml).not.toContain('no-grpc-header: true')
     expect(yaml).toContain('alpn: [h2]')
   })
@@ -167,5 +169,55 @@ describe('形态常量', () => {
 
   it('WS_ONLY 只含 ws 系', () => {
     expect(WS_ONLY_VARIANTS).toEqual(['vless-ws', 'trojan'])
+  })
+})
+
+describe('全新安装出厂默认配置', () => {
+  it('仅开启 XHTTP（stream-one），关闭 WS / Trojan 与订阅节点 UDP，订阅默认仅下发 XHTTP 节点', () => {
+    const fresh = configFromEnv({ UUID: '11111111-2222-3333-4444-555555555555' })
+    expect(DEFAULT_CONFIG.enableXhttp).toBe(true)
+    expect(DEFAULT_CONFIG.enableWs).toBe(false)
+    expect(DEFAULT_CONFIG.enableTrojan).toBe(false)
+    expect(DEFAULT_CONFIG.xhttpMode).toBe('stream-one')
+    expect(DEFAULT_CONFIG.xhttpPreset).toBe('cf-fast')
+    expect(DEFAULT_CONFIG.subVariants).toBe('vless-xhttp')
+    expect(DEFAULT_CONFIG.subUdp).toBe(false)
+
+    expect(fresh.enableXhttp).toBe(true)
+    expect(fresh.enableWs).toBe(false)
+    expect(fresh.enableTrojan).toBe(false)
+    expect(fresh.xhttpMode).toBe('stream-one')
+    expect(fresh.subVariants).toBe('vless-xhttp')
+    expect(fresh.subUdp).toBe(false)
+
+    const freshCtx: RenderContext = {
+      nodes,
+      config: fresh,
+      domain: 'fresh.example.com',
+      port: 443,
+      ports: [443],
+      protocol: fresh.subProtocol,
+      transport: fresh.subTransport,
+    }
+
+    const base64Lines = Buffer.from(renderBase64(freshCtx), 'base64')
+      .toString('utf8')
+      .split('\n')
+      .filter(Boolean)
+    expect(base64Lines).toHaveLength(nodes.length)
+    for (const line of base64Lines) {
+      const u = new URL(line)
+      expect(u.protocol).toBe('vless:')
+      expect(u.searchParams.get('type')).toBe('xhttp')
+      expect(u.searchParams.get('mode')).toBe('stream-one')
+      expect(u.searchParams.get('udp')).toBeNull()
+    }
+
+    const clash = renderClash(freshCtx)
+    expect(clash).toContain('network: xhttp')
+    expect(clash).toContain('mode: stream-one')
+    expect(clash).toContain('udp: false')
+    expect(clash).not.toContain('network: ws')
+    expect(clash).not.toContain('type: trojan')
   })
 })

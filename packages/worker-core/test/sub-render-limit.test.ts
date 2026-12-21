@@ -16,10 +16,12 @@ import { DEFAULT_CONFIG } from '../src/config'
 import { effectiveNodeLimit } from '../src/sub-engine'
 
 describe('effectiveNodeLimit', () => {
-  it('默认配置（单端口、单形态 vless-ws）→ 500', () => {
-    // XHTTP 已改为出厂关闭，默认只剩一种形态 → 不折算。
-    expect(DEFAULT_CONFIG.subVariants).toBe('vless-ws')
-    expect(DEFAULT_CONFIG.enableXhttp).toBe(false)
+  it('默认配置（单端口、单形态 vless-xhttp）→ 500', () => {
+    // 全新安装仅开启 XHTTP（WS 与 Trojan 关闭），默认只下发 vless-xhttp 单形态 → 不折算。
+    expect(DEFAULT_CONFIG.subVariants).toBe('vless-xhttp')
+    expect(DEFAULT_CONFIG.enableXhttp).toBe(true)
+    expect(DEFAULT_CONFIG.enableWs).toBe(false)
+    expect(DEFAULT_CONFIG.enableTrojan).toBe(false)
     expect(effectiveNodeLimit(DEFAULT_CONFIG)).toBe(500)
   })
 

@@ -38,19 +38,14 @@ import type { GlobalMemoryLedger } from './xhttp-window'
 export const DOWNLINK_HWM_BYTES = 128 * 1024
 
 /**
- * 下行字节级背压策略（128 KiB BDP 水位 + 首包零预读门控）：
- *   - 初始入队 VLESS 响应头 `[0, 0]` 时按满水位计账，确保在边缘/客户端真正开始消费响应体之前，
- *     不向目标站 TCP 投机预读数据（防止未消费即触发 EOF 或浪费远端流量）；
- *   - `[0, 0]` 一旦被消费端读走，立即进入精确的 `chunk.byteLength` 128 KiB 字节级背压，
- *     由 Cloudflare H2/H3 流控窗口原生传导至 `cloudflare:sockets` TCP 接收端。
+ * 下行背压策略（count HWM = 1，零 JS size() 回调）：
+ *   - 初始入队 VLESS 响应头 `[0, 0]` 后队列即达高水位 1，在下游真正消费 `[0, 0]` 之前
+ *     不会触发 `pull()` 向目标站 TCP 投机预读（保留首包零预读门控）；
+ *   - 相比自定义 `size(chunk)` 策略，使用 WHATWG 原生 count 策略可消除每块进队/出队
+ *     2 次 V8↔C++ FFI 回调，显著降低非 handoff JS 路径（packet-up / stream-up / UDP DoH）的 CPU 消耗。
  */
 export function createDownlinkQueuingStrategy(): QueuingStrategy<Uint8Array> {
-  return {
-    highWaterMark: DOWNLINK_HWM_BYTES,
-    size(chunk: Uint8Array): number {
-      return chunk === VLESS_RESPONSE_HEADER ? DOWNLINK_HWM_BYTES : chunk.byteLength
-    },
-  }
+  return { highWaterMark: 1 }
 }
 
 /** 单连接首字节确认前最大上行重放留存：8 MiB（与 WS 路径同口径） */
@@ -119,7 +114,11 @@ export function closeDialResult(result: DialResult): Promise<void> {
   }
   try {
     const close = result.close
-    tasks.push(Promise.resolve(close ? close() : result.writable.close()).catch(() => undefined))
+    if (close) {
+      tasks.push(Promise.resolve(close()).catch(() => undefined))
+    } else if (!result.writable.locked) {
+      tasks.push(Promise.resolve(result.writable.close()).catch(() => undefined))
+    }
   } catch {
     /* 已关闭 */
   }
@@ -154,6 +153,8 @@ export class XhttpOutboundTunnel {
   private activeDial: DialResult | null = null
   private activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null
   private activeWriter: WritableStreamDefaultWriter<Uint8Array> | null = null
+  private readableHandedOff = false
+  private writableHandedOff = false
   private initialDialPromise: Promise<DialResult | null> | null = null
 
   private readonly uplinkQueue: UplinkQueue
@@ -214,9 +215,76 @@ export class XhttpOutboundTunnel {
     return this.dlBytes
   }
 
+  /** 是否已进入可移交底层 socket.readable 给原生 C++ pipeTo 的稳态（首字节已确认、非 UDP、无在途重拨） */
+  canHandoffReadable(): boolean {
+    return (
+      !this.closed &&
+      !this.isUdpDns &&
+      !this.readableHandedOff &&
+      this.dlBytes > 0 &&
+      !this.switchingPromise &&
+      this.activeDial !== null &&
+      this.activeReader !== null
+    )
+  }
+
+  /**
+   * 释放 activeReader 锁并交出底层 socket.readable，供 stream-one 走原生 C++ pipeTo 零 JS 转发。
+   * 调用方必须确保当前没有在飞的 readDownlink()（即首包 readDownlink 已返回后再移交）。
+   */
+  handoffReadable(): ReadableStream<Uint8Array> | null {
+    if (!this.canHandoffReadable()) return null
+    const reader = this.activeReader
+    const dialRes = this.activeDial
+    if (!reader || !dialRes) return null
+    try {
+      reader.releaseLock()
+    } catch {
+      return null
+    }
+    this.activeReader = null
+    this.readableHandedOff = true
+    return dialRes.readable
+  }
+
+  /** 是否已进入可移交底层 socket.writable 给原生 C++ pipeTo 的稳态（首字节已确认、队列已排空、无在途重拨） */
+  canHandoffWritable(): boolean {
+    return (
+      !this.closed &&
+      !this.isUdpDns &&
+      !this.writableHandedOff &&
+      this.dlBytes > 0 &&
+      !this.switchingPromise &&
+      this.uplinkQueue.isIdle &&
+      this.activeDial !== null &&
+      this.activeWriter !== null
+    )
+  }
+
+  /**
+   * 释放 activeWriter 锁并交出底层 socket.writable，供 stream-one 走原生 C++ pipeTo 零 JS 转发。
+   * 调用方必须确保当前没有在飞的 writeUplink()（且 uplinkQueue.isIdle === true）。
+   */
+  handoffWritable(): WritableStream<Uint8Array> | null {
+    if (!this.canHandoffWritable()) return null
+    const writer = this.activeWriter
+    const dialRes = this.activeDial
+    if (!writer || !dialRes) return null
+    try {
+      writer.releaseLock()
+    } catch {
+      return null
+    }
+    this.activeWriter = null
+    this.writableHandedOff = true
+    return dialRes.writable
+  }
+
   private effectiveStallMs(confirm: boolean): number {
     const base = this.hostStallMs ?? this.options.config.dialStallMs ?? 2500
-    return confirm ? Math.max(400, Math.round(base / 2)) : base
+    // 对齐 websocket-self.ts:1719：反代为两跳中转，TLS ServerHello 常需 1.2~2.5s；
+    // 默认 2500ms 下给确认窗口 2000ms 下限（防误杀健康慢反代），同时不超过 base 本身。
+    return confirm ? Math.min(base, Math.max(2000, Math.round(base / 2))) : base
   }
 
   private report(kind: string, error: unknown, candidate?: string): void {
@@ -347,8 +415,13 @@ export class XhttpOutboundTunnel {
           }
           const myGen = ++this.generation
           this.activeDial = res
-          this.activeWriter = res.writable.getWriter()
-          this.activeReader = res.readable.getReader()
+          const writer = res.writable.getWriter()
+          const reader = res.readable.getReader()
+          // 捕获底层 TCP RST / 边缘断流触发的 closed 拒绝（Network connection lost.），避免未捕获异常污染日志
+          void writer.closed.catch(() => undefined)
+          void reader.closed.catch(() => undefined)
+          this.activeWriter = writer
+          this.activeReader = reader
           this.armStallTimer(myGen, false)
           return res
         },
@@ -399,6 +472,18 @@ export class XhttpOutboundTunnel {
 
     const sink = this.activeWriter
     if (!sink) return false
+    // 稳态直写快路径（P1-1）：下行首字节已确认（dlBytes > 0，永不再重拨换路）且队列空闲时，
+    // 跳过 retainChunk 与 UplinkQueue 的每块 Promise/闭包包装，直接写入底层 WritableStream。
+    if (this.dlBytes > 0 && !this.switchingPromise && this.uplinkQueue.isIdle) {
+      try {
+        await sink.write(chunk)
+      } catch (err) {
+        if (this.closed) return false
+        throw err
+      }
+      return !this.closed
+    }
+
     this.retainChunk(chunk)
 
     try {
@@ -422,14 +507,24 @@ export class XhttpOutboundTunnel {
     return !this.closed
   }
 
-  /** 触发反代自愈重拨（stall / eof / alert 共用护栏与防并发重入） */
+  /** 触发反代自愈重拨（stall / eof / alert 共用护栏、坏反代惩罚与防并发重入） */
   private triggerRedial(trigger: 'stall' | 'eof' | 'alert'): Promise<boolean> {
     if (this.switchingPromise) return this.switchingPromise
     const { config, header, proxies } = this.options
     const relayMax = config.relayRedialMax ?? 2
+    const prevDial = this.activeDial
+    const scopeKey = prevDial?.relayScopeKey ?? header.hostname
+
+    // 对齐 websocket-self.ts:1510：只要当前连接是反代且在零下行阶段触发 stall / eof / alert，
+    // 无论后续是否还有重拨配额，都必须立刻记入惩罚并清除该坏入口的成功记忆，
+    // 防止并发静态资源请求（如 cdn.ldstatic.com）反复撞死在同一条坏反代上。
+    // stall 仅记 1 次失败（不单次熔断，防抖动换出口）；eof / alert 立即冷却。
+    if (prevDial?.isRelay && prevDial.endpoint) {
+      penalizeRelayEndpoint(scopeKey, prevDial.endpoint, trigger !== 'stall')
+    }
 
     const verdict = canSwitchToBuiltinRelay({
-      via: this.activeDial?.via,
+      via: prevDial?.via,
       port: header.port,
       userProxyConfigured: proxies.length > 0,
       noRedial: this.hostNoRedial,
@@ -446,7 +541,6 @@ export class XhttpOutboundTunnel {
         else if (trigger === 'eof') XHTTP_COUNTERS.eofRedials += 1
         else XHTTP_COUNTERS.alertRedials += 1
 
-        const prevDial = this.activeDial
         if (prevDial?.endpoint) this.triedRelays.add(prevDial.endpoint)
 
         const endpoints = await collectRelayEndpoints({
@@ -456,8 +550,8 @@ export class XhttpOutboundTunnel {
 
         const ordered = orderRelayCandidatesFor(
           endpoints.filter((e) => !this.triedRelays.has(`${e.ip}:${e.port}`)),
-          header.hostname,
-          relaySuccessFor(header.hostname)
+          scopeKey,
+          relaySuccessFor(scopeKey)
         )
         const pinned = ordered[0]
         const candidates = [
@@ -512,6 +606,8 @@ export class XhttpOutboundTunnel {
             dialedRes = res
             newWriter = res.writable.getWriter()
             newReader = res.readable.getReader()
+            void newWriter.closed.catch(() => undefined)
+            void newReader.closed.catch(() => undefined)
 
             // 经同一 UplinkQueue 串行重放首包留存后再暴露新 writer/reader，保证与后续上行绝对有序
             const snapshot = [...this.retained]
@@ -523,7 +619,7 @@ export class XhttpOutboundTunnel {
                 await w.write(buf)
               }
               if (this.closed) return
-              this.activeDial = { ...res, isRelay: true }
+              this.activeDial = { ...res, isRelay: true, relayScopeKey: scopeKey }
               this.activeWriter = w
               this.activeReader = r
             })
@@ -532,6 +628,8 @@ export class XhttpOutboundTunnel {
             this.armStallTimer(nextGen, true)
             return true
           } catch {
+            // 重拨拨号失败（连不上 / 超时）属于真坏入口，立即熔断冷却（对齐 websocket-self.ts:1729）
+            penalizeRelayEndpoint(scopeKey, `${ep.ip}:${ep.port}`, true)
             if (dialedRes && this.activeWriter !== newWriter) {
               try { newWriter?.releaseLock() } catch { /* ignore */ }
               try { newReader?.releaseLock() } catch { /* ignore */ }
@@ -552,6 +650,32 @@ export class XhttpOutboundTunnel {
   /** 下行按需拉取（由 ReadableStream.pull 驱动，天然享受 H2/H3 字节级背压） */
   async readDownlink(): Promise<DownlinkStep> {
     if (this.closed) return { kind: 'eof', reason: 'closed' }
+
+    // 稳态下行快路径（P1-1）：首字节已确认后不再可能触发 stall/eof/TLS-alert 重拨，
+    // 跳过首包检测、重拨循环与状态快照，直接从 activeReader 读取。
+    if (!this.isUdpDns && this.dlBytes > 0 && !this.switchingPromise && this.activeReader) {
+      const reader = this.activeReader
+      for (;;) {
+        let res: ReadableStreamReadResult<Uint8Array>
+        try {
+          res = await reader.read()
+        } catch (err) {
+          if (this.closed) return { kind: 'eof', reason: 'closed' }
+          throw err
+        }
+        if (this.closed) return { kind: 'eof', reason: 'closed' }
+        if (res.done) return { kind: 'eof', reason: 'download EOF' }
+        const value = res.value
+        if (!value || value.byteLength === 0) continue
+        this.dlBytes += value.byteLength
+        this.options.onDownlinkActivity?.()
+        if (this.options.traffic.add(value.byteLength)) {
+          this.report('budget', 'XHTTP 下行流量超限', 'traffic')
+          return { kind: 'eof', reason: 'traffic budget' }
+        }
+        return { kind: 'data', value }
+      }
+    }
 
     if (this.isUdpDns) {
       if (!this.udpSession) await this.start()
@@ -622,9 +746,8 @@ export class XhttpOutboundTunnel {
 
       if (!value || value.byteLength === 0) continue
 
-      // 首包识别反代回传的 TLS Fatal Alert：熔断坏入口并立即换下一个，绝不漏给客户端
+      // 首包识别反代回传的 TLS Fatal Alert：由 triggerRedial 统一熔断坏入口并立即换下一个，绝不漏给客户端
       if (this.dlBytes === 0 && dialSnap?.isRelay && this.retainedBytes > 0 && isTlsFatalAlert(value)) {
-        penalizeRelayEndpoint(this.options.header.hostname, dialSnap.endpoint, true)
         const switched = await this.triggerRedial('alert')
         if (switched) continue
       }
@@ -633,7 +756,7 @@ export class XhttpOutboundTunnel {
         this.clearStallTimer()
         this.clearRetained()
         if (dialSnap?.isRelay && dialSnap.endpoint) {
-          confirmRelaySuccess(this.options.header.hostname, dialSnap.endpoint)
+          confirmRelaySuccess(dialSnap.relayScopeKey ?? this.options.header.hostname, dialSnap.endpoint)
         }
       }
 

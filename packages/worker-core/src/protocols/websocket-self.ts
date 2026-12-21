@@ -27,7 +27,7 @@ import { parseTrojanBuffer, TROJAN_COMMAND_UDP, trojanAuthFailed } from '../prot
 import { DnsUdpSession } from './udp-dns'
 import { concatBytes, DownlinkPacer, normalizeWsMessage } from '../protocols/stream'
 import { canSwitchToBuiltinRelay } from './relay-guard'
-import { UplinkQueue } from './uplink-queue'
+import { DEFAULT_MAX_QUEUED_BYTES, UplinkQueue } from './uplink-queue'
 import { dial, type DialResult } from '../outbound/dial'
 import {
   confirmRelaySuccess,
@@ -147,31 +147,91 @@ export function pendingBudgetBytes(): number {
   return pendingBudget.bytes
 }
 
+/** 建连后默认双向空闲超时（120s：早于 gstatic 240s Keep-Alive 与边缘 loadShed 窗口） */
+const DEFAULT_WS_IDLE_TIMEOUT_MS = 120_000
+/** 空闲巡检间隔上限（单连接仅 1 个低频 interval，零每帧重建开销） */
+const WS_IDLE_SWEEP_MS = 30_000
+/** 单 isolate 活跃 WS 软并发水位：超水位时优先回收空闲超过 30s 的僵尸连接，防突发测速触发 loadShed */
+const WS_SOFT_CONCURRENCY_LIMIT = 48
+const WS_PRESSURE_IDLE_MS = 30_000
+
+interface ActiveWsHandle {
+  lastActivityAt: () => number
+  isEstablished: () => boolean
+  closeIdle: () => void
+}
+
+/** 当前 isolate 活跃 WS 会话登记表（const Set，不引入模块级可变 let） */
+const ACTIVE_WS_SESSIONS = new Set<ActiveWsHandle>()
+
+/** 当前 isolate 活跃 WS 会话数（诊断与回归测试用，只读） */
+export function activeWsSessionCount(): number {
+  return ACTIVE_WS_SESSIONS.size
+}
+
+/** 突发并发超水位时，按最久无活动顺序回收空闲超过 30s 的旧连接 */
+function evictIdleWsUnderPressure(now: number): void {
+  if (ACTIVE_WS_SESSIONS.size < WS_SOFT_CONCURRENCY_LIMIT) return
+  const candidates: Array<{ handle: ActiveWsHandle; at: number }> = []
+  for (const handle of ACTIVE_WS_SESSIONS) {
+    if (!handle.isEstablished()) continue
+    const at = handle.lastActivityAt()
+    if (now - at >= WS_PRESSURE_IDLE_MS) {
+      candidates.push({ handle, at })
+    }
+  }
+  candidates.sort((a, b) => a.at - b.at)
+  for (const item of candidates) {
+    if (ACTIVE_WS_SESSIONS.size < WS_SOFT_CONCURRENCY_LIMIT) break
+    item.handle.closeIdle()
+  }
+}
+
 /**
  * 截断 close reason 到 RFC 6455 允许的长度。
  *
  * 超出 123 字节会让 Cloudflare 边缘**静默丢弃 close frame**（真机实测）。
+ * 单趟 UTF-8 字节计数：零 TextEncoder 实例化、O(min(N, maxBytes))、不拆断多字节字符或代理对。
  */
 export function truncateCloseReason(reason: string, maxBytes = 123): string {
-  const encoder = new TextEncoder()
-  if (encoder.encode(reason).length <= maxBytes) return reason
+  if (maxBytes <= 0) return ""
+  // 省略号 '…' 占 3 个 UTF-8 字节
+  const ellipsisLimit = Math.max(0, maxBytes - 3)
+  let totalBytes = 0
+  let cutIndex = 0
+  let i = 0
+  const len = reason.length
 
-  // 按字节截断，再回退到不破坏 UTF-8 的边界
-  let out = reason.slice(0, maxBytes)
-  while (encoder.encode(out).length > maxBytes) {
-    out = out.slice(0, -1)
-  }
-  // 去掉可能截断在多字节字符中间产生的半个字符
-  // eslint-disable-next-line no-control-regex
-  out = out.replace(/\uFFFD+$/, '')
+  while (i < len) {
+    const code = reason.charCodeAt(i)
+    let charBytes: number
+    let step = 1
+    if (code < 0x80) {
+      charBytes = 1
+    } else if (code < 0x800) {
+      charBytes = 2
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = reason.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        charBytes = 4
+        step = 2
+      } else {
+        charBytes = 3
+      }
+    } else {
+      charBytes = 3
+    }
 
-  // ⚠️ 省略号本身也占字节（'…' = 3 字节）—— 必须在**加上它之后**再检查一次。
-  // 漏了这一步会超出 1~3 字节，真机上表现为 close frame 仍被丢弃。
-  const ellipsis = '…'
-  while (out.length > 0 && encoder.encode(out + ellipsis).length > maxBytes) {
-    out = out.slice(0, -1)
+    if (totalBytes + charBytes > maxBytes) {
+      return maxBytes >= 3 ? `${reason.slice(0, cutIndex)}…` : ""
+    }
+    totalBytes += charBytes
+    i += step
+    if (totalBytes <= ellipsisLimit) {
+      cutIndex = i
+    }
   }
-  return out + ellipsis
+  return reason
 }
 
 /**
@@ -210,6 +270,10 @@ const DIAG_COUNTERS = {
   guardedRedials: 0,
   firstPacketTimeouts: 0,
   downlinkYields: 0,
+  /** 建连后双向空闲超时主动回收次数（防 240s Keep-Alive / 僵尸连接堆积触发 loadShed） */
+  idleTimeouts: 0,
+  /** 单 isolate WS 并发超水位时提前回收老空闲连接次数 */
+  pressureEvictions: 0,
 }
 
 /**
@@ -470,7 +534,7 @@ export async function handleWebSocket(
   request: Request,
   mode: WsMode,
   config: UserConfig,
-  proxies: ProxyEndpoint[],
+  proxies: readonly ProxyEndpoint[],
   ctx?: { waitUntil(promise: Promise<unknown>): void },
   diagnostics?: WsDiagnostics
 ): Promise<Response> {
@@ -482,13 +546,49 @@ export async function handleWebSocket(
     WebSocket,
   ]
 
-  try {
-    server.accept({ allowHalfOpen: true })
-  } catch {
-    server.accept()
-  }
+  // 使用标准 server.accept()（不开启 allowHalfOpen）：
+  // 代理隧道在客户端发 Close 帧后无需半开挂起出站 Socket，立即触发 close 事件并同步 cleanup，
+  // 防止测速器/中间反代半关闭制造 4~104 分钟僵尸连接堆积触发 loadShed。
+  server.accept()
   // workerd 下 event.data 可能是 Blob，用 arraybuffer 统一拿字节
   server.binaryType = 'arraybuffer'
+
+  const idleTimeoutMs =
+    config.wsIdleTimeoutMs === undefined ? DEFAULT_WS_IDLE_TIMEOUT_MS : config.wsIdleTimeoutMs
+  let lastActivityAt = Date.now()
+  let idleTimer: ReturnType<typeof setInterval> | null = null
+  const clearIdleTimer = (): void => {
+    if (idleTimer) {
+      clearInterval(idleTimer)
+      idleTimer = null
+    }
+  }
+  const startIdleTimer = (): void => {
+    if (closed || idleTimer || idleTimeoutMs <= 0) return
+    const sweepMs = Math.min(WS_IDLE_SWEEP_MS, Math.max(1000, Math.floor(idleTimeoutMs / 4)))
+    idleTimer = setInterval(() => {
+      if (closed) {
+        clearIdleTimer()
+        return
+      }
+      if (Date.now() - lastActivityAt >= idleTimeoutMs) {
+        DIAG_COUNTERS.idleTimeouts++
+        closeWith(1000, '空闲超时：长期无数据流动')
+      }
+    }, sweepMs)
+  }
+
+  evictIdleWsUnderPressure(lastActivityAt)
+  const wsHandle: ActiveWsHandle = {
+    lastActivityAt: () => lastActivityAt,
+    isEstablished: () => established,
+    closeIdle: () => {
+      if (closed) return
+      DIAG_COUNTERS.pressureEvictions++
+      closeWith(1000, '并发水位保护：回收长期空闲连接')
+    },
+  }
+  ACTIVE_WS_SESSIONS.add(wsHandle)
 
   // 攒包缓冲：协议头可能跨多个数据帧。
   // 0-RTT：Xray 等客户端开 `?ed=2048` 后会把首包 Base64 放进
@@ -591,6 +691,7 @@ export async function handleWebSocket(
   let udpSession: DnsUdpSession | null = null
 
   const send = (bytes: Uint8Array): void => {
+    lastActivityAt = Date.now()
     try {
       server.send(bytes)
     } catch {
@@ -695,6 +796,8 @@ export async function handleWebSocket(
   const cleanup = (): void => {
     if (cleanupDone) return
     cleanupDone = true
+    ACTIVE_WS_SESSIONS.delete(wsHandle)
+    clearIdleTimer()
     clearRetained()
     // 归还拨号暂存的 isolate 额度（审计 L5），再清空缓冲。
     pendingBudget.bytes = Math.max(0, pendingBudget.bytes - pendingUplinkBytes)
@@ -713,7 +816,7 @@ export async function handleWebSocket(
       const reader = downReader
       downReader = null
       try {
-        void reader.cancel()
+        void reader.cancel().catch(() => {})
       } catch {
         /* 已释放 */
       }
@@ -866,7 +969,7 @@ export async function handleWebSocket(
             !redialStarted
           ) {
             if (target?.hostname && dialed.endpoint) {
-              penalizeRelayEndpoint(target.hostname, dialed.endpoint, true)
+              penalizeRelayEndpoint(dialed.relayScopeKey ?? target.hostname, dialed.endpoint, true)
             }
             void redialViaRelay('alert')
             return
@@ -875,7 +978,7 @@ export async function handleWebSocket(
           if (firstByte) {
             clearRetained() // 通路确认，释放重放留存
             if (dialed?.isRelay && target?.hostname && dialed.endpoint) {
-              confirmRelaySuccess(target.hostname, dialed.endpoint)
+              confirmRelaySuccess(dialed.relayScopeKey ?? target.hostname, dialed.endpoint)
             }
           }
           // 流量熔断：超限立即结束，不再把这块数据发给客户端
@@ -885,9 +988,11 @@ export async function handleWebSocket(
           }
           // 平台不提供 bufferedAmount / drain，无法做响应式背压；
           // 按累计字节周期性让出一次事件循环（见 DownlinkPacer）。
-          const beforeYields = downlinkPacer.yieldCount
-          await downlinkPacer.onChunk(value.byteLength)
-          if (downlinkPacer.yieldCount > beforeYields) DIAG_COUNTERS.downlinkYields++
+          // 同步阈值检查：99%+ 的下行块未达 4 MiB，不分配 Promise、不挂起 async 状态机。
+          if (downlinkPacer.shouldYield(value.byteLength)) {
+            DIAG_COUNTERS.downlinkYields++
+            await downlinkPacer.yieldNow()
+          }
           send(value)
         }
       }
@@ -962,14 +1067,13 @@ export async function handleWebSocket(
   let sessionUlBytes = 0
 
   /**
-   * 单连接流量计量（上下行合计）。
+   * 单连接流量计量（上下行合计，字节 + 块数双维度）。
    *
-   * 上限来自配置 `dataBudgetMB`，**默认 512MB**；显式设为 0 才表示不限制。
-   * 数据面本身不会被「跑太久」杀掉，但每条中继连接都在持续消耗 CPU 配额，
-   * 单条超大流量连接能把账号当日额度吃穿，之后所有请求一起 503。
-   * 超限时主动断连让客户端重连（CPU 随新 invocation 归零），比整账号被限流划算。
+   * 上限来自配置 `dataBudgetMB`，**默认 64MB**（附带同步块数保护）；显式设为 0 才表示不限制。
+   * Free 版单次 WS 101 invocation 只有 10ms CPU 预算，在撞穿硬杀前以 1013 温和切流
+   * 让客户端重连，CPU 随新 invocation 归零。
    */
-  const traffic = new TrafficMeter((config.dataBudgetMB || 0) * 1024 * 1024)
+  const traffic = TrafficMeter.forDataBudget(config.dataBudgetMB || 0)
 
   /**
    * 流量超限：记诊断 + 关闭连接。
@@ -980,7 +1084,10 @@ export async function handleWebSocket(
    * 而不是把节点判死。内存类熔断（缓冲/积压）仍用 1009，那是真的帧太大。
    */
   const cutByTraffic = (): void => {
-    const reason = `单连接流量超过 ${config.dataBudgetMB}MB 上限`
+    const reason =
+      traffic.exceededBy === 'chunks'
+        ? `单连接流量帧数达到轮换上限（${traffic.chunks} 块），请重连`
+        : `单连接流量超过 ${config.dataBudgetMB}MB 上限`
     recordDiagnostics(
       target ? `${target.hostname}:${target.port}` : '未建立出站',
       [],
@@ -1178,6 +1285,8 @@ export async function handleWebSocket(
     clearFirstPacketTimer()
     if (established) return
     established = true
+    lastActivityAt = Date.now()
+    startIdleTimer()
     // 同步到外层作用域：反代重拨（redialViaRelay）需要它做诊断记录
     target = parsed
     // 按目标域名的出站策略（stall 窗口 / 禁止假活重拨）与固定落地映射
@@ -1285,6 +1394,7 @@ export async function handleWebSocket(
     }
 
     const establishedWriter = dialed.writable.getWriter()
+    void establishedWriter.closed.catch(() => {})
     recordRoute(`${parsed.hostname}:${parsed.port}`, dialed, 'initial')
 
     // 通用做法：把协议头之后已收到的数据补写。
@@ -1396,8 +1506,9 @@ export async function handleWebSocket(
     //
     // 「零下行 EOF」「TLS 致命告警」才是真坏，仍然立即冷却（见 pumpDown 的 alert 分支
     // 与重拨循环里的拨号失败分支）。
+    const scopeKey = dialed?.relayScopeKey ?? targetInfo.hostname
     if (dialed?.isRelay && dialed.endpoint) {
-      penalizeRelayEndpoint(targetInfo.hostname, dialed.endpoint, trigger !== "stall")
+      penalizeRelayEndpoint(scopeKey, dialed.endpoint, trigger !== "stall")
     }
     if (relayEndpointsTried >= config.relayRedialMax) {
       // 反代入口也试够了，仍然假活 —— 明确告知客户端，不要静默挂起
@@ -1470,8 +1581,8 @@ export async function handleWebSocket(
     //    而不是让跨会话的冷却打乱首选顺序。
     const ordered = orderRelayCandidatesFor(
       endpoints.filter((e) => !triedRelays.has(`${e.ip}:${e.port}`)),
-      targetInfo.hostname,
-      relaySuccessFor(targetInfo.hostname)
+      scopeKey,
+      relaySuccessFor(scopeKey)
     )
     const pinned = ordered.length > 0 ? ordered[0] : undefined
     const fresh = [
@@ -1509,7 +1620,7 @@ export async function handleWebSocket(
         const previous = dialed
         if (previous.close) {
           try {
-            void previous.close()
+            void Promise.resolve(previous.close()).catch(() => {})
           } catch {
             /* 已关闭 */
           }
@@ -1540,6 +1651,7 @@ export async function handleWebSocket(
         if (!socket) continue
         // 标记为反代连接：这样若它继续假活或回 TLS Fatal Alert，下一轮重拨才会熔断它
         socket.isRelay = true
+        socket.relayScopeKey = scopeKey
         // 拨号期间客户端已断开：这条入口的 Socket 也不能留（同 establish 的收口）。
         if (closed) {
           closeDialResult(socket)
@@ -1549,6 +1661,7 @@ export async function handleWebSocket(
         dialed = socket
         recordRoute(`${targetInfo.hostname}:${targetInfo.port}`, socket, 'redial')
         const nextWriter = socket.writable.getWriter()
+        void nextWriter.closed.catch(() => {})
 
         // 反代是「按 SNI 转发」的第三方服务器。
         //
@@ -1615,7 +1728,7 @@ export async function handleWebSocket(
         )
         // 拨号失败（连不上 / 超时）是真坏 —— 立即冷却，避免下一条并发连接再撞一次。
         // 与「静默只记一次普通失败」的区别见函数开头对 trigger 的说明。
-        penalizeRelayEndpoint(targetInfo.hostname, `${endpoint.ip}:${endpoint.port}`, true)
+        penalizeRelayEndpoint(scopeKey, `${endpoint.ip}:${endpoint.port}`, true)
         // 继续试下一个入口
       }
     }
@@ -1646,6 +1759,35 @@ export async function handleWebSocket(
    * 串进后续帧的处理顺序。
    */
   let inboundChain: Promise<void> = Promise.resolve()
+  /** 仍在 inboundChain 上排队/执行的消息数（有异步 Blob 或握手帧在飞时禁止绕过） */
+  let inboundPending = 0
+  /** 稳态同步快路径在途字节跟踪（复刻 UplinkQueue 8 MiB 积压上限，零每帧闭包分配） */
+  let fastInFlightBytes = 0
+  const fastPendingSizes: number[] = []
+  let fastPendingHead = 0
+
+  const onFastWriteDone = (): void => {
+    const n = fastPendingSizes[fastPendingHead++]
+    if (n !== undefined) fastInFlightBytes = Math.max(0, fastInFlightBytes - n)
+    if (fastPendingHead >= fastPendingSizes.length) {
+      fastPendingSizes.length = 0
+      fastPendingHead = 0
+    } else if (fastPendingHead > 64) {
+      fastPendingSizes.splice(0, fastPendingHead)
+      fastPendingHead = 0
+    }
+  }
+
+  const onFastWriteError = (err: unknown): void => {
+    onFastWriteDone()
+    recordDiagnostics(
+      target ? `${target.hostname}:${target.port}` : '未建立出站',
+      [],
+      `上行写入失败：${String(err)}`
+    )
+    if (closed) return
+    closeWith(1011, `上行写入失败：${String(err)}`)
+  }
 
   const handleMessage = async (data: unknown): Promise<void> => {
     if (closed) return
@@ -1658,6 +1800,7 @@ export async function handleWebSocket(
     if (closed || !bytes || bytes.byteLength === 0) return
     // 收到任意首字节即解除首包等待；established 之后不再重启这个定时器
     clearFirstPacketTimer()
+    lastActivityAt = Date.now()
 
     // 数据面流量熔断：上下行都计量，超限即断（0 = 不限制）
     sessionUlBytes += bytes.byteLength
@@ -1715,10 +1858,59 @@ export async function handleWebSocket(
   }
 
   server.addEventListener('message', (event: MessageEvent) => {
+    if (closed) return
+    const data = event.data
+    // 稳态同步快路径（P0-2）：
+    // 通路已确认（downlinkBytes > 0 → 永不再重拨换 writer）、无异步帧/队列任务在飞、
+    // 且本帧为同步二进制视图时，绕过 inboundChain + async handleMessage + UplinkQueue
+    //（原每帧 8 个 Promise + 4 个闭包），直接写入 WritableStream 原生 FIFO 队列。
+    if (
+      inboundPending === 0 &&
+      established &&
+      downlinkBytes > 0 &&
+      writer !== null &&
+      !udpSession &&
+      !redialStarted &&
+      uplink.isIdle
+    ) {
+      let bytes: Uint8Array | null = null
+      if (data instanceof ArrayBuffer) {
+        bytes = new Uint8Array(data)
+      } else if (ArrayBuffer.isView(data)) {
+        bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+      }
+      if (bytes !== null) {
+        const len = bytes.byteLength
+        if (len === 0) return
+        lastActivityAt = Date.now()
+        sessionUlBytes += len
+        if (traffic.add(len)) {
+          cutByTraffic()
+          return
+        }
+        if (fastInFlightBytes + len > DEFAULT_MAX_QUEUED_BYTES) {
+          closeWith(1009, '上行发送积压过多')
+          return
+        }
+        fastInFlightBytes += len
+        fastPendingSizes.push(len)
+        try {
+          writer.write(bytes).then(onFastWriteDone, onFastWriteError)
+        } catch (err) {
+          onFastWriteError(err)
+        }
+        return
+      }
+    }
+
+    inboundPending++
     inboundChain = inboundChain
-      .then(() => handleMessage(event.data))
+      .then(() => handleMessage(data))
       .catch(() => {
         /* 单条消息的错误不打断整条链 */
+      })
+      .finally(() => {
+        inboundPending--
       })
   })
 

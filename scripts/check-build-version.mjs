@@ -99,18 +99,11 @@ const EXTRACTORS = [
   ['scripts/kernel-build-id.mjs', '唯一口径'],
   ['packages/cli/scripts/sync-asset.mjs', 'CLI 资产同步'],
   ['packages/cli/src/deploy/kernel-remote.ts', 'CLI 远程内核'],
-  ['packages/desktop/internal/server/build_version.go', '桌面部署清单'],
-  ['packages/desktop/internal/kernel/kernel.go', '桌面内核比对'],
 ]
 for (const [file, who] of EXTRACTORS) {
   const text = readFileSync(file, 'utf8')
   check(`${who} 认当前指纹格式`, text.includes('src[0-9a-z]{4,16}'), file)
 }
-
-// 发布工作流必须复用仓库脚本，不许再留第二份正则（漏改就是发布失败）
-const wf = readFileSync('.github/workflows/release-kernel.yml', 'utf8')
-check('发布工作流调用 kernel-manifest.mjs', wf.includes('scripts/kernel-manifest.mjs'))
-check('发布工作流无内联旧正则', !/\[0-9a-f\]\{7,10\}/.test(wf), '指纹正则只留一份')
 
 // 真实产物：提取结果必须等于内置锚点（verify 先跑 build，这里产物已就位）
 const distControl = 'packages/worker-core/dist/control.js'
