@@ -363,11 +363,28 @@ export async function readManifest(
   return manifest && manifest.v === 1 ? manifest : null
 }
 
+export interface CfPilotNamespaceEntry {
+  id: string
+  title: string
+  manifest: DeployManifest
+  /**
+   * 对应控制面与数据面项目是否均已确认在 Cloudflare 账号下不存在（已删项目残留的孤儿 KV）。
+   *
+   * 仅当平台项目列表可读且控制面 + 数据面均确认缺失时才标记为 true；
+   * 若接口报错或 Token 缺少对应读取权限，一律保守判 false，绝不误把在线实例过滤掉。
+   */
+  orphaned?: boolean
+}
+
 /**
  * 列出账号下所有「由 CFPilot 部署」的 KV 命名空间。
  *
  * 用于「一个账号跑多个 CFPilot 实例」的场景：每个实例一个 KV，
  * 靠清单键识别归属，而不是靠命名空间标题猜测。
+ *
+ * 默认会结合 Cloudflare 线上 Pages 项目列表（及 Workers 脚本列表）做存活核对，
+ * 自动过滤「控制面与数据面项目均已在控制台删除、只剩残留 KV」的孤儿记录；
+ * 传 `{ includeOrphaned: true }` 可一并返回并附带 `orphaned` 标记供状态页提示清理。
  *
  * ⚠️ 单个命名空间的清单读不出来（403 / 网络）时**跳过**它，
  * 不让一个坏命名空间毁掉整个列表 —— 但这也意味着列表可能不完整，
@@ -375,10 +392,11 @@ export async function readManifest(
  */
 export async function listCfPilotNamespaces(
   client: CloudflareClient,
-  accountId: string
-): Promise<Array<{ id: string; title: string; manifest: DeployManifest }>> {
+  accountId: string,
+  opts?: { includeOrphaned?: boolean }
+): Promise<CfPilotNamespaceEntry[]> {
   const namespaces = await client.listKvNamespaces(accountId)
-  const out: Array<{ id: string; title: string; manifest: DeployManifest }> = []
+  const raw: Array<{ id: string; title: string; manifest: DeployManifest }> = []
   for (const ns of namespaces) {
     let manifest: DeployManifest | null = null
     try {
@@ -387,9 +405,54 @@ export async function listCfPilotNamespaces(
       // 读不到 → 这个命名空间的状态未知，跳过（不假装它「不是本项目的实例」）
       continue
     }
-    if (manifest) out.push({ id: ns.id, title: ns.title, manifest })
+    if (manifest) raw.push({ id: ns.id, title: ns.title, manifest })
   }
-  return out
+  if (raw.length === 0) return []
+
+  // 读取线上 Pages 项目列表与（按需）Workers 脚本列表，剔除已删项目残留的孤儿 KV。
+  // 任何列表读取失败/无权限都回落 null（保守保留，不误删在线实例）。
+  let pagesSet: Set<string> | null = null
+  if (typeof client.listPagesProjects === 'function') {
+    try {
+      const projects = await client.listPagesProjects(accountId)
+      if (Array.isArray(projects)) {
+        pagesSet = new Set(projects.map((p) => p.name).filter((n): n is string => Boolean(n)))
+      }
+    } catch {
+      pagesSet = null
+    }
+  }
+
+  let workersSet: Set<string> | null = null
+  const hasWorkersInstance = raw.some((item) => item.manifest.dataPlaneMode === 'workers')
+  if (hasWorkersInstance && typeof client.listScripts === 'function') {
+    try {
+      const scripts = await client.listScripts(accountId)
+      if (Array.isArray(scripts)) {
+        workersSet = new Set(scripts)
+      }
+    } catch {
+      workersSet = null
+    }
+  }
+
+  const annotated: CfPilotNamespaceEntry[] = raw.map((item) => {
+    const controlMissing =
+      pagesSet !== null &&
+      Boolean(item.manifest.controlProject) &&
+      !pagesSet.has(item.manifest.controlProject)
+    const dataMissing =
+      item.manifest.dataPlaneMode === 'workers'
+        ? workersSet !== null &&
+          Boolean(item.manifest.dataProject) &&
+          !workersSet.has(item.manifest.dataProject)
+        : pagesSet !== null &&
+          Boolean(item.manifest.dataProject) &&
+          !pagesSet.has(item.manifest.dataProject)
+    return { ...item, orphaned: controlMissing && dataMissing }
+  })
+
+  return opts?.includeOrphaned ? annotated : annotated.filter((item) => !item.orphaned)
 }
 
 /** 写入部署清单 */

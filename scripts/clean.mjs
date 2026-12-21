@@ -11,6 +11,7 @@ const targets = [
   'packages/cli/dist',
   'packages/worker-core/.wrangler',
   'packages/worker-core/src/ui/panel.generated.ts',
+  'packages/cli/src/deploy/web-ui.generated.ts',
 ]
 
 for (const target of targets) {

@@ -103,56 +103,46 @@ CFPilot/
 
 ## 快速部署（2 种方式）
 
-### 方式一：CLI 一键部署（推荐）
+### 方式一：本地 Web 全新部署控制台（推荐）
 
-需要本地安装 Node.js `>= 20.10.0`。
+需要本地安装 Node.js `>= 20.10.0`。安装全局 CLI 后直接运行 `cfpilot deploy`，即可在 `127.0.0.1` 启动赛博朋克风格本地 Web 部署控制台并自动打开浏览器：
+
+```bash
+# 全局安装（或从仓库本地链接）
+npm i -g cfpilot
+cfpilot deploy
+```
+
+如果是从源码构建运行：
 
 ```bash
 git clone https://github.com/xmwengxing/CFPilot.git
 cd CFPilot
 npm ci
 npm run build
-
-# 启动中文交互菜单（部署 / 更新 / 状态 / 改密码 / Token 检查 / 配置）
-npm run cli
-```
-
-也可以将 CLI 链接为全局命令后直接使用：
-
-```bash
 npm link -w cfpilot
-cfpilot
+
+cfpilot deploy
 ```
 
-**常用子命令：**
+**本地 Web 部署控制台特性：**
+- **仅全新部署**：每次均创建独立 KV、数据面与控制面，避免旧配置冲突；
+- **全量初始化参数可视化配置**：打开页面自动生成随机项目名、KV 名、面板密码、UUID、Trojan 密码与 WS 路径，支持每项手动覆盖或点右侧 `🎲` 重新随机；覆盖全部入站协议、XHTTP 预设与 XMUX 参数、订阅/TLS/ECH、优选节点池、自定义反代池与落地代理、流量熔断与超时预算；
+- **一键探测账号与 Zone**：填入 Cloudflare API Token 后点击「探测账号与 Zone」即可自动拉取账号下拉与可用 Zone；
+- **非阻塞自定义域名绑定**：支持同时配置数据面与控制面自定义域名，提交 Cloudflare 无报错即视为绑定成功（DNS / SSL 证书由 Cloudflare 后台异步生效），不再长时间卡顿等待；
+- **配置 JSON 导出 / 导入（不含 Token）**：支持将全套参数导出为 `cfpilot-deploy-config.json`（自动剥离 Cloudflare API Token）以及一键导入恢复到网页表单。
+
+**CLI 常用选项与辅助命令：**
 
 ```bash
-# 1. 默认部署（控制面 Pages + 数据面 Pages，自动建 KV 与凭据）
-cfpilot deploy --token <TOKEN>
-
-# 2. 控制面 Pages + 数据面 Workers + 双方均绑定自定义域名
-cfpilot deploy \
-  --token <TOKEN> \
-  --data-plane workers \
-  --data-host data.example.com \
-  --panel-host panel.example.com
-
-# 3. 自定义面板访问路径（不传默认就是根路径 /）
-cfpilot deploy --panel-path /my-panel
-
-# 4. 为 XHTTP packet-up / stream-up 开启 Durable Object 跨 Isolate 会话托管
-cfpilot deploy --xhttp-do
-
-# 5. 同账号部署第二个独立实例（强制新建 KV）
-cfpilot deploy --new-kv
-
-# 6. 其他管理子命令
-cfpilot status                          # 查看当前账号下的实例与内核版本
-cfpilot token --check --token <TOKEN>   # 逐项探测 Token 权限
-cfpilot config                          # 查看/修改本地配置（~/.cfpilot/config.json）
+cfpilot deploy                         # 启动本地 Web 部署控制台（默认端口 18787）并自动打开浏览器
+cfpilot deploy --port 19000 --no-open  # 指定监听端口且不自动打开浏览器（适合 SSH 转发）
+cfpilot status                         # 查看账号下在线实例与已删除项目的残留 KV
+cfpilot token --check --token <TOKEN>  # 逐项探测 Cloudflare API Token 权限
+cfpilot config                         # 查看/修改本地配置（~/.cfpilot/config.json）
 ```
 
-> 提示：为避免 Token 留在 Shell 历史记录中，建议先设置环境变量 `export CLOUDFLARE_API_TOKEN=<TOKEN>` 或使用 `cfpilot` 交互菜单。完整参数可执行 `cfpilot deploy --help` 查看。
+> 安全说明：Web 部署服务仅监听 `127.0.0.1` 并校验本机来源（`Host` / `Origin`）；Cloudflare API Token 仅在内存中使用，不落盘、不写入导出 JSON。
 
 ---
 
@@ -246,8 +236,8 @@ Cloudflare 控制台 → **存储和数据库 → KV** → 新建一个命名空
 <br>
 
 - `PANEL_PATH` 完全由控制面环境变量决定，**不写入 KV**，默认值为 **`/`**（直接打开控制面域名根路径即可访问面板）。
-- 如需自定义路径（如 `/my-panel`），修改控制面环境变量 `PANEL_PATH` 后**重新部署一次控制面**即可生效（使用 CLI 可直接 `cfpilot deploy --panel-path /my-panel`）。
-- 忘记登录密码：可通过 CLI 交互菜单「修改面板密码」，或更新控制面环境变量 `PANEL_PASSWORD` 后重新部署。
+- 如需自定义路径（如 `/my-panel`），可在全新部署页面直接填写 `PANEL_PATH`，或在 Cloudflare 控制台修改控制面环境变量 `PANEL_PATH` 后**重新部署一次控制面**生效。
+- 忘记登录密码：在 Cloudflare 控制台更新控制面环境变量 `PANEL_PASSWORD` 后重新部署即可刷新密码。
 
 </details>
 

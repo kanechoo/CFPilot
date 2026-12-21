@@ -1,0 +1,2048 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CFPilot // 全新部署控制台</title>
+<style>
+  :root {
+    --bg: #050811;
+    --bg-grid: rgba(0, 240, 255, 0.045);
+    --panel: rgba(11, 17, 32, 0.92);
+    --panel-alt: rgba(15, 23, 42, 0.95);
+    --border: rgba(0, 240, 255, 0.22);
+    --border-bright: rgba(0, 240, 255, 0.65);
+    --cyan: #00f0ff;
+    --magenta: #ff007f;
+    --lime: #39ff14;
+    --amber: #ffb800;
+    --danger: #ff3864;
+    --text: #e6f1ff;
+    --muted: #8ea4c8;
+    --dim: #5c7096;
+    --mono: ui-monospace, 'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
+  body {
+    background-image:
+      radial-gradient(circle at 12% 10%, rgba(0, 240, 255, 0.10), transparent 36%),
+      radial-gradient(circle at 88% 12%, rgba(255, 0, 127, 0.09), transparent 34%),
+      linear-gradient(var(--bg-grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--bg-grid) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 36px 36px, 36px 36px;
+    background-attachment: fixed;
+  }
+
+  .wrap {
+    max-width: 1460px;
+    margin: 0 auto;
+    padding: 18px 20px 64px;
+  }
+
+  /* ---- HUD Header ---- */
+  .hud {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 16px 20px;
+    margin-bottom: 18px;
+    background: linear-gradient(135deg, rgba(10, 18, 36, 0.96), rgba(18, 11, 32, 0.94));
+    border: 1px solid var(--border-bright);
+    box-shadow: 0 0 28px rgba(0, 240, 255, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    clip-path: polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 16px 100%, 0 calc(100% - 16px));
+  }
+
+  .brand {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .brand-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--mono);
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    text-shadow: 0 0 14px rgba(0, 240, 255, 0.55);
+  }
+
+  .brand-sub {
+    font-size: 12px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    border-radius: 2px;
+    border: 1px solid var(--border);
+    background: rgba(0, 240, 255, 0.08);
+    color: var(--cyan);
+  }
+
+  .pill.magenta {
+    border-color: rgba(255, 0, 127, 0.5);
+    background: rgba(255, 0, 127, 0.12);
+    color: #ff66b2;
+  }
+
+  .pill.lime {
+    border-color: rgba(57, 255, 20, 0.45);
+    background: rgba(57, 255, 20, 0.10);
+    color: var(--lime);
+  }
+
+  .pill.amber {
+    border-color: rgba(255, 184, 0, 0.5);
+    background: rgba(255, 184, 0, 0.12);
+    color: var(--amber);
+  }
+
+  .hud-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  /* ---- Buttons ---- */
+  button, .btn {
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 8px 13px;
+    border: 1px solid var(--border);
+    background: rgba(12, 22, 42, 0.9);
+    color: var(--cyan);
+    transition: all 0.16s ease;
+    border-radius: 2px;
+  }
+
+  button:hover:not(:disabled) {
+    border-color: var(--cyan);
+    background: rgba(0, 240, 255, 0.14);
+    box-shadow: 0 0 12px rgba(0, 240, 255, 0.25);
+  }
+
+  button:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+
+  .btn-magenta {
+    border-color: rgba(255, 0, 127, 0.55);
+    color: #ff66b2;
+    background: rgba(255, 0, 127, 0.10);
+  }
+
+  .btn-magenta:hover:not(:disabled) {
+    border-color: var(--magenta);
+    background: rgba(255, 0, 127, 0.22);
+    box-shadow: 0 0 14px rgba(255, 0, 127, 0.35);
+  }
+
+  .btn-deploy {
+    width: 100%;
+    padding: 14px 18px;
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: 0.10em;
+    color: #050811;
+    border: none;
+    background: linear-gradient(90deg, var(--cyan), #62f8ff 52%, var(--magenta));
+    box-shadow: 0 0 24px rgba(0, 240, 255, 0.35), 0 0 18px rgba(255, 0, 127, 0.22);
+    clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 12px 100%, 0 calc(100% - 12px));
+  }
+
+  .btn-deploy:hover:not(:disabled) {
+    filter: brightness(1.08);
+    box-shadow: 0 0 32px rgba(0, 240, 255, 0.55), 0 0 24px rgba(255, 0, 127, 0.38);
+  }
+
+  .btn-mini {
+    padding: 0 10px;
+    height: 36px;
+    font-size: 12px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  /* ---- Main 2-column grid ---- */
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.55fr) minmax(360px, 0.95fr);
+    gap: 18px;
+    align-items: start;
+  }
+
+  @media (max-width: 1080px) {
+    .layout { grid-template-columns: 1fr; }
+    .side-col { position: static !important; }
+  }
+
+  .side-col {
+    position: sticky;
+    top: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  /* ---- Cards ---- */
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    padding: 16px 18px;
+    margin-bottom: 14px;
+    position: relative;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+
+  .card::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 3px;
+    height: 100%;
+    background: linear-gradient(180deg, var(--cyan), var(--magenta));
+    opacity: 0.78;
+  }
+
+  .card.auth-card {
+    border-color: rgba(255, 0, 127, 0.48);
+  }
+
+  .card.auth-card::before {
+    background: linear-gradient(180deg, var(--magenta), var(--amber));
+  }
+
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid rgba(0, 240, 255, 0.14);
+  }
+
+  .card-title {
+    font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    color: var(--cyan);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .card-title .idx {
+    color: var(--magenta);
+  }
+
+  .card-desc {
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  /* ---- Section Tabs ---- */
+  .tab-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 14px;
+    padding: 10px;
+    background: rgba(8, 13, 26, 0.92);
+    border: 1px solid var(--border);
+  }
+
+  .tab-btn {
+    padding: 6px 10px;
+    font-size: 11px;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid rgba(142, 164, 200, 0.22);
+  }
+
+  .tab-btn.active {
+    color: #050811;
+    background: var(--cyan);
+    border-color: var(--cyan);
+    box-shadow: 0 0 12px rgba(0, 240, 255, 0.4);
+  }
+
+  .section-card.hidden {
+    display: none;
+  }
+
+  /* ---- Form Grid & Controls ---- */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 14px;
+  }
+
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px 14px;
+  }
+
+  @media (max-width: 720px) {
+    .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .field.full {
+    grid-column: 1 / -1;
+  }
+
+  .field label {
+    font-size: 12px;
+    font-weight: 600;
+    color: #c8dcff;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .field label code {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--dim);
+  }
+
+  .input-row {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  input[type="text"],
+  input[type="password"],
+  input[type="number"],
+  select,
+  textarea {
+    width: 100%;
+    background: rgba(5, 10, 22, 0.92);
+    border: 1px solid rgba(0, 240, 255, 0.24);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    padding: 8px 10px;
+    border-radius: 2px;
+    outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+
+  input[type="text"],
+  input[type="password"],
+  input[type="number"],
+  select {
+    height: 36px;
+  }
+
+  textarea {
+    min-height: 76px;
+    resize: vertical;
+    line-height: 1.45;
+  }
+
+  input:focus, select:focus, textarea:focus {
+    border-color: var(--cyan);
+    box-shadow: 0 0 0 2px rgba(0, 240, 255, 0.16);
+  }
+
+  .hint {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .hint.warn {
+    color: var(--amber);
+  }
+
+  /* ---- Switches & Check Chips ---- */
+  .switch-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 11px;
+    border: 1px solid rgba(0, 240, 255, 0.22);
+    background: rgba(5, 10, 22, 0.78);
+    cursor: pointer;
+    user-select: none;
+    font-size: 12px;
+    color: var(--text);
+    border-radius: 2px;
+  }
+
+  .toggle input {
+    accent-color: var(--cyan);
+    width: 15px;
+    height: 15px;
+    cursor: pointer;
+  }
+
+  .toggle:has(input:checked) {
+    border-color: var(--cyan);
+    background: rgba(0, 240, 255, 0.10);
+    color: var(--cyan);
+  }
+
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+  }
+
+  .chip {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 8px;
+    border: 1px solid rgba(0, 240, 255, 0.3);
+    background: rgba(0, 240, 255, 0.07);
+    color: var(--cyan);
+    cursor: pointer;
+    border-radius: 2px;
+  }
+
+  .chip:hover {
+    background: rgba(0, 240, 255, 0.18);
+  }
+
+  /* ---- Probe Status ---- */
+  .probe-box {
+    margin-top: 12px;
+    padding: 12px 14px;
+    background: rgba(5, 10, 22, 0.9);
+    border: 1px solid rgba(0, 240, 255, 0.24);
+    font-size: 12px;
+    display: none;
+    overflow-x: hidden;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .probe-box.show { display: block; }
+  .probe-box.err { border-color: var(--danger); color: #ff8aa5; font-family: var(--mono); white-space: pre-wrap; }
+  .probe-box.ok { border-color: rgba(57, 255, 20, 0.45); }
+  .probe-box.warn { border-color: rgba(255, 184, 0, 0.55); }
+
+  .probe-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 10px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid rgba(0, 240, 255, 0.14);
+  }
+
+  .probe-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text);
+  }
+
+  .probe-meta-sub {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .probe-alert {
+    margin-bottom: 10px;
+    padding: 9px 11px;
+    border: 1px solid rgba(255, 56, 100, 0.48);
+    background: rgba(255, 56, 100, 0.09);
+    color: #ffb3c4;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .probe-alert-title {
+    font-family: var(--mono);
+    font-weight: 700;
+    color: #ff6b8b;
+  }
+
+  .probe-alert-item {
+    font-size: 11.5px;
+    line-height: 1.5;
+  }
+
+  .probe-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  @media (max-width: 720px) {
+    .probe-grid { grid-template-columns: 1fr; }
+  }
+
+  .perm-item {
+    padding: 8px 10px;
+    background: rgba(11, 19, 36, 0.88);
+    border: 1px solid rgba(0, 240, 255, 0.16);
+    border-radius: 2px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .perm-item.is-missing {
+    border-color: rgba(255, 56, 100, 0.55);
+    background: rgba(45, 11, 24, 0.55);
+  }
+
+  .perm-item.is-missing.is-opt {
+    border-color: rgba(255, 184, 0, 0.45);
+    background: rgba(40, 28, 8, 0.45);
+  }
+
+  .perm-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+
+  .perm-name {
+    font-weight: 700;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .perm-req {
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 2px;
+    border: 1px solid rgba(142, 164, 200, 0.3);
+    color: var(--muted);
+  }
+
+  .perm-req.req {
+    border-color: rgba(0, 240, 255, 0.35);
+    color: var(--cyan);
+  }
+
+  .perm-status {
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+
+  .perm-status.ok { color: var(--lime); }
+  .perm-status.missing { color: #ff6b8b; }
+  .perm-status.unknown { color: var(--amber); }
+
+  .perm-desc {
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.45;
+  }
+
+  .perm-fix {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--amber);
+    line-height: 1.45;
+  }
+
+  .probe-notes {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px dashed rgba(0, 240, 255, 0.14);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  /* ---- Terminal & Steps ---- */
+  .steps {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 4px;
+    margin: 12px 0;
+  }
+
+  .step-seg {
+    height: 6px;
+    background: rgba(142, 164, 200, 0.18);
+    transition: all 0.2s;
+  }
+
+  .step-seg.done { background: var(--lime); box-shadow: 0 0 8px rgba(57, 255, 20, 0.55); }
+  .step-seg.active { background: var(--cyan); box-shadow: 0 0 10px rgba(0, 240, 255, 0.75); }
+  .step-seg.fail { background: var(--danger); box-shadow: 0 0 10px rgba(255, 56, 100, 0.7); }
+
+  .step-label {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--cyan);
+    margin-bottom: 8px;
+    min-height: 18px;
+  }
+
+  .terminal {
+    background: #03060d;
+    border: 1px solid rgba(0, 240, 255, 0.24);
+    padding: 12px;
+    margin: 0;
+    height: 310px;
+    overflow: auto;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: #b8d7ff;
+  }
+
+  .terminal .line-warn { color: var(--amber); }
+  .terminal .line-err { color: #ff6b8b; font-weight: 700; }
+  .terminal .line-ok { color: var(--lime); }
+  .terminal .line-step { color: var(--cyan); font-weight: 700; }
+
+  /* ---- Result Card ---- */
+  .result-card {
+    display: none;
+    border-color: rgba(57, 255, 20, 0.55);
+    background: rgba(7, 22, 18, 0.94);
+  }
+
+  .result-card::before {
+    background: linear-gradient(180deg, var(--lime), var(--cyan));
+  }
+
+  .result-card.show { display: block; }
+
+  .kv-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 0;
+    border-bottom: 1px dashed rgba(57, 255, 20, 0.18);
+  }
+
+  .kv-row:last-child { border-bottom: none; }
+
+  .kv-key {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .kv-val {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--lime);
+    word-break: break-all;
+  }
+
+  .kv-val a {
+    color: var(--cyan);
+    text-decoration: none;
+  }
+
+  .kv-val a:hover { text-decoration: underline; }
+
+  .async-banner {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border: 1px solid rgba(255, 184, 0, 0.55);
+    background: rgba(255, 184, 0, 0.10);
+    color: #ffd66b;
+    font-size: 12px;
+  }
+
+  /* ---- Modal ---- */
+  .modal-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 5, 12, 0.82);
+    backdrop-filter: blur(4px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 90;
+    padding: 16px;
+  }
+
+  .modal-mask.show { display: flex; }
+
+  .modal {
+    width: 100%;
+    max-width: 620px;
+    background: var(--panel-alt);
+    border: 1px solid var(--border-bright);
+    padding: 18px 20px;
+    box-shadow: 0 0 36px rgba(0, 240, 255, 0.22);
+  }
+
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 12px;
+  }
+
+  /* ---- Toast ---- */
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 120;
+    padding: 10px 16px;
+    font-family: var(--mono);
+    font-size: 12px;
+    background: rgba(8, 16, 32, 0.96);
+    border: 1px solid var(--cyan);
+    color: var(--cyan);
+    box-shadow: 0 0 18px rgba(0, 240, 255, 0.35);
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: all 0.2s ease;
+  }
+
+  .toast.show {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .toast.err {
+    border-color: var(--danger);
+    color: #ff7a98;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hud">
+    <div class="brand">
+      <div class="brand-title">
+        <span>CFPILOT // DEPLOY CONSOLE</span>
+        <span class="pill magenta">FRESH DEPLOY ONLY</span>
+        <span class="pill" id="meta-kernel">KERNEL LOADING…</span>
+      </div>
+      <div class="brand-sub">LOCALHOST 127.0.0.1 · 全新双面部署 · 全量初始化参数 · 非阻塞域名绑定 · JSON 导入导出（不含 Token）</div>
+    </div>
+    <div class="hud-actions">
+      <button type="button" id="btn-randomize-all">🎲 重新随机凭据</button>
+      <button type="button" id="btn-open-import">⬆ 导入配置 JSON</button>
+      <button type="button" class="btn-magenta" id="btn-export-json">⬇ 导出配置 JSON</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <main class="main-col">
+      <!-- 00 Cloudflare Token 鉴权 -->
+      <section class="card auth-card">
+        <div class="card-head">
+          <div class="card-title"><span class="idx">00</span> CLOUDFLARE API TOKEN</div>
+          <span class="pill amber">仅驻留内存 · 导出 JSON 时自动剥离</span>
+        </div>
+        <div class="grid-2">
+          <div class="field full">
+            <label for="cfToken">Cloudflare API Token <code>必填 / 不落盘</code></label>
+            <div class="input-row">
+              <input id="cfToken" type="password" autocomplete="off" placeholder="粘贴自定义 API Token（需 Account Settings:Read / KV:Edit / Pages:Edit；Workers 额外需 Scripts &amp; Routes:Edit）">
+              <button type="button" class="btn-mini" id="btn-toggle-token">显示</button>
+              <button type="button" class="btn-mini btn-magenta" id="btn-probe">⚡ 探测账号与 Zone</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="accountId">目标账号 Account ID <code>accountId · 留空默认首个</code></label>
+            <select id="accountIdSelect" style="display:none"></select>
+            <input id="accountId" type="text" placeholder="留空自动使用 Token 下首个账号，或点上方探测选择">
+          </div>
+          <div class="field">
+            <label>已探测 Zone 列表 <code>点击可快速参考域名</code></label>
+            <div id="zone-chips" class="chips"><span class="hint">输入 Token 后点击「探测账号与 Zone」可自动列出</span></div>
+          </div>
+        </div>
+        <div id="probe-box" class="probe-box"></div>
+      </section>
+
+      <!-- 分区导航 -->
+      <nav class="tab-bar" id="tab-bar">
+        <button type="button" class="tab-btn active" data-tab="all">全部展开</button>
+        <button type="button" class="tab-btn" data-tab="sec-topo">01 部署拓扑</button>
+        <button type="button" class="tab-btn" data-tab="sec-cred">02 面板与凭据</button>
+        <button type="button" class="tab-btn" data-tab="sec-xhttp">03 入站与 XHTTP</button>
+        <button type="button" class="tab-btn" data-tab="sec-sub">04 订阅与 TLS</button>
+        <button type="button" class="tab-btn" data-tab="sec-pool">05 优选节点池</button>
+        <button type="button" class="tab-btn" data-tab="sec-outbound">06 出站与反代池</button>
+        <button type="button" class="tab-btn" data-tab="sec-perf">07 预算与实验</button>
+      </nav>
+
+      <!-- 01 部署拓扑 -->
+      <section class="card section-card" id="sec-topo">
+        <div class="card-head">
+          <div class="card-title"><span class="idx">01</span> 部署拓扑与自定义域名</div>
+          <span class="card-desc">每次均全新创建独立 KV + 数据面 + 控制面；域名提交 CF 未报错即视为成功</span>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="dataPlaneMode">数据面部署形态 <code>dataPlaneMode</code></label>
+            <select id="dataPlaneMode" data-key="dataPlaneMode">
+              <option value="pages">Cloudflare Pages（默认，无需自有域名）</option>
+              <option value="workers">Cloudflare Workers（需绑定账号下自定义域名）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="kvTitle">新建 KV 命名空间名 <code>kvTitle</code></label>
+            <div class="input-row">
+              <input id="kvTitle" data-key="kvTitle" type="text">
+              <button type="button" class="btn-mini" data-rand="kvTitle">🎲</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="controlProject">控制面 Pages 项目名 <code>controlProject</code></label>
+            <div class="input-row">
+              <input id="controlProject" data-key="controlProject" type="text">
+              <button type="button" class="btn-mini" data-rand="controlProject">🎲</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="dataProject">数据面名称（Pages / Worker）<code>dataProject</code></label>
+            <div class="input-row">
+              <input id="dataProject" data-key="dataProject" type="text">
+              <button type="button" class="btn-mini" data-rand="dataProject">🎲</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="dataHost">数据面自定义域名 <code id="dataHost-req-tag">dataHost · Pages 可选</code></label>
+            <input id="dataHost" data-key="dataHost" type="text" placeholder="例如 node.example.com（裸域名，不带 https://）">
+            <span class="hint" id="dataHost-hint">Pages 留空使用 *.pages.dev；Workers 模式必须填写</span>
+          </div>
+          <div class="field">
+            <label for="panelHost">控制面自定义域名 <code>panelHost · 可选</code></label>
+            <input id="panelHost" data-key="panelHost" type="text" placeholder="例如 panel.example.com（绑定到控制面 Pages 并自动建 CNAME）">
+            <span class="hint">与数据面域名不可相同；留空则使用控制面 *.pages.dev</span>
+          </div>
+          <div class="field full">
+            <div class="switch-grid">
+              <label class="toggle">
+                <input type="checkbox" id="xhttpDo" data-key="xhttpDo">
+                <span>启用 XHTTP Durable Object 跨 Isolate 会话托管（XHTTP_HUB / EdgeSessionHub）</span>
+              </label>
+            </div>
+            <span class="hint">仅 packet-up / stream-up 需要消除多 Isolate 失配时开启；stream-one 无需开启（开启需 Workers Scripts: Edit 权限）</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 02 面板与凭据 -->
+      <section class="card section-card" id="sec-cred">
+        <div class="card-head">
+          <div class="card-title"><span class="idx">02</span> 控制面入口与核心凭据</div>
+          <span class="card-desc">打开页面已自动生成安全随机值，可直接覆盖或点右侧 🎲 重新随机</span>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="panelPath">面板访问路径 <code>PANEL_PATH · 默认 /</code></label>
+            <div class="input-row">
+              <input id="panelPath" data-key="panelPath" type="text" placeholder="/">
+              <button type="button" class="btn-mini" data-rand="panelPath">🎲</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="panelPassword">面板登录密码 <code>PANEL_PASSWORD</code></label>
+            <div class="input-row">
+              <input id="panelPassword" data-key="panelPassword" type="text">
+              <button type="button" class="btn-mini" data-rand="panelPassword">🎲</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="uuid">VLESS UUID <code>uuid</code></label>
+            <div class="input-row">
+              <input id="uuid" data-key="uuid" type="text">
+              <button type="button" class="btn-mini" data-rand="uuid">🎲</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="trojanPassword">Trojan 密码 <code>trojanPassword</code></label>
+            <div class="input-row">
+              <input id="trojanPassword" data-key="trojanPassword" type="text">
+              <button type="button" class="btn-mini" data-rand="trojanPassword">🎲</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="wsPath">VLESS WebSocket 路径 <code>wsPath</code></label>
+            <div class="input-row">
+              <input id="wsPath" data-key="wsPath" type="text">
+              <button type="button" class="btn-mini" data-rand="wsPath">🎲</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="trojanPath">Trojan WebSocket 路径 <code>trojanPath</code></label>
+            <div class="input-row">
+              <input id="trojanPath" data-key="trojanPath" type="text">
+              <button type="button" class="btn-mini" data-rand="trojanPath">🎲</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="xhttpPath">VLESS XHTTP 路径 <code>xhttpPath</code></label>
+            <div class="input-row">
+              <input id="xhttpPath" data-key="xhttpPath" type="text">
+              <button type="button" class="btn-mini" data-rand="xhttpPath">🎲</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="scannerToken">长期 API 回填令牌 <code>SCANNER_TOKEN · 可选</code></label>
+            <div class="input-row">
+              <input id="scannerToken" data-key="scannerToken" type="text" placeholder="留空不设置">
+              <button type="button" class="btn-mini" data-rand="scannerToken">🎲</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 03 入站协议与 XHTTP -->
+      <section class="card section-card" id="sec-xhttp">
+        <div class="card-head">
+          <div class="card-title"><span class="idx">03</span> 入站协议与 XHTTP 调优</div>
+          <span class="card-desc">默认仅开启 XHTTP（stream-one），可按需同时启用 WS / Trojan</span>
+        </div>
+        <div class="grid-3">
+          <div class="field full">
+            <label>入站协议开关</label>
+            <div class="switch-grid">
+              <label class="toggle"><input type="checkbox" id="enableXhttp" data-key="enableXhttp"><span>启用 VLESS-XHTTP</span></label>
+              <label class="toggle"><input type="checkbox" id="enableWs" data-key="enableWs"><span>启用 VLESS-WS</span></label>
+              <label class="toggle"><input type="checkbox" id="enableTrojan" data-key="enableTrojan"><span>启用 Trojan-WS</span></label>
+              <label class="toggle"><input type="checkbox" id="xhttpXmux" data-key="xhttpXmux"><span>下发 XMUX 参数</span></label>
+            </div>
+          </div>
+          <div class="field">
+            <label for="xhttpPreset">XHTTP 场景预设 <code>xhttpPreset</code></label>
+            <select id="xhttpPreset" data-key="xhttpPreset">
+              <option value="cf-fast">cf-fast（stream-one 推荐）</option>
+              <option value="cdn-compat">cdn-compat（packet-up 兼容）</option>
+              <option value="stream-split">stream-split（stream-up 分离）</option>
+              <option value="custom">custom（自定义）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="xhttpMode">XHTTP 模式 <code>xhttpMode</code></label>
+            <select id="xhttpMode" data-key="xhttpMode">
+              <option value="stream-one">stream-one（单请求双工）</option>
+              <option value="packet-up">packet-up（分包上行）</option>
+              <option value="stream-up">stream-up（流式上行）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="xhttpAlpn">XHTTP ALPN <code>xhttpAlpn</code></label>
+            <select id="xhttpAlpn" data-key="xhttpAlpn">
+              <option value="h2">h2（HTTP/2，通用）</option>
+              <option value="h3">h3（QUIC/HTTP3，仅 CF Anycast IP）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="xhttpMaxConcurrency">XMUX 单连接并发流 <code>xhttpMaxConcurrency</code></label>
+            <input id="xhttpMaxConcurrency" data-key="xhttpMaxConcurrency" type="text" placeholder="8-16">
+          </div>
+          <div class="field">
+            <label for="xhttpMaxConnections">XMUX 最大连接数 <code>xhttpMaxConnections</code></label>
+            <input id="xhttpMaxConnections" data-key="xhttpMaxConnections" type="text" placeholder="留空表示用并发流">
+          </div>
+          <div class="field">
+            <label for="xhttpKeepAlive">XMUX KeepAlive 秒 <code>xhttpKeepAlive</code></label>
+            <input id="xhttpKeepAlive" data-key="xhttpKeepAlive" type="number" min="-1" max="120">
+            <span class="hint">0 自动，-1 关闭，10~120 自定义</span>
+          </div>
+          <div class="field">
+            <label for="xhttpHMaxRequestTimes">单连接最大请求数 <code>xhttpHMaxRequestTimes</code></label>
+            <input id="xhttpHMaxRequestTimes" data-key="xhttpHMaxRequestTimes" type="text" placeholder="600-850">
+          </div>
+          <div class="field">
+            <label for="xhttpHMaxReusableSecs">单连接最长复用秒 <code>xhttpHMaxReusableSecs</code></label>
+            <input id="xhttpHMaxReusableSecs" data-key="xhttpHMaxReusableSecs" type="text" placeholder="1800-3000">
+          </div>
+          <div class="field">
+            <label for="xhttpPaddingBytes">Padding 字节区间 <code>xhttpPaddingBytes</code></label>
+            <input id="xhttpPaddingBytes" data-key="xhttpPaddingBytes" type="text" placeholder="100-1000（留空关闭）">
+          </div>
+          <div class="field">
+            <label for="xhttpMaxPostBytes">packet-up 单包上限 <code>xhttpMaxPostBytes</code></label>
+            <input id="xhttpMaxPostBytes" data-key="xhttpMaxPostBytes" type="text" placeholder="262144-524288">
+          </div>
+          <div class="field">
+            <label for="xhttpMinPostIntervalMs">packet-up 最小间隔 ms <code>xhttpMinPostIntervalMs</code></label>
+            <input id="xhttpMinPostIntervalMs" data-key="xhttpMinPostIntervalMs" type="text" placeholder="30-50">
+          </div>
+          <div class="field">
+            <label for="wsIdleTimeoutMs">WS 空闲超时 ms <code>wsIdleTimeoutMs</code></label>
+            <input id="wsIdleTimeoutMs" data-key="wsIdleTimeoutMs" type="number" min="0" max="600000">
+            <span class="hint">默认 120000（0 = 不限）</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 04 订阅与 TLS / ECH -->
+      <section class="card section-card" id="sec-sub">
+        <div class="card-head">
+          <div class="card-title"><span class="idx">04</span> 订阅下发与 TLS / ECH</div>
+          <span class="card-desc">控制 Clash / Mihomo / sing-box / Xray 订阅生成细节</span>
+        </div>
+        <div class="grid-3">
+          <div class="field">
+            <label for="subName">订阅显示名称 <code>subName</code></label>
+            <input id="subName" data-key="subName" type="text" placeholder="CFPilot">
+          </div>
+          <div class="field">
+            <label for="subDomain">订阅域名覆盖 <code>subDomain · 可选</code></label>
+            <input id="subDomain" data-key="subDomain" type="text" placeholder="留空自动用数据面域名">
+          </div>
+          <div class="field">
+            <label for="clientFingerprint">uTLS 指纹 <code>clientFingerprint</code></label>
+            <select id="clientFingerprint" data-key="clientFingerprint">
+              <option value="chrome">chrome</option>
+              <option value="firefox">firefox</option>
+              <option value="safari">safari</option>
+              <option value="ios">ios</option>
+              <option value="android">android</option>
+              <option value="edge">edge</option>
+              <option value="360">360</option>
+              <option value="qq">qq</option>
+              <option value="random">random</option>
+              <option value="">（不伪装 / 留空）</option>
+            </select>
+          </div>
+          <div class="field full">
+            <label for="subVariants">订阅节点形态组合 <code>subVariants（多选，逗号分隔）</code></label>
+            <input id="subVariants" data-key="subVariants" type="text" placeholder="vless-xhttp">
+            <div class="switch-grid" id="variant-checks">
+              <label class="toggle"><input type="checkbox" value="vless-xhttp"><span>vless-xhttp</span></label>
+              <label class="toggle"><input type="checkbox" value="vless-ws"><span>vless-ws</span></label>
+              <label class="toggle"><input type="checkbox" value="trojan"><span>trojan</span></label>
+            </div>
+          </div>
+          <div class="field">
+            <label for="subProtocol">兼容协议字段 <code>subProtocol</code></label>
+            <select id="subProtocol" data-key="subProtocol">
+              <option value="vless">vless</option>
+              <option value="trojan">trojan</option>
+              <option value="both">both</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="subTransport">兼容传输字段 <code>subTransport</code></label>
+            <select id="subTransport" data-key="subTransport">
+              <option value="xhttp">xhttp</option>
+              <option value="ws">ws</option>
+              <option value="both">both</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="subPorts">下发端口列表 <code>subPorts</code></label>
+            <input id="subPorts" data-key="subPorts" type="text" placeholder="443">
+            <div class="chips" id="port-chips">
+              <span class="chip" data-port="443">443</span>
+              <span class="chip" data-port="2053">2053</span>
+              <span class="chip" data-port="2083">2083</span>
+              <span class="chip" data-port="2087">2087</span>
+              <span class="chip" data-port="2096">2096</span>
+              <span class="chip" data-port="8443">8443</span>
+            </div>
+          </div>
+          <div class="field full">
+            <div class="switch-grid">
+              <label class="toggle"><input type="checkbox" id="subUdp" data-key="subUdp"><span>订阅开启 UDP 标记（subUdp）</span></label>
+              <label class="toggle"><input type="checkbox" id="ech" data-key="ech"><span>下发 ECH 参数（ech）</span></label>
+              <label class="toggle"><input type="checkbox" id="tlsFragment" data-key="tlsFragment"><span>下发 TLS Fragment（tlsFragment）</span></label>
+            </div>
+          </div>
+          <div class="field">
+            <label for="echHost">ECH 查询域名 <code>echHost</code></label>
+            <input id="echHost" data-key="echHost" type="text" placeholder="cloudflare-ech.com">
+          </div>
+          <div class="field">
+            <label for="echDns">ECH 自定义 DoH <code>echDns</code></label>
+            <input id="echDns" data-key="echDns" type="text" placeholder="留空使用客户端默认">
+          </div>
+          <div class="field">
+            <label for="subToken">订阅链接模式 <code>subToken</code></label>
+            <select id="subToken" data-key="subToken">
+              <option value="legacy">legacy（/sub/&lt;UUID&gt; 经典）</option>
+              <option value="signed">signed（HMAC 签名链接）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="tlsFragmentSize">TLS Fragment 长度 <code>tlsFragmentSize</code></label>
+            <input id="tlsFragmentSize" data-key="tlsFragmentSize" type="text" placeholder="10-20">
+          </div>
+          <div class="field">
+            <label for="tlsFragmentDelay">TLS Fragment 延迟 <code>tlsFragmentDelay</code></label>
+            <input id="tlsFragmentDelay" data-key="tlsFragmentDelay" type="text" placeholder="10-20">
+          </div>
+          <div class="field">
+            <label for="subTokenTtlDays">签名链接有效期（天）<code>subTokenTtlDays</code></label>
+            <input id="subTokenTtlDays" data-key="subTokenTtlDays" type="number" min="0" max="3650">
+            <span class="hint">0 = 永久</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 05 优选节点池 -->
+      <section class="card section-card" id="sec-pool">
+        <div class="card-head">
+          <div class="card-title"><span class="idx">05</span> 优选节点来源池</div>
+          <span class="card-desc">配置内置官方优选 IP、优选域名与自定义手动 / 远程 TXT / CSV 源</span>
+        </div>
+        <div class="grid-3">
+          <div class="field full">
+            <div class="switch-grid">
+              <label class="toggle"><input type="checkbox" id="poolOfficial" data-key="poolOfficial"><span>内置官方优选 IP（poolOfficial）</span></label>
+              <label class="toggle"><input type="checkbox" id="poolDomain" data-key="poolDomain"><span>内置优选域名库（poolDomain）</span></label>
+              <label class="toggle"><input type="checkbox" id="poolManual" data-key="poolManual"><span>手动优选来源（poolManual）</span></label>
+            </div>
+          </div>
+          <div class="field">
+            <label for="officialCount">官方 IP 数量 <code>officialCount</code></label>
+            <input id="officialCount" data-key="officialCount" type="number" min="0" max="200">
+          </div>
+          <div class="field">
+            <label for="domainCount">优选域名数量 <code>domainCount</code></label>
+            <input id="domainCount" data-key="domainCount" type="number" min="0" max="200">
+          </div>
+          <div class="field">
+            <label for="poolCountries">地区筛选 <code>poolCountries</code></label>
+            <input id="poolCountries" data-key="poolCountries" type="text" placeholder="如 HK,JP,SG（留空不限）">
+          </div>
+          <div class="field">
+            <label for="dls">CSV 最低速度 MB/s <code>dls</code></label>
+            <input id="dls" data-key="dls" type="number" min="0" step="0.1">
+          </div>
+          <div class="field">
+            <label for="maxLatency">CSV 最高延迟 ms <code>maxLatency</code></label>
+            <input id="maxLatency" data-key="maxLatency" type="number" min="0">
+          </div>
+          <div class="field">
+            <label for="maxNodes">最大保留节点数 <code>maxNodes</code></label>
+            <input id="maxNodes" data-key="maxNodes" type="number" min="0">
+            <span class="hint">0 = 不限</span>
+          </div>
+          <div class="field full">
+            <label for="add">手动优选池（每行 IP[:端口][#别名]）<code>add</code></label>
+            <textarea id="add" data-key="add" placeholder="例如：&#10;104.16.1.1:443#CF-01&#10;cf.example.org:443#Domain-01"></textarea>
+          </div>
+          <div class="field">
+            <label for="addApi">远程 TXT 优选 API <code>addApi</code></label>
+            <textarea id="addApi" data-key="addApi" placeholder="每行一个 URL（或逗号分隔）"></textarea>
+          </div>
+          <div class="field">
+            <label for="addCsv">远程 CSV 测速源 <code>addCsv</code></label>
+            <textarea id="addCsv" data-key="addCsv" placeholder="每行一个 CSV URL"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- 06 出站策略、反代池与落地代理 -->
+      <section class="card section-card" id="sec-outbound">
+        <div class="card-head">
+          <div class="card-title"><span class="idx">06</span> 出站策略、自定义反代池与落地代理</div>
+          <span class="card-desc">自定义反代入口严格优先于内置列表；CF 目标自动锁定统一主反代出口</span>
+        </div>
+        <div class="grid-2">
+          <div class="field full">
+            <div class="switch-grid">
+              <label class="toggle"><input type="checkbox" id="useBuiltinRelay" data-key="useBuiltinRelay"><span>启用内置反代入口表（useBuiltinRelay）</span></label>
+              <label class="toggle"><input type="checkbox" id="resolvePreferred" data-key="resolvePreferred"><span>出站前 DoH 优选解析（resolvePreferred）</span></label>
+              <label class="toggle"><input type="checkbox" id="concurrentDial" data-key="concurrentDial"><span>并发竞速拨号（concurrentDial）</span></label>
+              <label class="toggle"><input type="checkbox" id="aggressiveRedial" data-key="aggressiveRedial"><span>激进重拨（aggressiveRedial）</span></label>
+            </div>
+          </div>
+          <div class="field full">
+            <label for="relayPool">自定义反代入口池 <code>relayPool · 每行 IP / IP:端口 / 域名</code></label>
+            <textarea id="relayPool" data-key="relayPool" placeholder="留空使用出厂内置反代池；填入后用户自配入口严格排在第一优先级"></textarea>
+          </div>
+          <div class="field full">
+            <label for="pinnedHosts">固定落地 / 反代映射 <code>pinnedHosts · 每行 域名=IP 或 域名=r:IP</code></label>
+            <textarea id="pinnedHosts" data-key="pinnedHosts" placeholder="例如：example.com=198.51.100.10 或 *.example.com=r:198.51.100.20"></textarea>
+          </div>
+          <div class="field">
+            <label for="proxyMode">代理调度模式 <code>proxyMode</code></label>
+            <select id="proxyMode" data-key="proxyMode">
+              <option value="only">only（有代理只走代理，绝不暴露 CF 原生 IP）</option>
+              <option value="global">global（代理优先，全失败回退直连）</option>
+              <option value="fallback">fallback（直连优先，失败走代理）</option>
+              <option value="smart">smart（CF 目标走代理，其余直连优先）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="nat64">NAT64 前缀 <code>nat64</code></label>
+            <input id="nat64" data-key="nat64" type="text" placeholder="例如 64:ff9b::（留空关闭）">
+          </div>
+          <div class="field">
+            <label for="proxyIp">ProxyIP 池 <code>proxyIp</code></label>
+            <input id="proxyIp" data-key="proxyIp" type="text" placeholder="逗号或换行分隔">
+          </div>
+          <div class="field">
+            <label for="socks5">SOCKS5 落地代理 <code>socks5</code></label>
+            <input id="socks5" data-key="socks5" type="text" placeholder="user:pass@host:port 或 host:port">
+          </div>
+          <div class="field full">
+            <label for="httpProxy">HTTP(S) 落地代理 <code>httpProxy</code></label>
+            <input id="httpProxy" data-key="httpProxy" type="text" placeholder="http(s)://user:pass@host:port（支持 #sni=域名）">
+          </div>
+        </div>
+      </section>
+
+      <!-- 07 性能预算、超时与实验能力 -->
+      <section class="card section-card" id="sec-perf">
+        <div class="card-head">
+          <div class="card-title"><span class="idx">07</span> 流量预算、拨号时序与扩展能力</div>
+          <span class="card-desc">控制 Free Plan CPU 熔断保护、拨号超时窗口与 UDP-DNS 转发</span>
+        </div>
+        <div class="grid-3">
+          <div class="field">
+            <label for="dataBudgetMB">单连接流量熔断 MB <code>dataBudgetMB</code></label>
+            <input id="dataBudgetMB" data-key="dataBudgetMB" type="number" min="0" max="102400">
+            <span class="hint">Free 版推荐 64；Paid 版设 0 关闭</span>
+          </div>
+          <div class="field">
+            <label for="dialConnectMs">单次连接超时 ms <code>dialConnectMs</code></label>
+            <input id="dialConnectMs" data-key="dialConnectMs" type="number" min="1000" max="20000">
+          </div>
+          <div class="field">
+            <label for="dialBudgetMs">单次拨号总预算 ms <code>dialBudgetMs</code></label>
+            <input id="dialBudgetMs" data-key="dialBudgetMs" type="number" min="3000" max="60000">
+          </div>
+          <div class="field">
+            <label for="dohBudgetMs">DoH 超时预算 ms <code>dohBudgetMs</code></label>
+            <input id="dohBudgetMs" data-key="dohBudgetMs" type="number" min="200" max="5000">
+          </div>
+          <div class="field">
+            <label for="dialStallMs">下行静默假活判定 ms <code>dialStallMs</code></label>
+            <input id="dialStallMs" data-key="dialStallMs" type="number" min="500" max="15000">
+          </div>
+          <div class="field">
+            <label for="relayRedialMax">假活最大换入口次数 <code>relayRedialMax</code></label>
+            <input id="relayRedialMax" data-key="relayRedialMax" type="number" min="1" max="8">
+          </div>
+          <div class="field">
+            <label for="udpDns">UDP/53 转 DoH <code>udpDns</code></label>
+            <select id="udpDns" data-key="udpDns">
+              <option value="off">off（关闭）</option>
+              <option value="doh">doh（仅端口 53 走 DoH）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="udpDnsEndpoint">UDP-DNS DoH 端点 <code>udpDnsEndpoint</code></label>
+            <input id="udpDnsEndpoint" data-key="udpDnsEndpoint" type="text" placeholder="https://dns.google/dns-query">
+          </div>
+          <div class="field">
+            <label>出口体检端点 <code>unlockProbe</code></label>
+            <label class="toggle" style="height:36px">
+              <input type="checkbox" id="unlockProbe" data-key="unlockProbe">
+              <span>开放 /__unlock_probe</span>
+            </label>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 右侧执行与结果遥测栏 -->
+    <aside class="side-col">
+      <section class="card" style="margin-bottom:0">
+        <div class="card-head">
+          <div class="card-title"><span class="idx">&gt;_</span> 执行控制台</div>
+          <span class="pill lime" id="deploy-state">READY</span>
+        </div>
+        <button type="button" class="btn-deploy" id="btn-deploy">⚡ 启动全新部署 // EXECUTE</button>
+        <div class="steps" id="step-bars">
+          <div class="step-seg" data-step="1"></div>
+          <div class="step-seg" data-step="2"></div>
+          <div class="step-seg" data-step="3"></div>
+          <div class="step-seg" data-step="4"></div>
+          <div class="step-seg" data-step="5"></div>
+          <div class="step-seg" data-step="6"></div>
+        </div>
+        <div class="step-label" id="step-label">等待填写 Cloudflare API Token 并点击部署…</div>
+        <pre class="terminal" id="terminal">[SYSTEM] CFPilot 本地部署服务已就绪（仅全新部署，非阻塞域名绑定）
+[INFO]   页面已自动填充随机项目名、UUID、密码与路径，可随时修改或导入 JSON。</pre>
+      </section>
+
+      <!-- 部署成功结果卡片 -->
+      <section class="card result-card" id="result-card" style="margin-bottom:0">
+        <div class="card-head">
+          <div class="card-title" style="color:var(--lime)"><span class="idx">✓</span> DEPLOYMENT COMPLETE</div>
+          <span class="pill lime">ONLINE</span>
+        </div>
+        <div id="result-rows"></div>
+        <div id="result-async" class="async-banner" style="display:none"></div>
+      </section>
+    </aside>
+  </div>
+</div>
+
+<!-- 导入 JSON 弹窗 -->
+<div class="modal-mask" id="import-modal">
+  <div class="modal">
+    <div class="card-head">
+      <div class="card-title"><span class="idx">⬆</span> 导入配置 JSON</div>
+      <button type="button" class="btn-mini" id="btn-close-import">✕</button>
+    </div>
+    <div class="field" style="margin-bottom:10px">
+      <label for="import-file">方式 A：选择本地 JSON 文件</label>
+      <input type="file" id="import-file" accept=".json,application/json">
+    </div>
+    <div class="field">
+      <label for="import-text">方式 B：直接粘贴 JSON 文本（CF Token 不会被覆盖）</label>
+      <textarea id="import-text" style="min-height:160px" placeholder='{"schema":"cfpilot-deploy-config/v1","config":{...}}'></textarea>
+    </div>
+    <div class="modal-actions">
+      <button type="button" id="btn-cancel-import">取消</button>
+      <button type="button" class="btn-magenta" id="btn-apply-import">应用到表单</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  const XHTTP_PRESETS = {
+    'cf-fast': {
+      xhttpMode: 'stream-one',
+      xhttpAlpn: 'h2',
+      xhttpXmux: true,
+      xhttpMaxConcurrency: '8-16',
+      xhttpMaxConnections: '',
+      xhttpHMaxRequestTimes: '600-850',
+      xhttpHMaxReusableSecs: '1800-3000',
+      xhttpKeepAlive: 0,
+      xhttpMaxPostBytes: '262144-524288',
+      xhttpMinPostIntervalMs: '30-50',
+      xhttpPaddingBytes: '100-1000'
+    },
+    'cdn-compat': {
+      xhttpMode: 'packet-up',
+      xhttpAlpn: 'h2',
+      xhttpXmux: true,
+      xhttpMaxConcurrency: '16-32',
+      xhttpMaxConnections: '',
+      xhttpHMaxRequestTimes: '600-850',
+      xhttpHMaxReusableSecs: '1800-3000',
+      xhttpKeepAlive: 0,
+      xhttpMaxPostBytes: '262144-524288',
+      xhttpMinPostIntervalMs: '30-50',
+      xhttpPaddingBytes: '100-1000'
+    },
+    'stream-split': {
+      xhttpMode: 'stream-up',
+      xhttpAlpn: 'h2',
+      xhttpXmux: true,
+      xhttpMaxConcurrency: '8-16',
+      xhttpMaxConnections: '',
+      xhttpHMaxRequestTimes: '600-850',
+      xhttpHMaxReusableSecs: '1800-3000',
+      xhttpKeepAlive: 0,
+      xhttpMaxPostBytes: '262144-524288',
+      xhttpMinPostIntervalMs: '30-50',
+      xhttpPaddingBytes: '100-1000'
+    }
+  };
+
+  const TOKEN_FORBIDDEN = new Set([
+    'cftoken', 'cf_token', 'token', 'apitoken', 'api_token', 'cloudflare_api_token'
+  ]);
+
+  const $ = (id) => document.getElementById(id);
+  const allControls = () => Array.from(document.querySelectorAll('[data-key]'));
+
+  let toastTimer = null;
+  function showToast(msg, isErr) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.className = 'toast show' + (isErr ? ' err' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.className = 'toast'; }, 3200);
+  }
+
+  /* ---- 本地加密随机工具 ---- */
+  const ALNUM = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  const LETTERS = 'abcdefghijklmnopqrstuvwxyz';
+  function randBytes(n) {
+    const buf = new Uint8Array(n);
+    crypto.getRandomValues(buf);
+    return buf;
+  }
+  function randAlnum(n) {
+    return Array.from(randBytes(n), (b) => ALNUM[b % ALNUM.length]).join('');
+  }
+  function randUuid() {
+    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    const b = randBytes(16);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+    return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+  }
+  function randProject() {
+    const b = randBytes(1)[0];
+    const first = LETTERS[b % LETTERS.length];
+    const len = 8 + (b % 3);
+    return first + randAlnum(len - 1);
+  }
+  function randFieldValue(key) {
+    switch (key) {
+      case 'controlProject':
+      case 'dataProject': return randProject();
+      case 'kvTitle': return 'cfpilot-kv-' + Date.now().toString(36) + '-' + randAlnum(4);
+      case 'panelPath': return '/p-' + randAlnum(8);
+      case 'panelPassword': return 'cfp-' + randAlnum(14);
+      case 'uuid': return randUuid();
+      case 'trojanPassword': return 'trj-' + randAlnum(14);
+      case 'wsPath': return '/' + randAlnum(10);
+      case 'trojanPath': return '/t-' + randAlnum(8);
+      case 'xhttpPath': return '/x-' + randAlnum(8);
+      case 'scannerToken': return 'scn-' + randAlnum(24);
+      default: return randAlnum(10);
+    }
+  }
+
+  /* ---- 表单读写 ---- */
+  function readConfig() {
+    const out = {};
+    for (const el of allControls()) {
+      const k = el.dataset.key;
+      if (!k || TOKEN_FORBIDDEN.has(k.toLowerCase())) continue;
+      if (el.type === 'checkbox') {
+        out[k] = Boolean(el.checked);
+      } else if (el.type === 'number') {
+        out[k] = el.value === '' ? 0 : Number(el.value);
+      } else {
+        out[k] = el.value;
+      }
+    }
+    const accSel = $('accountIdSelect');
+    const accInput = $('accountId');
+    out.accountId = (accSel.style.display !== 'none' && accSel.value) ? accSel.value : accInput.value.trim();
+    return out;
+  }
+
+  function applyConfig(cfg, opts) {
+    const keys = [];
+    for (const el of allControls()) {
+      const k = el.dataset.key;
+      if (!k || !(k in cfg) || cfg[k] === undefined || cfg[k] === null) continue;
+      if (TOKEN_FORBIDDEN.has(k.toLowerCase())) continue;
+      if (el.type === 'checkbox') {
+        el.checked = Boolean(cfg[k]);
+      } else {
+        el.value = String(cfg[k]);
+      }
+      keys.push(k);
+    }
+    if (typeof cfg.accountId === 'string' && (!opts || opts.applyAccount !== false)) {
+      $('accountId').value = cfg.accountId;
+      if ($('accountIdSelect').style.display !== 'none') {
+        const match = Array.from($('accountIdSelect').options).some((o) => o.value === cfg.accountId);
+        if (match) $('accountIdSelect').value = cfg.accountId;
+      }
+    }
+    syncDataPlaneUi();
+    syncVariantChecksFromInput();
+    return keys;
+  }
+
+  function syncDataPlaneUi() {
+    const isWorkers = $('dataPlaneMode').value === 'workers';
+    $('dataHost-req-tag').textContent = isWorkers ? 'dataHost · Workers 必填' : 'dataHost · Pages 可选';
+    $('dataHost-hint').className = isWorkers ? 'hint warn' : 'hint';
+    $('dataHost-hint').textContent = isWorkers
+      ? 'Workers 模式必须绑定账号下的自有自定义域名（workers.dev 无法直连）'
+      : 'Pages 留空使用 *.pages.dev；填写则绑定自定义域名并自动建 CNAME';
+  }
+
+  function syncVariantChecksFromInput() {
+    const set = new Set(
+      $('subVariants').value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+    );
+    for (const cb of $('variant-checks').querySelectorAll('input[type="checkbox"]')) {
+      cb.checked = set.has(cb.value);
+    }
+  }
+
+  function syncVariantInputFromChecks() {
+    const picked = Array.from($('variant-checks').querySelectorAll('input[type="checkbox"]'))
+      .filter((cb) => cb.checked)
+      .map((cb) => cb.value);
+    $('subVariants').value = picked.join(',');
+  }
+
+  /* ---- Tab 切换 ---- */
+  $('tab-bar').addEventListener('click', (e) => {
+    const btn = e.target.closest('.tab-btn');
+    if (!btn) return;
+    const target = btn.dataset.tab;
+    for (const b of $('tab-bar').querySelectorAll('.tab-btn')) b.classList.toggle('active', b === btn);
+    for (const sec of document.querySelectorAll('.section-card')) {
+      sec.classList.toggle('hidden', target !== 'all' && sec.id !== target);
+    }
+  });
+
+  /* ---- 单项随机 & 全部重新随机 ---- */
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-rand]');
+    if (!btn) return;
+    const key = btn.dataset.rand;
+    const el = $(key);
+    if (!el) return;
+    el.value = randFieldValue(key);
+    if (key === 'controlProject' && el.value === $('dataProject').value) {
+      el.value = randFieldValue(key);
+    }
+    showToast('已随机生成 ' + key);
+  });
+
+  $('btn-randomize-all').addEventListener('click', () => {
+    const ctrl = randProject();
+    let data = randProject();
+    while (data === ctrl) data = randProject();
+    applyConfig({
+      controlProject: ctrl,
+      dataProject: data,
+      kvTitle: randFieldValue('kvTitle'),
+      panelPassword: randFieldValue('panelPassword'),
+      uuid: randFieldValue('uuid'),
+      trojanPassword: randFieldValue('trojanPassword'),
+      wsPath: randFieldValue('wsPath')
+    }, { applyAccount: false });
+    showToast('已重新随机项目名、KV 名、密码、UUID 与 WS 路径');
+  });
+
+  /* ---- 联动事件 ---- */
+  $('dataPlaneMode').addEventListener('change', syncDataPlaneUi);
+  $('xhttpPreset').addEventListener('change', () => {
+    const p = XHTTP_PRESETS[$('xhttpPreset').value];
+    if (p) {
+      applyConfig(p, { applyAccount: false });
+      showToast('已应用 XHTTP 预设：' + $('xhttpPreset').value);
+    }
+  });
+  $('variant-checks').addEventListener('change', syncVariantInputFromChecks);
+  $('subVariants').addEventListener('input', syncVariantChecksFromInput);
+
+  $('port-chips').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-port]');
+    if (!chip) return;
+    const p = chip.dataset.port;
+    const cur = $('subPorts').value.split(',').map((s) => s.trim()).filter(Boolean);
+    const idx = cur.indexOf(p);
+    if (idx >= 0) cur.splice(idx, 1);
+    else cur.push(p);
+    $('subPorts').value = cur.length > 0 ? cur.join(',') : '443';
+  });
+
+  $('btn-toggle-token').addEventListener('click', () => {
+    const inp = $('cfToken');
+    const hidden = inp.type === 'password';
+    inp.type = hidden ? 'text' : 'password';
+    $('btn-toggle-token').textContent = hidden ? '隐藏' : '显示';
+  });
+
+  /* ---- 探测账号与 Zone ---- */
+  $('btn-probe').addEventListener('click', async () => {
+    const cfToken = $('cfToken').value.trim();
+    if (!cfToken) {
+      showToast('请先填写 Cloudflare API Token', true);
+      return;
+    }
+    const btn = $('btn-probe');
+    const box = $('probe-box');
+    btn.disabled = true;
+    btn.textContent = '探测中…';
+    box.className = 'probe-box show';
+    box.textContent = '正在请求 Cloudflare API 校验账号、Zone 与权限…';
+    try {
+      const res = await fetch('/api/probe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cfToken, dataPlaneMode: $('dataPlaneMode').value })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+
+      const accounts = data.accounts || [];
+      const sel = $('accountIdSelect');
+      const inp = $('accountId');
+      if (accounts.length > 0) {
+        sel.innerHTML = '';
+        for (const a of accounts) {
+          const opt = document.createElement('option');
+          opt.value = a.id;
+          opt.textContent = a.name + ' (' + a.id.slice(0, 10) + '…)';
+          sel.appendChild(opt);
+        }
+        sel.style.display = 'block';
+        inp.style.display = 'none';
+        inp.value = accounts[0].id;
+        sel.onchange = () => { inp.value = sel.value; };
+      }
+
+      const zones = data.zones || [];
+      const zc = $('zone-chips');
+      zc.innerHTML = '';
+      if (zones.length === 0) {
+        zc.innerHTML = '<span class="hint">未检测到可用 Zone（不影响纯 Pages 默认 *.pages.dev 部署）</span>';
+      } else {
+        for (const z of zones) {
+          const chip = document.createElement('span');
+          chip.className = 'chip';
+          chip.textContent = z.name;
+          chip.title = '点击填入 dataHost 示例子域名';
+          chip.onclick = () => {
+            if (!$('dataHost').value.trim()) {
+              $('dataHost').value = 'node-' + randAlnum(4) + '.' + z.name;
+              showToast('已填入数据面域名示例：' + $('dataHost').value);
+            } else if (!$('panelHost').value.trim()) {
+              $('panelHost').value = 'panel-' + randAlnum(4) + '.' + z.name;
+              showToast('已填入控制面域名示例：' + $('panelHost').value);
+            } else {
+              navigator.clipboard?.writeText(z.name);
+              showToast('已复制 Zone：' + z.name);
+            }
+          };
+          zc.appendChild(chip);
+        }
+      }
+
+      renderProbeResult(box, accounts, zones, data.tokenCheck);
+      showToast('Token 探测成功');
+    } catch (err) {
+      box.className = 'probe-box show err';
+      box.textContent = '✗ 探测失败：' + (err && err.message ? err.message : String(err));
+      showToast('Token 探测失败', true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '⚡ 探测账号与 Zone';
+    }
+  });
+
+  function renderProbeResult(box, accounts, zones, tc) {
+    box.innerHTML = '';
+    const hasMissingReq = Boolean(tc && tc.missing > 0);
+    box.className = 'probe-box show ' + (hasMissingReq ? 'warn' : 'ok');
+
+    const head = document.createElement('div');
+    head.className = 'probe-head';
+    const meta = document.createElement('div');
+    meta.className = 'probe-meta';
+
+    const line1 = document.createElement('div');
+    line1.textContent = '✓ 账号数：' + accounts.length + ' ｜ 可用 Zone：' + zones.length;
+    meta.appendChild(line1);
+
+    if (tc && tc.accountName) {
+      const line2 = document.createElement('div');
+      line2.className = 'probe-meta-sub';
+      line2.textContent = '账号：' + tc.accountName + '（' + tc.accountId + '）' + (tc.zoneName ? ' ｜ 探测域名：' + tc.zoneName : '');
+      meta.appendChild(line2);
+    }
+    head.appendChild(meta);
+
+    const badge = document.createElement('span');
+    badge.className = 'pill ' + (hasMissingReq ? 'amber' : 'lime');
+    badge.textContent = tc
+      ? (hasMissingReq ? '缺失 ' + tc.missing + ' 项必需权限' : '全部必需权限通过')
+      : '账号连通正常';
+    head.appendChild(badge);
+    box.appendChild(head);
+
+    if (!tc || !Array.isArray(tc.rows) || tc.rows.length === 0) return;
+
+    const missingReq = tc.rows.filter((r) => r.required && r.status !== 'ok');
+    if (missingReq.length > 0) {
+      const alert = document.createElement('div');
+      alert.className = 'probe-alert';
+      const title = document.createElement('div');
+      title.className = 'probe-alert-title';
+      title.textContent = '⚠ 有 ' + missingReq.length + ' 项必需权限未通过，请按提示补齐后部署：';
+      alert.appendChild(title);
+      for (const r of missingReq) {
+        const row = document.createElement('div');
+        row.className = 'probe-alert-item';
+        row.textContent = '· ' + r.name + (r.detail ? '（' + r.detail + '）' : '') + (r.hint ? ' → 修复：' + r.hint : '');
+        alert.appendChild(row);
+      }
+      box.appendChild(alert);
+    }
+
+    const grid = document.createElement('div');
+    grid.className = 'probe-grid';
+    for (const r of tc.rows) {
+      const item = document.createElement('div');
+      item.className = 'perm-item' + (r.status !== 'ok' ? ' is-missing' : '') + (!r.required ? ' is-opt' : '');
+
+      const top = document.createElement('div');
+      top.className = 'perm-top';
+
+      const nameWrap = document.createElement('div');
+      nameWrap.className = 'perm-name';
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = r.name;
+      nameWrap.appendChild(nameSpan);
+      const reqTag = document.createElement('span');
+      reqTag.className = 'perm-req' + (r.required ? ' req' : '');
+      reqTag.textContent = r.required ? '必需' : '可选';
+      nameWrap.appendChild(reqTag);
+      top.appendChild(nameWrap);
+
+      const st = document.createElement('span');
+      st.className = 'perm-status ' + (r.status === 'ok' ? 'ok' : r.status === 'missing' ? 'missing' : 'unknown');
+      st.textContent = r.status === 'ok' ? '✓ 通过' : r.status === 'missing' ? '✗ 缺失' : '? 未知';
+      top.appendChild(st);
+      item.appendChild(top);
+
+      if (r.consequence) {
+        const desc = document.createElement('div');
+        desc.className = 'perm-desc';
+        desc.textContent = r.consequence;
+        item.appendChild(desc);
+      }
+      if (r.status !== 'ok' && r.hint) {
+        const fix = document.createElement('div');
+        fix.className = 'perm-fix';
+        fix.textContent = '修复：' + r.hint;
+        item.appendChild(fix);
+      }
+      grid.appendChild(item);
+    }
+    box.appendChild(grid);
+
+    const notes = document.createElement('div');
+    notes.className = 'probe-notes';
+    const n1 = document.createElement('div');
+    n1.textContent = '· 说明：列表接口通过仅代表具备 Read 权限；创建 / 修改资源仍需对应的 Edit 权限。';
+    const n2 = document.createElement('div');
+    n2.textContent = '· 提示：DNS 记录权限仅用于自动创建 Pages 自定义域名 CNAME；不绑自定义域名或手动建记录可忽略。';
+    notes.appendChild(n1);
+    notes.appendChild(n2);
+    box.appendChild(notes);
+  }
+
+  /* ---- 导出 JSON（严格不含 CF Token） ---- */
+  $('btn-export-json').addEventListener('click', () => {
+    const config = readConfig();
+    for (const k of Object.keys(config)) {
+      if (TOKEN_FORBIDDEN.has(k.toLowerCase())) delete config[k];
+    }
+    const payload = {
+      schema: 'cfpilot-deploy-config/v1',
+      exportedAt: new Date().toISOString(),
+      config
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2) + '\n'], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'cfpilot-deploy-config.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast('已导出配置 JSON（已自动剥离 CF Token）');
+  });
+
+  /* ---- 导入 JSON ---- */
+  function openImport() { $('import-modal').classList.add('show'); }
+  function closeImport() { $('import-modal').classList.remove('show'); }
+  $('btn-open-import').addEventListener('click', openImport);
+  $('btn-close-import').addEventListener('click', closeImport);
+  $('btn-cancel-import').addEventListener('click', closeImport);
+
+  $('import-file').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    $('import-text').value = await file.text();
+  });
+
+  $('btn-apply-import').addEventListener('click', () => {
+    const raw = $('import-text').value.trim();
+    if (!raw) {
+      showToast('请先选择文件或粘贴 JSON 内容', true);
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('JSON 顶层必须是对象');
+      }
+      const src = (parsed.config && typeof parsed.config === 'object' && !Array.isArray(parsed.config))
+        ? parsed.config
+        : parsed;
+      const clean = {};
+      for (const [k, v] of Object.entries(src)) {
+        if (TOKEN_FORBIDDEN.has(k.toLowerCase())) continue;
+        clean[k] = v;
+      }
+      const applied = applyConfig(clean);
+      closeImport();
+      showToast('已成功导入 ' + applied.length + ' 项配置（CF Token 保持不变）');
+    } catch (err) {
+      showToast('导入失败：' + (err && err.message ? err.message : String(err)), true);
+    }
+  });
+
+  /* ---- 终端日志与步骤条 ---- */
+  const term = $('terminal');
+  function clearTerm() { term.innerHTML = ''; }
+  function appendLine(text, cls) {
+    const div = document.createElement('div');
+    if (cls) div.className = cls;
+    div.textContent = text;
+    term.appendChild(div);
+    term.scrollTop = term.scrollHeight;
+  }
+  function setStep(idx, state) {
+    for (const seg of $('step-bars').querySelectorAll('.step-seg')) {
+      const n = Number(seg.dataset.step);
+      seg.className = 'step-seg';
+      if (state === 'fail' && n === idx) seg.classList.add('fail');
+      else if (n < idx) seg.classList.add('done');
+      else if (n === idx) seg.classList.add(state === 'done' ? 'done' : 'active');
+    }
+  }
+
+  function renderResult(r) {
+    const card = $('result-card');
+    const rows = $('result-rows');
+    rows.innerHTML = '';
+    const items = [
+      { k: '面板访问地址（推荐）', v: r.panelUrl, link: true },
+      ...(r.panelFallbackUrl && r.panelFallbackUrl !== r.panelUrl
+        ? [{ k: '面板备用地址（pages.dev）', v: r.panelFallbackUrl, link: true }]
+        : []),
+      { k: '面板登录密码', v: r.panelPassword },
+      { k: '通用订阅链接（自动识别 Clash / sing-box / Xray）', v: r.subUrl, link: true },
+      ...(r.subFallbackUrl && r.subFallbackUrl !== r.subUrl
+        ? [{ k: '备用订阅链接（pages.dev）', v: r.subFallbackUrl, link: true }]
+        : []),
+      { k: '数据面地址（' + r.dataPlaneMode + '）', v: 'https://' + r.dataHost },
+      { k: 'UUID', v: r.uuid },
+      { k: '控制面 / 数据面项目', v: r.controlProject + ' / ' + r.dataProject },
+      { k: '独立 KV 命名空间 ID', v: r.kvNamespaceId + ' (' + r.kvTitle + ')' }
+    ];
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'kv-row';
+      const kEl = document.createElement('div');
+      kEl.className = 'kv-key';
+      kEl.textContent = item.k;
+      const vWrap = document.createElement('div');
+      vWrap.className = 'kv-val';
+      if (item.link) {
+        const a = document.createElement('a');
+        a.href = item.v;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = item.v;
+        vWrap.appendChild(a);
+      } else {
+        const span = document.createElement('span');
+        span.textContent = item.v;
+        vWrap.appendChild(span);
+      }
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn-mini';
+      copyBtn.style.height = '26px';
+      copyBtn.textContent = '复制';
+      copyBtn.onclick = () => {
+        navigator.clipboard?.writeText(item.v);
+        showToast('已复制：' + item.k);
+      };
+      vWrap.appendChild(copyBtn);
+      row.appendChild(kEl);
+      row.appendChild(vWrap);
+      rows.appendChild(row);
+    }
+
+    const asyncBox = $('result-async');
+    if (r.domainAsyncNotice) {
+      asyncBox.style.display = 'block';
+      asyncBox.textContent = '⏳ 自定义域名已成功提交至 Cloudflare（接口无报错）。DNS 与 SSL 证书由 Cloudflare 后台异步签发，通常 15~60 秒后即可通过自定义域名访问；在此期间也可先使用备用 pages.dev 地址打开面板。';
+    } else {
+      asyncBox.style.display = 'none';
+    }
+    card.classList.add('show');
+  }
+
+  /* ---- 执行全新部署（NDJSON 流式接收） ---- */
+  $('btn-deploy').addEventListener('click', async () => {
+    const cfToken = $('cfToken').value.trim();
+    if (!cfToken) {
+      showToast('请先填写 Cloudflare API Token', true);
+      $('cfToken').focus();
+      return;
+    }
+
+    const btn = $('btn-deploy');
+    const statePill = $('deploy-state');
+    btn.disabled = true;
+    btn.textContent = '⚡ DEPLOYING… 请勿关闭终端';
+    statePill.textContent = 'RUNNING';
+    statePill.className = 'pill amber';
+    $('result-card').classList.remove('show');
+    clearTerm();
+    setStep(1, 'active');
+    $('step-label').textContent = '正在启动全新部署任务…';
+
+    let currentStep = 1;
+    try {
+      const payload = Object.assign({}, readConfig(), { cfToken });
+      const res = await fetch('/api/deploy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      if (!res.body) {
+        const txt = await res.text();
+        throw new Error(txt || ('HTTP ' + res.status));
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let gotDone = false;
+      let gotError = '';
+
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buf += decoder.decode(chunk.value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          let ev;
+          try { ev = JSON.parse(line); } catch { continue; }
+          if (ev.type === 'step') {
+            currentStep = ev.index || currentStep;
+            setStep(currentStep, 'active');
+            $('step-label').textContent = '[' + ev.index + '/' + ev.total + '] ' + ev.title;
+          } else if (ev.type === 'log') {
+            const cls = ev.message.startsWith('✅') || ev.message.includes('🎉')
+              ? 'line-ok'
+              : ev.message.trim().startsWith('[') ? 'line-step' : '';
+            appendLine(ev.message, cls);
+          } else if (ev.type === 'warn') {
+            appendLine('⚠ ' + ev.message, 'line-warn');
+          } else if (ev.type === 'done') {
+            gotDone = true;
+            setStep(6, 'done');
+            $('step-label').textContent = '✓ 全新部署成功完成';
+            statePill.textContent = 'SUCCESS';
+            statePill.className = 'pill lime';
+            renderResult(ev.result);
+            showToast('全新部署完成！');
+          } else if (ev.type === 'error') {
+            gotError = ev.message || '部署失败';
+            appendLine('✗ 错误：' + gotError, 'line-err');
+          }
+        }
+      }
+
+      if (!gotDone) {
+        throw new Error(gotError || '部署未正常完成（连接提前结束）');
+      }
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      setStep(currentStep, 'fail');
+      $('step-label').textContent = '✗ 部署失败：' + msg.split('\n')[0];
+      statePill.textContent = 'FAILED';
+      statePill.className = 'pill magenta';
+      if (!term.textContent.includes(msg)) appendLine('✗ ' + msg, 'line-err');
+      showToast('部署失败，请查看右侧日志', true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '⚡ 启动全新部署 // EXECUTE';
+    }
+  });
+
+  /* ---- 启动加载后端默认配置与内核版本 ---- */
+  async function init() {
+    try {
+      const res = await fetch('/api/defaults');
+      const data = await res.json();
+      $('meta-kernel').textContent = 'v' + (data.version || '?') + ' · ' + (data.build || 'local');
+      if (data.config) applyConfig(data.config);
+    } catch (err) {
+      $('meta-kernel').textContent = 'LOCAL FALLBACK';
+      showToast('拉取默认配置失败，已启用前端随机值', true);
+      $('btn-randomize-all').click();
+    }
+  }
+  init();
+})();
+</script>
+</body>
+</html>

@@ -857,9 +857,30 @@ export class CloudflareClient {
     return await this.request('GET', `/accounts/${accountId}/pages/projects/${name}`)
   }
 
-  /** 列出 Pages 项目 */
+  /** 列出 Pages 项目（自动翻页，避免项目数超过每页 10 个时漏判） */
   async listPagesProjects(accountId: string): Promise<PagesProject[]> {
-    return await this.request('GET', `/accounts/${accountId}/pages/projects`)
+    const out: PagesProject[] = []
+    const seen = new Set<string>()
+    const PAGE_SIZE = 10
+    const MAX_PAGES = 30
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const path =
+        page === 1
+          ? `/accounts/${accountId}/pages/projects`
+          : `/accounts/${accountId}/pages/projects?page=${page}&per_page=${PAGE_SIZE}`
+      const batch = await this.request<PagesProject[]>('GET', path)
+      if (!Array.isArray(batch) || batch.length === 0) break
+      let added = 0
+      for (const proj of batch) {
+        if (proj?.name && !seen.has(proj.name)) {
+          seen.add(proj.name)
+          out.push(proj)
+          added++
+        }
+      }
+      if (batch.length < PAGE_SIZE || added === 0) break
+    }
+    return out
   }
 
   /**

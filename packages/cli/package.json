@@ -16,8 +16,8 @@
     "node": ">=18"
   },
   "scripts": {
-    "build": "node scripts/sync-asset.mjs && node scripts/build.mjs",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "node scripts/gen-web-ui.mjs && node scripts/sync-asset.mjs && node scripts/build.mjs",
+    "typecheck": "node scripts/gen-web-ui.mjs && tsc --noEmit -p tsconfig.json",
     "prepublishOnly": "node ../../scripts/sync-version.mjs packages/cli && npm run build"
   },
   "devDependencies": {

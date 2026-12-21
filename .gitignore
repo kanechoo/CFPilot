@@ -14,6 +14,7 @@ coverage/
 *.tsbuildinfo
 packages/worker-core/src/ui/panel.generated.ts
 packages/worker-core/src/route-profile.generated.ts
+packages/cli/src/deploy/web-ui.generated.ts
 .pages-zip-staging/
 .freebuff/
 

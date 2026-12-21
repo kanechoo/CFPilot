@@ -37,7 +37,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "dev": "npm run dev -w @cfpilot/worker-core",
-    "verify": "npm run build && node scripts/check-kernel-desensitize.mjs && node scripts/check-panel-bundle.mjs && npm run typecheck && npm run test && node scripts/check-geosite.mjs && node scripts/check-build-version.mjs && node scripts/check-copy-format.mjs packages/worker-core/src/ui/panel.html && node scripts/check-html-tags.mjs packages/worker-core/src/ui/panel.html",
+    "verify": "npm run build && node scripts/check-kernel-desensitize.mjs && node scripts/check-panel-bundle.mjs && npm run typecheck && npm run test && node scripts/check-geosite.mjs && node scripts/check-build-version.mjs && node scripts/check-copy-format.mjs packages/worker-core/src/ui/panel.html && node scripts/check-html-tags.mjs packages/worker-core/src/ui/panel.html packages/cli/src/deploy/web-ui.html",
     "check:desensitize": "node scripts/check-kernel-desensitize.mjs",
     "check:panel-bundle": "node scripts/check-panel-bundle.mjs",
     "check:geosite": "node scripts/check-geosite.mjs",

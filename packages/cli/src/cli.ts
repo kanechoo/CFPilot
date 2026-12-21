@@ -12,22 +12,21 @@ import { enableEnvProxy } from './shared/proxy'
 
 const HELP = `
 ${NAME} v${VERSION}
-Cloudflare 代理部署工具（控制面 Pages + 数据面 Pages/Workers）
+Cloudflare 代理部署工具（本地 Web 全新部署控制台 + 实例查询）
 
 用法:
-  ${NAME}                     交互菜单（推荐首次使用）
-  ${NAME} deploy [选项]       双面部署（控制面 Pages + 数据面 Pages/Workers）
-  ${NAME} status              查看当前实例状态
+  ${NAME}                     交互菜单
+  ${NAME} deploy [选项]       启动本地 Web 全新部署控制台（仅全新部署，全参数自定义）
+  ${NAME} status              查看当前账号下在线实例与残留 KV 状态
   ${NAME} token [选项]        检查 API Token 权限
   ${NAME} config [选项]       查看/修改本地配置
   ${NAME} --help              显示帮助
   ${NAME} --version           显示版本
 
 示例:
-  ${NAME}                                  # 进菜单，按提示操作
-  ${NAME} deploy --token <TOKEN>           # 直接部署（默认 Pages 双项目）
-  ${NAME} deploy --data-plane workers --data-host w.example.com --panel-host p.example.com
-  ${NAME} status                           # 查看实例状态与内核版本
+  ${NAME} deploy                           # 启动赛博朋克本地 Web 部署页面并自动打开浏览器
+  ${NAME} deploy --port 19000 --no-open    # 指定端口且不自动拉起浏览器
+  ${NAME} status                           # 查看实例状态与残留 KV
   ${NAME} token --check --token <TOKEN>    # 检查 API Token 权限
 
 文档: https://github.com/xmwengxing/CFPilot

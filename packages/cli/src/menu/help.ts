@@ -1,5 +1,5 @@
 /**
- * 帮助菜单（极简部署版）
+ * 帮助菜单（本地 Web 全新部署版）
  */
 
 import { c, box, rule } from './ui'
@@ -14,30 +14,26 @@ export async function menuHelp(): Promise<void> {
       '常用子命令',
       [
         `${c.cyan('cfpilot')}                       进菜单`,
-        `${c.cyan('cfpilot deploy')}                双面部署（控制面 Pages + 数据面 Pages/Workers）`,
-        `${c.cyan('cfpilot status')}                查看实例状态`,
+        `${c.cyan('cfpilot deploy')}                启动本地 Web 全新部署控制台`,
+        `${c.cyan('cfpilot deploy --port 19000')}   指定端口启动部署控制台`,
+        `${c.cyan('cfpilot deploy --no-open')}      不自动打开浏览器（适合 SSH 转发）`,
+        `${c.cyan('cfpilot status')}                查看账号下在线实例与残留 KV`,
         `${c.cyan('cfpilot token --check')}         检查 Token 权限`,
-        `${c.cyan('cfpilot config')}                查看/修改配置`,
+        `${c.cyan('cfpilot config')}                查看/修改本地配置`,
       ],
     ],
     [
-      '部署常用参数',
+      'Web 部署控制台特性',
       [
-        `${c.gray('--token')} <TOKEN>               API Token`,
-        `${c.gray('--data-plane')} <pages|workers>  数据面形态（控制面固定 Pages）`,
-        `${c.gray('--data-host')} <域名>            数据面自定义域名（workers 必填）`,
-        `${c.gray('--panel-host')} <域名>           控制面自定义域名（可选，绑定 Pages）`,
-        `${c.gray('--panel-path')} <路径>           面板路径（默认 /）`,
-        `${c.gray('--xhttp-do')}                    开启 XHTTP Durable Object 跨 Isolate 会话托管`,
-        `${c.gray('--new-kv')}                      强制新建 KV（第 2+ 个实例）`,
-        `${c.gray('--kv')} <id>                     指定 KV`,
-        `${c.gray('--panel-password')} <密码>       设置面板密码`,
-        `${c.gray('--yes')}                         非交互模式`,
+        `${c.gray('仅全新部署')}                    每次创建独立 KV + 数据面 + 控制面`,
+        `${c.gray('全量初始化')}                    全部入站 / XHTTP / 订阅 / ECH / 反代池参数一次配置`,
+        `${c.gray('非阻塞域名')}                    提交 CF 无报错即视为成功，不阻塞等待 DNS/SSL`,
+        `${c.gray('JSON 导入导出')}                 导出自动剔除 CF Token，支持复用和团队分享`,
       ],
     ],
     [
       '配置文件',
-      [`${c.gray('~/.cfpilot/config.json')}        保存 Token / 账号 / KV`],
+      [`${c.gray('~/.cfpilot/config.json')}        保存 status / token 检查用的本地配置`],
     ],
   ]
 

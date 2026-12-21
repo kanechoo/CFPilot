@@ -1,5 +1,5 @@
 /**
- * 主菜单（极简部署版）
+ * 主菜单（全新 Web 部署版）
  */
 
 import { NAME, VERSION } from '../shared/version'
@@ -8,10 +8,8 @@ import { select, pause } from './prompt'
 import { loadConfig, isConfigured } from './store'
 
 type Action =
-  | 'deploy-new'
-  | 'deploy-update'
+  | 'deploy-web'
   | 'status'
-  | 'change-password'
   | 'token-check'
   | 'config'
   | 'help'
@@ -31,17 +29,15 @@ function statusLines(): string[] {
 export async function runMenu(): Promise<void> {
   for (;;) {
     clearScreen()
-    box(`${NAME} v${VERSION}`, ['Cloudflare 代理部署工具（Pages / Workers）'], 52)
+    box(`${NAME} v${VERSION}`, ['Cloudflare 代理部署工具（本地 Web 全新部署）'], 52)
     process.stdout.write('\n')
     process.stdout.write(c.gray('  当前状态\n'))
     for (const line of statusLines()) process.stdout.write(`  ${line}\n`)
     process.stdout.write('\n')
 
     const action = await select<Action>('请选择操作', [
-      { label: '部署新实例', value: 'deploy-new', hint: '控制面 Pages + 数据面 Pages / Workers' },
-      { label: '更新现有实例', value: 'deploy-update', hint: '沿用凭据，更新内核或切换数据面形态' },
-      { label: '查看实例状态', value: 'status', hint: '读取线上部署信息' },
-      { label: '修改面板密码', value: 'change-password' },
+      { label: '全新部署（启动本地 Web 控制台）', value: 'deploy-web', hint: '全参数自定义 · 随机生成 · JSON 导入导出' },
+      { label: '查看实例状态', value: 'status', hint: '读取线上部署信息与残留 KV' },
       { label: '检查 Token 权限', value: 'token-check' },
       { label: '配置（Token / 账号 / KV）', value: 'config' },
       { label: '帮助', value: 'help' },
@@ -57,24 +53,14 @@ export async function runMenu(): Promise<void> {
     process.stdout.write('\n')
     try {
       switch (action) {
-        case 'deploy-new': {
-          const { menuDeploy } = await import('./deploy')
-          await menuDeploy('fresh')
-          break
-        }
-        case 'deploy-update': {
-          const { menuDeploy } = await import('./deploy')
-          await menuDeploy('update')
+        case 'deploy-web': {
+          const { menuDeployWeb } = await import('./deploy')
+          await menuDeployWeb()
           break
         }
         case 'status': {
           const { menuStatus } = await import('./status')
           await menuStatus()
-          break
-        }
-        case 'change-password': {
-          const { menuChangePassword } = await import('./deploy')
-          await menuChangePassword()
           break
         }
         case 'token-check': {
