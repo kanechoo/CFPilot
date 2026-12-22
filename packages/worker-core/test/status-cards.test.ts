@@ -98,6 +98,24 @@ describe('/api/v1/status（运行概览卡片）', () => {
     const b = await statusResponse()
     expect(b.readAt as number).toBeGreaterThan(a.readAt as number)
   })
+
+  it('返回反代入口池（relay）态势摘要，便于控制面直观展示用户自配、内置静态池与远端清单模式', async () => {
+    const body = await statusResponse()
+    const relay = body.relay as {
+      userEntries: string[]
+      userDomainCount: number
+      useBuiltin: boolean
+      builtinStaticIps: string[]
+      remoteFeedMode: string
+    }
+    expect(relay).toBeTruthy()
+    expect(Array.isArray(relay.userEntries)).toBe(true)
+    expect(relay.userEntries).toEqual([])
+    expect(relay.userDomainCount).toBe(0)
+    expect(relay.useBuiltin).toBe(true)
+    expect(relay.builtinStaticIps.length).toBeGreaterThan(0)
+    expect(relay.remoteFeedMode).toBe('active')
+  })
 })
 
 describe('/__cfp_version（部署向导用）', () => {

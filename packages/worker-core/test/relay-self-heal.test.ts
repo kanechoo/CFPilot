@@ -84,4 +84,45 @@ describe('动态反代清单解析与缓存', () => {
     expect(retry).toEqual([])
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
+
+  it('用户已自配有效反代入口时，默认不主动拉取远程动态清单（零 CDN 子请求）', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(['198.51.100.88'].join(NL), { status: 200 })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const list = await collectRelayEndpoints({
+      userEntries: '198.51.100.77',
+      useBuiltin: true,
+      feedUrl: 'https://example.invalid/relay-ips.txt',
+    })
+    expect(list[0]!.ip).toBe('198.51.100.77')
+    expect(list[0]!.tier).toBe('user')
+    // 仍包含内置静态固定 IP 作为兜底，但绝不主动发远端 CDN 子请求
+    expect(list.some((e) => e.tier === 'builtin')).toBe(true)
+    expect(fetchMock).toHaveBeenCalledTimes(0)
+  })
+
+  it('用户仅自配域名且域名解析为空时，自动懒拉取远程动态清单兜底', async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('relay-ips.txt')) {
+        return new Response(['198.51.100.88'].join(NL), { status: 200 })
+      }
+      // DoH 返回空应答
+      return new Response(JSON.stringify({ Status: 0, Answer: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/dns-json' },
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const list = await collectRelayEndpoints({
+      userEntries: 'empty-user-relay.invalid',
+      useBuiltin: true,
+      feedUrl: 'https://example.invalid/relay-ips.txt',
+    })
+    expect(list.some((e) => e.ip === '198.51.100.88')).toBe(true)
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes('relay-ips.txt'))).toBe(true)
+  })
 })

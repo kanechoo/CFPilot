@@ -299,7 +299,8 @@ describe('loadKernelBundle', () => {
     const logs: string[] = []
     const bundle = await loadKernelBundle('0.7.5', { log: (m) => logs.push(m) })
     expect(bundle.source).toContain('内置')
-    expect(bundle.control).not.toContain('remote')
+    expect(bundle.control).not.toBe(control)
+    expect(bundle.data).not.toBe(data)
     expect(logs.some((l) => l.includes('摘要'))).toBe(true)
   })
 

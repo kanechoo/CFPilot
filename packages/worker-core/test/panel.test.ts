@@ -15,9 +15,10 @@ describe('面板 gzip 往返', () => {
     expect(html).toContain('id="cfgUuid"')
     // 关键 JS 逻辑仍在
     expect(html).toContain('api/v1/login')
-    // 本地优选页只留说明（优选本体由 CLI / 桌面版承担）
-    expect(html).toContain('cfpilot scan --help')
-    expect(html).toContain('cfpilot@latest')
+    // 已移除废弃的「本地优选」Tab 与扫码工具引导
+    expect(html).not.toContain('id="tab-optimize"')
+    expect(html).not.toContain('data-tab="optimize"')
+    expect(html).not.toContain('cfpilot scan')
     // 解压后体积与源文件相当（说明压缩再解压是无损的）
     expect(Buffer.byteLength(html)).toBeLessThanOrEqual(Buffer.byteLength(original))
   })
@@ -77,5 +78,17 @@ describe('面板配置字段接线', () => {
     expect(html).toContain("$('cfgSubUdp').checked = c.subUdp === true")
     expect(html).toContain("{ key: 'subUdp', id: 'cfgSubUdp', bool: true }")
     expect(html).toContain("subUdp: $('cfgSubUdp').checked")
+  })
+
+  it('已移除联网内核检查与明暗主题切换，保持赛博朋克单主题样式，且展示 relayPool 态势', () => {
+    expect(html).not.toContain('/kernel-check')
+    expect(html).not.toContain('btnKernelCheck')
+    expect(html).not.toContain('btnTheme')
+    expect(html).not.toContain('theme-light')
+    expect(html).not.toContain('cfpilot.theme')
+    expect(html).toContain('#00f0ff')
+    expect(html).toContain('#ff007f')
+    expect(html).toContain('id="relayPoolStatus"')
+    expect(html).toContain('renderRelayPoolStatus')
   })
 })

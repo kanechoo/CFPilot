@@ -12,7 +12,7 @@
  * **权威结论**，只问第一家就该停；只有请求失败才继续尝试下一个 provider。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { clearDnsCache, resolveEndpointIps } from '../src/outbound/doh'
+import { clearDnsCache, isPureCloudflareHost, resolveEndpointIps } from '../src/outbound/doh'
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -88,6 +88,55 @@ describe('A 记录按需多源聚合', () => {
     const result = await resolveEndpointIps('fallback-a.example', 443)
     expect(result).toContainEqual({ hostname: '93.184.216.34', port: 443 })
     expect(calls.some((u) => u.includes('alidns') || u.includes('doh.pub'))).toBe(true)
+  })
+
+  it('纯 Cloudflare 自有域名（*.cloudflare.com / *.workers.dev）跳过 dns.google 二次补查', async () => {
+    expect(isPureCloudflareHost('challenges.cloudflare.com')).toBe(true)
+    expect(isPureCloudflareHost('foo.workers.dev')).toBe(true)
+    expect(isPureCloudflareHost('mixed.example')).toBe(false)
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        calls.push(url)
+        return jsonResponse({ Status: 0, Answer: [{ type: 1, data: '104.18.95.41' }] })
+      })
+    )
+    const result = await resolveEndpointIps('challenges.cloudflare.com', 443, { skipTxt: true })
+    expect(result).toEqual([{ hostname: '104.18.95.41', port: 443 }])
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toContain('cloudflare-dns.com')
+    expect(calls.some((u) => u.includes('dns.google'))).toBe(false)
+  })
+
+  it('混合 CDN 域名二次补查 dns.google 慢超时会被短预算截断并保留主源结果', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push(url)
+        if (url.includes('cloudflare-dns.com')) {
+          return jsonResponse({ Status: 0, Answer: [{ type: 1, data: '172.66.0.227' }] })
+        }
+        // 模拟 dns.google 尾延迟卡住，依赖 AbortSignal.timeout(180ms) 中止
+        return await new Promise<Response>((_, reject) => {
+          const sig = init?.signal
+          if (sig?.aborted) {
+            reject(new Error('aborted'))
+            return
+          }
+          sig?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+        })
+      })
+    )
+    const t0 = Date.now()
+    const result = await resolveEndpointIps('slow-secondary.example', 443, {
+      skipTxt: true,
+      timeoutMs: 2000,
+    })
+    const elapsed = Date.now() - t0
+    expect(result).toEqual([{ hostname: '172.66.0.227', port: 443 }])
+    expect(calls.some((u) => u.includes('dns.google'))).toBe(true)
+    expect(elapsed).toBeLessThan(800)
   })
 })
 

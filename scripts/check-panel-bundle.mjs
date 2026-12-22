@@ -1,18 +1,5 @@
-// 面板产物契约检查：解码内嵌面板，校验「多段 script/style 都被正确注入」。
-//
-// ## 为什么需要这个脚本（2026-10-28 真实事故）
-//
-// `packages/worker-core/scripts/gen-panel.mjs` 早期用
-// `/<script>([\s\S]*?)<\/script>/g` 把所有 script 段统一替换成**同一个**占位符，
-// 而 `String.replace(字符串, ...)` 只替换第一个：
-//   - `inlineJs` 被最后一段覆盖 → **前一段代码整段丢失**；
-//   - 第二个占位符原样留在 HTML 里 → 浏览器里是一个 SyntaxError 的死 `<script>`。
-//
-// panel.html 里有两段 script（主题切换 + 主应用），于是主题切换整段消失 ——
-// 表现为「面板右上角色盘点了不切亮色主题」，而桌面版（packages/ui 不做这个提取）正常。
-// 这个差异只在真机浏览器里暴露，构建和单测都不会报错。
-//
-// 因此这里把「产物必须包含哪些东西」变成硬断言。
+// 面板产物契约检查：解码内嵌面板，校验 script/style 占位符完整注入、核心控件与配置保存接线齐全，
+// 且不含已移除的联网内核检查或明暗主题切换代码。
 import { readFileSync } from 'node:fs'
 import { gunzipSync } from 'node:zlib'
 import { dirname, resolve } from 'node:path'
@@ -43,20 +30,17 @@ if (/@@CFPILOT_[A-Z]+(?:_\d+)?@@/.test(html)) {
   problems.push('仍有 @@CFPILOT_*@@ 占位符残留（gen-panel 的替换没覆盖全部段落）')
 }
 
-// 2) 面板至少要有两段 script（主题切换 + 主应用）；少一段说明有段落被吃掉
-if (scriptCount < 2) {
-  problems.push(`只找到 ${scriptCount} 段 <script>，主题切换或主应用有一段落丢失`)
+// 2) 主应用脚本必须存在
+if (scriptCount < 1) {
+  problems.push(`只找到 ${scriptCount} 段 <script>，主应用脚本丢失`)
 }
 
-// 3) 主题切换脚本必须存活（关键字取样：localStorage 键 + 按钮 id）
-if (!html.includes('cfpilot.theme')) {
-  problems.push('主题切换脚本丢失（找不到 localStorage 键 cfpilot.theme）')
+// 3) 已移除的联网内核检查与明暗主题切换不应残留
+if (html.includes('/kernel-check') || html.includes('btnKernelCheck')) {
+  problems.push('面板仍残留联网内核检查代码（kernel-check / btnKernelCheck）')
 }
-if (!html.includes('btnTheme')) {
-  problems.push('主题切换按钮丢失（找不到 #btnTheme）')
-}
-if (!html.includes('theme-light')) {
-  problems.push('亮色主题样式块丢失（找不到 #theme-light）')
+if (html.includes('btnTheme') || html.includes('theme-light') || html.includes('cfpilot.theme')) {
+  problems.push('面板仍残留明暗主题切换代码（btnTheme / theme-light / cfpilot.theme）')
 }
 
 // 4) 运行概览页的自适应订阅地址输入框
@@ -69,8 +53,7 @@ if (!html.includes('navigator.clipboard') && !html.includes('data-copy')) {
   problems.push('主应用脚本疑似丢失（找不到复制相关逻辑）')
 }
 
-// 6) 故障切换开关必须「定义 + 读取 + 保存」三处齐全。
-//    只加 DOM 不接保存，用户勾了刷新就丢，且构建与单测都不会报错。
+// 6) 故障切换开关必须「定义 + 读取 + 保存」三处齐全
 const redialHits = [...html.matchAll(/cfgAggressiveRedial/g)].length
 if (redialHits < 4) {
   problems.push(`故障切换开关绑定不完整（cfgAggressiveRedial 只出现 ${redialHits} 次，应为 4 次）`)
@@ -85,4 +68,4 @@ if (problems.length > 0) {
   process.exit(1)
 }
 
-console.log(`[check-panel-bundle] 通过：${scriptCount} 段 script 全部注入，主题切换与自适应订阅卡片均在（${(html.length / 1024).toFixed(1)} KB）`)
+console.log(`[check-panel-bundle] 通过：${scriptCount} 段 script 全部注入，赛博朋克控制面与自适应订阅卡片均在（${(html.length / 1024).toFixed(1)} KB）`)

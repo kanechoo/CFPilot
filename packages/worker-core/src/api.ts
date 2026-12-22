@@ -36,6 +36,8 @@ import { loadSubSecret, rotateSubSecret, signSubToken, verifySubToken } from './
 import { describeFieldErrors, validateConfigPatch, validateIpList } from './config-validate'
 import { buildConfigExport, diffConfig, pickImportable } from './config-transfer'
 import { CF_IPV4_CIDRS, COUNTRY_NAMES, PREFERRED_DOMAINS, SUPPORTED_COUNTRIES, coloLabel } from './data/pools'
+import { BUILTIN_RELAY_DOMAINS } from './outbound/relay'
+import { isIpv4, isIpv6 } from './protocols/address'
 import { randomHex } from './util'
 import { CpuBudget } from './budget'
 import { readJsonLimited } from './util'
@@ -191,8 +193,6 @@ export interface ApiContext {
   /** 配置写入后调用以刷新缓存 */
   onConfigChanged: () => void
 }
-
-let kernelCheckCache: { at: number; body: Record<string, unknown> } | null = null
 
 /**
  * 处理面板 API 请求。
@@ -474,59 +474,23 @@ export async function handleApi(
   const authenticated = await verifySession(store, request)
   if (!authenticated) return error('未登录或会话已过期', 401)
 
-  // ---- 内核通道检查（面板顶部横幅按钮）----
-  //
-  // 控制面自己没有「内置内核锚点」的概念（那是桌面版 exe 里的东西），
-  // 判定口径是：**官方 kernel-latest 通道的 build ≠ 本实例部署清单里的
-  // build** —— 通道永远只放最新发布，build 不同即「通道上有可部署的新内核」。
-  // 查询结果按 isolate 缓存 15 秒：横幅按钮反复点不会反复打 GitHub。
-  if (path === '/kernel-check' && method === 'GET') {
-    if (kernelCheckCache && Date.now() - kernelCheckCache.at < 15_000) {
-      return json(kernelCheckCache.body)
-    }
-    let manifestBuild = ''
-    try {
-      const raw = await store.get('CFP_DEPLOY_MANIFEST')
-      if (raw) manifestBuild = (JSON.parse(raw) as { build?: string }).build ?? ''
-    } catch {
-      /* 清单读不到：currentBuild 留空 */
-    }
-    let latestSeq = 0
-    let latestBuild = ''
-    let checkError = ''
-    try {
-      const res = await fetch(
-        'https://github.com/xmwengxing/CFPilot/releases/download/kernel-latest/cfpilot-kernel-VERSION',
-        { signal: AbortSignal.timeout(6000) }
-      )
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const manifest = (await res.json()) as { seq?: number; build?: string }
-      latestSeq = manifest.seq ?? 0
-      latestBuild = manifest.build ?? ''
-    } catch (e) {
-      checkError = e instanceof Error ? e.message : String(e)
-    }
-    const hasUpdate = !checkError && latestBuild !== '' && latestBuild !== manifestBuild
-    const body: Record<string, unknown> = {
-      ok: checkError === '',
-      currentBuild: manifestBuild,
-      latestSeq,
-      latestBuild,
-      hasUpdate,
-      error: checkError,
-      assetBase: 'https://github.com/xmwengxing/CFPilot/releases/download/kernel-latest',
-      toolRelease: 'https://github.com/xmwengxing/CFPilot/releases/latest',
-    }
-    if (checkError === '') kernelCheckCache = { at: Date.now(), body }
-    return json(body)
-  }
-
   if (path === '/status' && method === 'GET') {
     const localIps = await loadLocalIps(store)
     const parsed = parseLocalList(localIps)
+    const freshConfig = await readFreshConfig(store, config)
     // 节点域名 = 订阅里实际下发的 SNI / Host：subDomain > DATA_HOST > 面板域名。
     // 拆分部署时它与面板域名不同，面板概览与本地优选命令都必须用它。
-    const nodeDomain = normalizeNodeDomain(config.subDomain || env.DATA_HOST || url.hostname)
+    const nodeDomain = normalizeNodeDomain(freshConfig.subDomain || env.DATA_HOST || url.hostname)
+    const userRelayEntries = (stripFactoryOverlays(freshConfig).relayPool ?? '')
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const userRelayDomainCount = userRelayEntries.filter((entry) => {
+      const host = entry.startsWith('[')
+        ? entry.slice(1, Math.max(1, entry.indexOf(']')))
+        : (entry.split(':')[0] ?? entry)
+      return !isIpv4(host) && !isIpv6(host)
+    }).length
     // ⚠️ 这里的版本号**必须是真实的构建版本**。
     //
     // 2026-10-28 用户报障：「系统内核版本」这张卡从来没变过，像是硬编码。
@@ -548,6 +512,17 @@ export async function handleApi(
       version: BUILD_VERSION,
       pkgVersion: PKG_VERSION,
       readAt: Date.now(),
+      relay: {
+        userEntries: userRelayEntries,
+        userDomainCount: userRelayDomainCount,
+        useBuiltin: freshConfig.useBuiltinRelay,
+        builtinStaticIps: [...BUILTIN_RELAY_DOMAINS],
+        remoteFeedMode: !freshConfig.useBuiltinRelay
+          ? 'disabled'
+          : userRelayEntries.length > 0
+            ? 'fallback-only'
+            : 'active',
+      },
     })
   }
 

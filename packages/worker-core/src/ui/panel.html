@@ -11,33 +11,39 @@
 <title>CFPilot 管理控制台</title>
 <style>
   :root {
-    --bg-base: #090d16;
-    --bg-elevated: #111827;
-    --bg-card: rgba(17, 24, 39, 0.82);
-    --bg-input: #0b111e;
-    --bg-hover: rgba(255, 255, 255, 0.04);
-    --border: rgba(255, 255, 255, 0.08);
-    --border-focus: #12B7C7;
-    --text-main: #f3f4f6;
-    --text-secondary: #9ca3af;
-    --text-muted: #6b7280;
-    --primary: #12B7C7;
-    --primary-hover: #35CBD9;
-    --primary-fill: #12B7C7;
-    --primary-fill-hover: #35CBD9;
-    --primary-on-fill: #142D43;
-    --primary-glow: rgba(18, 183, 199, 0.18);
-    --accent: #0C8C99;
-    --ok: #10b981;
-    --ok-bg: rgba(16, 185, 129, 0.12);
-    --warn: #f59e0b;
-    --warn-bg: rgba(245, 158, 11, 0.12);
-    --err: #ef4444;
-    --err-bg: rgba(239, 68, 68, 0.12);
-    --radius-sm: 8px;
-    --radius-md: 12px;
-    --radius-lg: 16px;
-    --shadow: 0 10px 30px -10px rgba(0, 0, 0, 0.5);
+    --bg-base: #050811;
+    --bg-grid: rgba(0, 240, 255, 0.045);
+    --bg-elevated: rgba(15, 23, 42, 0.95);
+    --bg-card: rgba(11, 17, 32, 0.92);
+    --bg-input: rgba(5, 10, 22, 0.92);
+    --bg-hover: rgba(0, 240, 255, 0.08);
+    --border: rgba(0, 240, 255, 0.22);
+    --border-bright: rgba(0, 240, 255, 0.62);
+    --border-focus: #00f0ff;
+    --text-main: #e6f1ff;
+    --text-secondary: #8ea4c8;
+    --text-muted: #5c7096;
+    --text-dim: #7992ba;
+    --primary: #00f0ff;
+    --primary-hover: #62f8ff;
+    --primary-fill: #00f0ff;
+    --primary-fill-hover: #62f8ff;
+    --primary-on-fill: #050811;
+    --primary-glow: rgba(0, 240, 255, 0.16);
+    --magenta: #ff007f;
+    --accent: #ff007f;
+    --ok: #39ff14;
+    --ok-bg: rgba(57, 255, 20, 0.10);
+    --warn: #ffb800;
+    --warn-bg: rgba(255, 184, 0, 0.11);
+    --err: #ff3864;
+    --err-bg: rgba(255, 56, 100, 0.12);
+    --radius-sm: 2px;
+    --radius-md: 3px;
+    --radius-lg: 3px;
+    --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    --mono: ui-monospace, 'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   }
 
   * { box-sizing: border-box; }
@@ -45,108 +51,143 @@
   body {
     background-color: var(--bg-base);
     background-image:
-      radial-gradient(ellipse 80% 50% at 50% -15%, rgba(18, 183, 199, 0.18), transparent),
-      radial-gradient(ellipse 50% 40% at 85% 10%, rgba(12, 140, 153, 0.1), transparent);
+      radial-gradient(circle at 12% 8%, rgba(0, 240, 255, 0.11), transparent 36%),
+      radial-gradient(circle at 88% 10%, rgba(255, 0, 127, 0.10), transparent 34%),
+      linear-gradient(var(--bg-grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--bg-grid) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 36px 36px, 36px 36px;
     background-attachment: fixed;
     color: var(--text-main);
-    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-family: var(--sans);
     font-size: 14px;
     line-height: 1.5;
     min-height: 100vh;
     -webkit-font-smoothing: antialiased;
   }
 
-  a { color: var(--primary); text-decoration: none; transition: color .15s; }
-  a:hover { color: #35CBD9; text-decoration: underline; }
+  a { color: var(--primary); text-decoration: none; transition: color .15s, text-shadow .15s; }
+  a:hover { color: #62f8ff; text-shadow: 0 0 8px rgba(0, 240, 255, 0.5); text-decoration: underline; }
 
-  .wrap { max-width: 1140px; margin: 0 auto; padding: 24px 20px 72px; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 20px 20px 72px; }
 
-  /* === Top Header === */
+  /* === Top HUD Header === */
   header.top {
     display: flex; align-items: center; gap: 14px;
-    padding-bottom: 20px; margin-bottom: 22px;
-    border-bottom: 1px solid var(--border);
+    padding: 16px 20px; margin-bottom: 18px;
+    background: linear-gradient(135deg, rgba(10, 18, 36, 0.96), rgba(18, 11, 32, 0.94));
+    border: 1px solid var(--border-bright);
+    box-shadow: 0 0 28px rgba(0, 240, 255, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    clip-path: polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 16px 100%, 0 calc(100% - 16px));
     flex-wrap: wrap;
   }
-  /* 标识：圆角底板 + 开口 C 形网关 + 出站路由（与 scripts/brand.mjs 同源）。
-     面板必须单文件零框架，所以内联 SVG，不引用外部图片。 */
-  .logo { width: 42px; height: 42px; flex: 0 0 auto; }
+  .logo { width: 42px; height: 42px; flex: 0 0 auto; filter: drop-shadow(0 0 8px rgba(0, 240, 255, 0.4)); }
   .logo svg { width: 100%; height: 100%; display: block; }
-  /* logo 下方的版本号：一眼看清跑的是哪个版本 */
-  .logo-box { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .logo-box { display: flex; flex-direction: column; align-items: center; gap: 5px; }
   .logo-ver {
-    font-size: 10.5px; line-height: 1; color: var(--text-secondary);
+    font-family: var(--mono);
+    font-size: 10.5px; line-height: 1; color: var(--primary);
+    padding: 2px 6px; border: 1px solid var(--border); background: rgba(0, 240, 255, 0.08);
     font-variant-numeric: tabular-nums; white-space: nowrap;
   }
-  header.top h1 { font-size: 18px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
-  header.top p { margin: 2px 0 0; color: var(--text-secondary); font-size: 12.5px; }
+  header.top h1 {
+    font-family: var(--mono);
+    font-size: 19px; font-weight: 800; margin: 0; letter-spacing: 0.06em;
+    color: var(--primary);
+    text-shadow: 0 0 14px rgba(0, 240, 255, 0.5);
+  }
+  header.top p { margin: 3px 0 0; color: var(--text-secondary); font-size: 12px; font-family: var(--mono); }
   .spacer { flex: 1; }
 
-  /* === Navigation Tabs (Segmented Bar) === */
+  /* === Navigation Tabs (Cyber Segmented Bar) === */
   nav.tabs {
-    display: inline-flex; gap: 4px; flex-wrap: wrap;
-    background: #0d1322; border: 1px solid var(--border);
-    padding: 5px; border-radius: var(--radius-md);
-    margin-bottom: 22px; width: 100%;
+    display: inline-flex; gap: 6px; flex-wrap: wrap;
+    background: rgba(8, 13, 26, 0.94);
+    backdrop-filter: blur(10px);
+    border: 1px solid var(--border);
+    padding: 7px; border-radius: var(--radius-md);
+    margin-bottom: 18px; width: 100%;
     position: sticky; top: 0; z-index: 50;
-    box-shadow: 0 6px 18px -10px rgba(0, 0, 0, 0.55);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
   }
   nav.tabs button {
-    flex: 1; min-width: 110px;
+    flex: 1; min-width: 112px;
     background: transparent; color: var(--text-secondary);
-    border: none; border-radius: var(--radius-sm);
-    padding: 9px 14px; font-size: 13.5px; font-weight: 500;
-    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    border: 1px solid rgba(142, 164, 200, 0.18); border-radius: var(--radius-sm);
+    padding: 8px 12px; font-family: var(--mono); font-size: 12.5px; font-weight: 700;
+    letter-spacing: 0.03em;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     transition: all .15s ease;
   }
-  nav.tabs button:hover { color: var(--text-main); background: var(--bg-hover); transform: none; }
+  nav.tabs button:hover {
+    color: var(--primary); background: rgba(0, 240, 255, 0.09);
+    border-color: rgba(0, 240, 255, 0.45); transform: none;
+  }
   nav.tabs button.active {
-    background: var(--primary-fill);
-    color: var(--primary-on-fill); font-weight: 600;
-    box-shadow: 0 2px 10px rgba(18, 183, 199, 0.28);
+    background: var(--primary);
+    color: #050811; border-color: var(--primary); font-weight: 800;
+    box-shadow: 0 0 14px rgba(0, 240, 255, 0.45);
   }
 
   /* === Buttons === */
   button {
-    cursor: pointer; border: 1px solid transparent; border-radius: var(--radius-sm);
-    padding: 8px 15px; background: #1e293b; color: var(--text-main);
-    font-size: 13.5px; font-weight: 500; font-family: inherit;
+    cursor: pointer; border: 1px solid var(--border); border-radius: var(--radius-sm);
+    padding: 8px 14px; background: rgba(12, 22, 42, 0.92); color: var(--primary);
+    font-size: 12.5px; font-weight: 700; font-family: var(--mono); letter-spacing: 0.04em;
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-    transition: background .15s, border-color .15s, transform .1s;
-    /* 按钮文字不换行：flex 子项默认会被压缩，窄按钮里的中文会折成两行 */
+    transition: all .16s ease;
     white-space: nowrap;
   }
-  button:hover:not(:disabled) { background: #334155; }
+  button:hover:not(:disabled) {
+    border-color: var(--primary); background: rgba(0, 240, 255, 0.14);
+    box-shadow: 0 0 12px rgba(0, 240, 255, 0.25);
+  }
   button:active:not(:disabled) { transform: translateY(1px); }
   button.primary {
-    background: var(--primary-fill);
-    color: var(--primary-on-fill); border-color: rgba(255,255,255,0.1);
-    box-shadow: 0 2px 10px rgba(18, 183, 199, 0.24);
+    background: linear-gradient(90deg, var(--primary), #62f8ff 54%, var(--magenta));
+    color: #050811; border: none; font-weight: 800;
+    box-shadow: 0 0 18px rgba(0, 240, 255, 0.30), 0 0 12px rgba(255, 0, 127, 0.18);
+    clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
   }
-  button.primary:hover:not(:disabled) { background: var(--primary-fill-hover); }
-  button.ghost { background: rgba(255,255,255,0.03); border-color: var(--border); color: var(--text-main); }
-  /* 内核通道有更新时的横幅按钮（橙色提示态） */
-  button.warn-btn { color: var(--warn); border-color: var(--warn); font-weight: 600; }
-  button.ghost:hover:not(:disabled) { background: rgba(255,255,255,0.08); border-color: rgba(255,255,255,0.18); }
-  button.danger { background: var(--err-bg); border-color: rgba(239,68,68,0.3); color: #fca5a5; }
-  button.danger:hover:not(:disabled) { background: rgba(239,68,68,0.2); }
-  button.sm { padding: 5px 10px; font-size: 12px; border-radius: 6px; }
+  button.primary:hover:not(:disabled) {
+    filter: brightness(1.08);
+    box-shadow: 0 0 24px rgba(0, 240, 255, 0.48), 0 0 18px rgba(255, 0, 127, 0.30);
+  }
+  button.ghost { background: rgba(10, 18, 36, 0.88); border-color: var(--border); color: var(--primary); }
+  button.ghost:hover:not(:disabled) { background: rgba(0, 240, 255, 0.14); border-color: var(--primary); }
+  button.danger { background: var(--err-bg); border-color: rgba(255, 56, 100, 0.55); color: #ff7a98; }
+  button.danger:hover:not(:disabled) { background: rgba(255, 56, 100, 0.24); border-color: var(--err); box-shadow: 0 0 12px rgba(255, 56, 100, 0.3); }
+  button.sm { padding: 5px 10px; font-size: 11.5px; border-radius: var(--radius-sm); }
   button:disabled { opacity: .45; cursor: not-allowed; }
 
   /* === Inputs & Forms === */
   input, select, textarea {
     width: 100%; background: var(--bg-input); color: var(--text-main);
-    border: 1px solid var(--border); border-radius: var(--radius-sm);
-    padding: 9px 12px; font-size: 13.5px; font-family: inherit; outline: none;
+    border: 1px solid rgba(0, 240, 255, 0.24); border-radius: var(--radius-sm);
+    padding: 8px 11px; font-size: 13px; font-family: var(--mono); outline: none;
     transition: border-color .15s, box-shadow .15s;
   }
   input:focus, select:focus, textarea:focus {
     border-color: var(--border-focus);
-    box-shadow: 0 0 0 3px var(--primary-glow);
+    box-shadow: 0 0 0 2px var(--primary-glow);
   }
-  input[readonly] { background: rgba(11, 17, 30, 0.6); color: #cbd5e1; }
-  textarea { resize: vertical; min-height: 92px; line-height: 1.6; font-size: 13px; }
-  label { display: block; font-size: 12.5px; font-weight: 500; color: #cbd5e1; margin: 0 0 6px; }
+  select {
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    padding-right: 36px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 1.5L6 6.2L10.5 1.5' fill='none' stroke='%2300f0ff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 14px center;
+    background-size: 12px 8px;
+    cursor: pointer;
+  }
+  select option {
+    background: #080f20;
+    color: var(--text-main);
+  }
+  input[readonly] { background: rgba(5, 10, 22, 0.72); color: #7ff4ff; border-color: rgba(0, 240, 255, 0.30); }
+  textarea { resize: vertical; min-height: 92px; line-height: 1.55; font-size: 12.5px; }
+  label { display: block; font-size: 12px; font-weight: 600; color: #c8dcff; margin: 0 0 6px; }
   .field { margin-bottom: 16px; }
   .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); }
   .grid-3 { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
@@ -158,142 +199,206 @@
   @media (max-width: 760px) { #tab-advanced .grid-pair, #tab-inbound .grid-pair { grid-template-columns: 1fr; } }
   #tab-advanced .field .tip { font-size: 11px; line-height: 1.35; margin-top: 4px; }
 
-  /* === Cards === */
+  /* === Cyber Cards === */
   .card {
+    position: relative;
     background: var(--bg-card);
-    backdrop-filter: blur(12px);
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
-    padding: 22px; margin-bottom: 18px;
+    padding: 18px 20px; margin-bottom: 16px;
     box-shadow: var(--shadow);
   }
-  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; flex-wrap: wrap; }
-  .card h2 { margin: 0 0 6px; font-size: 15.5px; font-weight: 600; display: flex; align-items: center; gap: 9px; }
-  .card h2 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--primary); box-shadow: 0 0 8px var(--primary); }
-  .card .hint, .tip { color: var(--text-secondary); font-size: 12.5px; line-height: 1.65; margin: 0 0 14px; }
-  .tip { background: rgba(255,255,255,0.025); border-left: 3px solid var(--primary); padding: 8px 12px; border-radius: 0 6px 6px 0; margin-top: 8px; }
+  .card::before {
+    content: '';
+    position: absolute; top: 0; left: 0; width: 3px; height: 100%;
+    background: linear-gradient(180deg, var(--primary), var(--magenta));
+    opacity: 0.82;
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 10px; padding-bottom: 8px;
+    border-bottom: 1px solid rgba(0, 240, 255, 0.14);
+    flex-wrap: wrap;
+  }
+  .card h2 {
+    margin: 0 0 8px; font-family: var(--mono); font-size: 14.5px; font-weight: 800;
+    letter-spacing: 0.05em; color: var(--primary);
+    display: flex; align-items: center; gap: 9px;
+  }
+  .card-head h2 { margin-bottom: 0; }
+  .card h2 .dot {
+    width: 8px; height: 8px; border-radius: 1px; transform: rotate(45deg);
+    background: var(--magenta); box-shadow: 0 0 10px var(--magenta);
+  }
+  .card .hint, .tip { color: var(--text-secondary); font-size: 12.5px; line-height: 1.6; margin: 0 0 14px; }
+  .tip {
+    background: rgba(0, 240, 255, 0.05);
+    border: 1px solid rgba(0, 240, 255, 0.16);
+    border-left: 3px solid var(--primary);
+    padding: 8px 12px; border-radius: 0 2px 2px 0; margin-top: 8px;
+  }
 
   /* === Stat Metrics === */
-  .stat { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); margin-top: 12px; }
+  .stat { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); margin-top: 10px; }
   .stat .item {
-    background: rgba(255,255,255,.025); border: 1px solid var(--border);
-    border-radius: var(--radius-md); padding: 14px 16px;
+    background: rgba(5, 10, 22, 0.86); border: 1px solid rgba(0, 240, 255, 0.22);
+    border-radius: var(--radius-md); padding: 12px 14px;
   }
-  .stat .k { color: var(--text-secondary); font-size: 12px; }
-  .stat .v { font-size: 16px; font-weight: 600; margin-top: 6px; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .stat .k { color: var(--text-secondary); font-family: var(--mono); font-size: 11px; letter-spacing: 0.04em; text-transform: uppercase; }
+  .stat .v { font-size: 15px; font-weight: 700; color: var(--ok); margin-top: 5px; word-break: break-all; font-family: var(--mono); }
 
   /* === Source Cards & Toggle Switches === */
   .source {
     border: 1px solid var(--border); border-radius: var(--radius-md);
-    padding: 16px; margin-bottom: 12px; background: rgba(255,255,255,.015);
-    transition: border-color .2s, background .2s;
+    padding: 15px 16px; margin-bottom: 12px; background: rgba(5, 10, 22, 0.72);
+    transition: border-color .18s, background .18s, box-shadow .18s;
   }
-  .source.on { border-color: rgba(18, 183, 199, 0.5); background: rgba(18, 183, 199, 0.05); }
+  .source.on {
+    border-color: rgba(0, 240, 255, 0.55);
+    background: rgba(0, 240, 255, 0.06);
+    box-shadow: inset 0 0 18px rgba(0, 240, 255, 0.05);
+  }
   .source-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-  .source .chk { display: flex; align-items: center; gap: 10px; margin: 0; color: var(--text-main); font-size: 14.5px; font-weight: 600; cursor: pointer; }
+  .source .chk { display: flex; align-items: center; gap: 10px; margin: 0; color: var(--text-main); font-size: 14px; font-weight: 700; cursor: pointer; }
   .source .chk input { width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer; }
-  .source .desc { color: var(--text-secondary); font-size: 12.5px; margin-left: 26px; margin-top: 4px; line-height: 1.55; }
-  .source .src-body { margin-top: 14px; padding-top: 14px; border-top: 1px dashed var(--border); display: none; }
+  .source .desc { color: var(--text-secondary); font-size: 12px; margin-left: 26px; margin-top: 4px; line-height: 1.55; }
+  .source .src-body { margin-top: 14px; padding-top: 14px; border-top: 1px dashed rgba(0, 240, 255, 0.22); display: none; }
   .source.on .src-body { display: block; }
 
   /* === Check-pills (Ports & Variants) === */
   .check-group { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
   label.check-pill {
     display: inline-flex; align-items: center; gap: 7px;
-    padding: 7px 13px; border-radius: var(--radius-sm);
-    border: 1px solid var(--border); background: var(--bg-input);
-    font-size: 13px; color: var(--text-secondary); cursor: pointer;
+    padding: 7px 12px; border-radius: var(--radius-sm);
+    border: 1px solid rgba(0, 240, 255, 0.24); background: rgba(5, 10, 22, 0.85);
+    font-family: var(--mono); font-size: 12px; color: var(--text-secondary); cursor: pointer;
     user-select: none; margin: 0; transition: all .15s;
   }
-  label.check-pill:hover { border-color: rgba(255,255,255,0.2); color: var(--text-main); }
+  label.check-pill:hover { border-color: var(--primary); color: var(--text-main); }
   label.check-pill input { width: 14px; height: 14px; margin: 0; accent-color: var(--primary); }
   label.check-pill:has(input:checked) {
-    background: var(--primary-glow); border-color: var(--primary); color: #fff; font-weight: 500;
+    background: rgba(0, 240, 255, 0.14); border-color: var(--primary); color: var(--primary); font-weight: 700;
+    box-shadow: 0 0 10px rgba(0, 240, 255, 0.2);
   }
 
   /* === Switch Rows === */
   .switch-box {
     display: flex; align-items: flex-start; justify-content: space-between; gap: 14px;
-    padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm);
-    background: rgba(255,255,255,0.015); margin-bottom: 10px;
+    padding: 11px 13px; border: 1px solid rgba(0, 240, 255, 0.22); border-radius: var(--radius-sm);
+    background: rgba(5, 10, 22, 0.78); margin-bottom: 10px;
   }
   .switch-box .sw-info { flex: 1; }
-  .switch-box .sw-title { font-size: 13.5px; font-weight: 500; color: var(--text-main); cursor: pointer; }
-  .switch-box .sw-desc { font-size: 12px; color: var(--text-secondary); margin-top: 3px; line-height: 1.5; }
-  .switch-box input[type="checkbox"] { width: 18px; height: 18px; margin-top: 2px; accent-color: var(--primary); cursor: pointer; }
+  .switch-box .sw-title { font-size: 13px; font-weight: 600; color: var(--text-main); cursor: pointer; }
+  .switch-box .sw-desc { font-size: 11.5px; color: var(--text-secondary); margin-top: 3px; line-height: 1.5; }
+  .switch-box input[type="checkbox"] { width: 17px; height: 17px; margin-top: 2px; accent-color: var(--primary); cursor: pointer; }
+
+  /* === Relay Pool Status Panel === */
+  .relay-status {
+    margin: 4px 0 16px; padding: 12px 14px;
+    border: 1px solid rgba(0, 240, 255, 0.26);
+    border-left: 3px solid var(--primary);
+    border-radius: var(--radius-sm);
+    background: rgba(5, 10, 22, 0.84);
+    font-size: 12px; color: var(--text-secondary); line-height: 1.6;
+  }
+  .relay-status-head {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px;
+  }
+  .relay-status-title {
+    font-weight: 700; color: var(--text-main); font-size: 12.5px; letter-spacing: 0.3px;
+  }
+  .relay-badge {
+    display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 3px;
+    font-family: var(--mono); font-size: 11px; border: 1px solid rgba(0, 240, 255, 0.35);
+    background: rgba(0, 240, 255, 0.1); color: var(--primary);
+  }
+  .relay-badge.ok { border-color: rgba(57, 255, 20, 0.4); background: rgba(57, 255, 20, 0.1); color: var(--success); }
+  .relay-badge.warn { border-color: rgba(255, 184, 0, 0.45); background: rgba(255, 184, 0, 0.1); color: var(--warning); }
+  .relay-badge.off { border-color: rgba(255, 0, 127, 0.4); background: rgba(255, 0, 127, 0.1); color: #ff6cb5; }
+  .relay-status details { margin-top: 8px; }
+  .relay-status summary { cursor: pointer; color: var(--primary); font-family: var(--mono); font-size: 11.5px; user-select: none; }
+  .relay-ip-list {
+    margin-top: 6px; padding: 8px 10px; border-radius: var(--radius-sm);
+    background: rgba(3, 6, 14, 0.85); border: 1px dashed rgba(0, 240, 255, 0.22);
+    font-family: var(--mono); font-size: 11.5px; color: var(--text-main);
+    display: flex; flex-wrap: wrap; gap: 6px 12px; overflow-wrap: anywhere;
+  }
 
   /* === Accordion / Fold === */
-  .fold { border: 1px solid var(--border); border-radius: var(--radius-md); margin: 14px 0; background: rgba(11, 17, 30, 0.65); overflow: hidden; }
+  .fold { border: 1px solid var(--border); border-radius: var(--radius-md); margin: 14px 0; background: rgba(5, 10, 22, 0.78); overflow: hidden; }
   .fold > summary {
-    cursor: pointer; padding: 12px 16px; font-size: 13.5px; font-weight: 500; color: #cbd5e1;
+    cursor: pointer; padding: 11px 15px; font-family: var(--mono); font-size: 12.5px; font-weight: 700; color: var(--primary);
     list-style: none; user-select: none; display: flex; align-items: center; justify-content: space-between;
   }
   .fold > summary::-webkit-details-marker { display: none; }
-  .fold > summary::after { content: '展开设置 ▾'; font-size: 12px; color: var(--text-secondary); font-weight: 400; }
+  .fold > summary::after { content: '展开设置 ▾'; font-size: 11.5px; color: var(--text-secondary); font-weight: 400; }
   .fold[open] > summary::after { content: '收起 ▴'; }
-  .fold > summary:hover { background: var(--bg-hover); color: #fff; }
-  .fold-body { padding: 16px; border-top: 1px solid var(--border); }
+  .fold > summary:hover { background: var(--bg-hover); color: #62f8ff; }
+  .fold-body { padding: 16px; border-top: 1px solid rgba(0, 240, 255, 0.16); }
 
   /* === Terminal & Code Blocks === */
   .cmd-box { position: relative; margin-bottom: 12px; }
   pre.cmd {
-    background: #060911; border: 1px solid var(--border); border-radius: var(--radius-sm);
-    padding: 13px 14px; overflow-x: auto; white-space: pre-wrap; word-break: break-all;
-    color: #7FDCE6; margin: 0; font-size: 12.5px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: #03060d; border: 1px solid rgba(0, 240, 255, 0.26); border-radius: var(--radius-sm);
+    padding: 12px 14px; overflow-x: auto; white-space: pre-wrap; word-break: break-all;
+    color: var(--primary); margin: 0; font-size: 12px;
+    font-family: var(--mono);
   }
+
   /* === Tables === */
-  .table-wrap { max-height: 400px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-input); }
-  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); }
-  th { color: var(--text-secondary); font-weight: 500; font-size: 12px; position: sticky; top: 0; background: #111827; z-index: 1; }
-  tbody tr:hover { background: rgba(255,255,255,0.025); }
+  .table-wrap { max-height: 400px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); background: #03060d; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: var(--mono); }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid rgba(0, 240, 255, 0.12); }
+  th { color: var(--primary); font-weight: 700; font-size: 11.5px; position: sticky; top: 0; background: #0b1326; z-index: 1; }
+  tbody tr:hover { background: rgba(0, 240, 255, 0.06); }
 
   /* === Badges & Pills === */
-  .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 500; border: 1px solid var(--border); }
-  .tag.official { color: var(--ok); background: var(--ok-bg); border-color: rgba(16,185,129,.3); }
-  .tag.domain { color: #35CBD9; background: rgba(18,183,199,.12); border-color: rgba(18,183,199,.3); }
-  .tag.manual, .tag.local, .tag.add { color: var(--warn); background: var(--warn-bg); border-color: rgba(245,158,11,.3); }
-  .tag.api, .tag.addapi, .tag.csv, .tag.addcsv { color: #a78bfa; background: rgba(139,92,246,.12); border-color: rgba(139,92,246,.3); }
+  .tag { display: inline-block; padding: 2px 7px; border-radius: 2px; font-family: var(--mono); font-size: 11px; font-weight: 700; border: 1px solid var(--border); }
+  .tag.official { color: var(--ok); background: var(--ok-bg); border-color: rgba(57, 255, 20, 0.4); }
+  .tag.domain { color: var(--primary); background: rgba(0, 240, 255, 0.10); border-color: rgba(0, 240, 255, 0.4); }
+  .tag.manual, .tag.local, .tag.add { color: var(--warn); background: var(--warn-bg); border-color: rgba(255, 184, 0, 0.45); }
+  .tag.api, .tag.addapi, .tag.csv, .tag.addcsv { color: #ff66b2; background: rgba(255, 0, 127, 0.12); border-color: rgba(255, 0, 127, 0.45); }
   .summary-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
-  .pill { padding: 4px 12px; border-radius: 999px; background: rgba(255,255,255,.04); border: 1px solid var(--border); font-size: 12.5px; }
+  .pill { padding: 3px 10px; border-radius: 2px; background: rgba(0, 240, 255, 0.08); border: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; color: var(--primary); }
 
   /* === Alerts === */
   .warn {
-    border: 1px solid rgba(245,158,11,.35); background: var(--warn-bg);
-    color: #fde68a; border-radius: var(--radius-sm); padding: 10px 14px; font-size: 12.5px; line-height: 1.65; margin-bottom: 12px;
+    border: 1px solid rgba(255, 184, 0, 0.5); background: var(--warn-bg);
+    color: #ffd66b; border-radius: var(--radius-sm); padding: 10px 14px; font-size: 12.5px; line-height: 1.65; margin-bottom: 12px;
   }
-  .warn.err { border-color: rgba(239,68,68,.4); background: var(--err-bg); color: #fca5a5; }
+  .warn.err { border-color: rgba(255, 56, 100, 0.55); background: var(--err-bg); color: #ff8aa5; }
 
   /* === Helpers === */
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .row.end { justify-content: flex-end; }
   .row.nowrap { flex-wrap: nowrap; }
   .muted { color: var(--text-secondary); font-size: 12.5px; }
-  .muted.err, .err { color: #fca5a5; font-size: 12.5px; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
-  code.inline, code { background: var(--bg-input); padding: 2px 6px; border-radius: 5px; border: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #7FDCE6; }
+  .muted.err, .err { color: #ff7a98; font-size: 12.5px; }
+  .mono { font-family: var(--mono); font-size: 12.5px; }
+  code.inline, code { background: #03060d; padding: 2px 6px; border-radius: 2px; border: 1px solid rgba(0, 240, 255, 0.24); font-family: var(--mono); font-size: 11.5px; color: var(--primary); }
   .hidden { display: none !important; }
 
   /* === Login View === */
-  .login-wrap { max-width: 400px; margin: 14vh auto; padding: 0 16px; }
+  .login-wrap { max-width: 420px; margin: 14vh auto; padding: 0 16px; }
   .login-head { text-align: center; margin-bottom: 20px; }
-  .login-head .logo { margin: 0 auto 12px; width: 48px; height: 48px; }
+  .login-head .logo { margin: 0 auto 12px; width: 52px; height: 52px; }
 
   /* === Toast === */
   .toast {
-    position: fixed; right: 20px; bottom: 20px; background: #1e293b; border: 1px solid rgba(255,255,255,0.12);
-    border-left: 4px solid var(--primary); padding: 12px 16px; border-radius: var(--radius-sm); font-size: 13px;
-    box-shadow: var(--shadow); opacity: 0; transform: translateY(10px); transition: .2s; pointer-events: none; z-index: 99; max-width: 360px;
+    position: fixed; right: 20px; bottom: 20px; background: rgba(8, 16, 32, 0.96);
+    border: 1px solid var(--primary); color: var(--primary);
+    padding: 10px 16px; border-radius: 2px; font-family: var(--mono); font-size: 12px;
+    box-shadow: 0 0 20px rgba(0, 240, 255, 0.35);
+    opacity: 0; transform: translateY(10px); transition: .2s; pointer-events: none; z-index: 99; max-width: 380px;
   }
   .toast.show { opacity: 1; transform: none; }
-  .toast.err { border-left-color: var(--err); }
+  .toast.err { border-color: var(--err); color: #ff7a98; box-shadow: 0 0 20px rgba(255, 56, 100, 0.35); }
 
   /* === Step Guide Cards === */
   .steps { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); margin-top: 10px; }
-  .step-card { background: rgba(255,255,255,0.02); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 14px; }
-  .step-num { display: inline-block; width: 22px; height: 22px; line-height: 22px; text-align: center; border-radius: 6px; background: var(--primary-glow); color: #35CBD9; font-weight: 700; font-size: 12px; margin-bottom: 8px; }
-  .step-card h4 { margin: 0 0 4px; font-size: 13.5px; }
+  .step-card { background: rgba(5, 10, 22, 0.82); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 14px; }
+  .step-num { display: inline-block; width: 22px; height: 22px; line-height: 22px; text-align: center; border-radius: 2px; background: rgba(255, 0, 127, 0.16); border: 1px solid rgba(255, 0, 127, 0.48); color: #ff66b2; font-family: var(--mono); font-weight: 800; font-size: 11.5px; margin-bottom: 8px; }
+  .step-card h4 { margin: 0 0 4px; font-family: var(--mono); font-size: 13px; color: var(--primary); }
   .step-card p { margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.55; }
 </style>
 </head>
@@ -303,26 +408,22 @@
 <div id="app" class="wrap hidden">
   <header class="top">
     <div class="logo-box">
-      <div class="logo"><svg viewBox="0 0 256 256" aria-hidden="true"><rect width="256" height="256" rx="57" fill="#142D43"/><g transform="translate(34.92 32.3) scale(0.75)"><path d="M195.65 68.9 A96 96 0 1 0 195.65 187.1" fill="none" stroke="#FFFFFF" stroke-width="22" stroke-linecap="round"/><circle cx="55" cy="128" r="10" fill="#FFFFFF"/><path d="M83 128 L186 128" fill="none" stroke="#12B7C7" stroke-width="16" stroke-linecap="round"/><path d="M186 101 L236 128 L186 155 Z" fill="#12B7C7"/></g></svg></div>
+      <div class="logo"><svg viewBox="0 0 256 256" aria-hidden="true"><rect width="256" height="256" rx="36" fill="#050a16" stroke="#00f0ff" stroke-width="10"/><g transform="translate(34.92 32.3) scale(0.75)"><path d="M195.65 68.9 A96 96 0 1 0 195.65 187.1" fill="none" stroke="#e6f1ff" stroke-width="22" stroke-linecap="round"/><circle cx="55" cy="128" r="10" fill="#ff007f"/><path d="M83 128 L186 128" fill="none" stroke="#00f0ff" stroke-width="16" stroke-linecap="round"/><path d="M186 101 L236 128 L186 155 Z" fill="#00f0ff"/></g></svg></div>
       <span class="logo-ver" id="logoVer" title="内核版本"></span>
     </div>
     <div>
       <h1>CFPilot 管理控制台</h1>
-      <p>Cloudflare 边缘网络数据面 · 节点池编排与真连接优选中心</p>
+      <p>CLOUDFLARE EDGE CONTROL PLANE · 节点池编排与协议调度中心</p>
     </div>
     <div class="spacer"></div>
-    <button class="ghost" id="btnKernelCheck" title="检查官方内核通道是否有新内核">内核检查</button>
     <button class="ghost" id="btnRefresh">↻ 刷新状态</button>
     <button class="ghost" id="btnLogout">退出登录</button>
-    <button class="ghost" id="btnTheme" title="切换亮色 / 暗色主题" aria-label="切换主题" style="padding:8px 12px">🎨</button>
   </header>
-  <div id="kernelHint" class="hint" hidden style="margin:-6px 0 10px"></div>
 
   <nav class="tabs" id="tabs">
     <button data-tab="overview" class="active">📊 运行概览</button>
     <button data-tab="pool">🌐 节点来源</button>
     <button data-tab="sub">🔗 订阅中心</button>
-    <button data-tab="optimize">⚡ 本地优选</button>
     <button data-tab="inbound">🛡️ 入站配置</button>
     <button data-tab="advanced">⚙️ 出站与高级</button>
   </nav>
@@ -371,8 +472,8 @@
         </div>
         <div class="step-card">
           <span class="step-num">2</span>
-          <h4>执行本地真连接优选</h4>
-          <p>在「本地优选」中以您的专属数据面域名作为 SNI 完成 WebSocket 101 实测，筛选本机直连质量最佳的边缘 IP。</p>
+          <h4>配置入站与出站策略</h4>
+          <p>在「入站配置」与「出站与高级」中调整 VLESS-XHTTP / WS / Trojan 协议参数，并按需配置自定义反代入口池或落地代理。</p>
         </div>
         <div class="step-card">
           <span class="step-num">3</span>
@@ -488,56 +589,7 @@
     </div>
   </section>
 
-  <!-- Tab 3: 本地优选 -->
-  <section class="tab-page hidden" id="tab-optimize">
-    <div class="card">
-      <h2><span class="dot"></span>本地真连接优选（True-Connect Scanner）</h2>
-      <p class="hint">
-        在本机以<b>数据面专属域名</b>作 TLS SNI 与 HTTP Host，实测 TCP / TLS / WebSocket 101 握手，
-        把高速 IP 回填到「本地真连接池」。
-        优选由 <b>CLI</b> 完成，本页只给出用法说明。
-      </p>
-
-      <div class="grid" style="margin-top:14px">
-        <div>
-          <label>① 安装并运行（推荐）</label>
-          <div class="cmd-box">
-            <pre class="cmd">npm i -g cfpilot
-cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre>
-          </div>
-          <p class="muted" style="margin:6px 0 0">
-            免安装：把 <code class="inline">npm i -g cfpilot</code> 换成 <code class="inline">npx -y cfpilot@latest scan …</code> 即可。
-            需要 Node.js 18+；扫描期间请关闭本机代理的 TUN 模式与系统代理，确保测的是真实直连质量。
-          </p>
-        </div>
-        <div>
-          <label>② 查看全部参数</label>
-          <div class="cmd-box">
-            <pre class="cmd">cfpilot scan --help</pre>
-          </div>
-          <p class="muted" style="margin:6px 0 0">
-            常用：<code class="inline">--top</code> 保留节点数、<code class="inline">--sample</code> 抽样规模、
-            <code class="inline">--countries</code> 地区过滤、<code class="inline">--no-callback</code> 只输出不回填。
-          </p>
-        </div>
-      </div>
-
-      <div class="row" style="margin:16px 0 0;padding:12px 14px;background:rgba(18,183,199,0.06);border:1px solid rgba(18,183,199,0.25);border-radius:10px">
-        <span class="muted" style="color:var(--text-main)">
-          不想用命令行？下载桌面版：内置优选与一键部署，图形界面操作。
-        </span>
-        <div class="spacer"></div>
-        <a class="ghost sm" href="https://github.com/xmwengxing/CFPilot/releases" target="_blank" rel="noopener">桌面版下载 ↗</a>
-      </div>
-
-      <p class="tip">
-        <b>数据面 / 控制面别填反</b>：<code class="inline">--host</code> 是数据面（客户端实际连接的域名），
-        <code class="inline">--panel</code> 是控制面（面板所在域名）。填反会出现「令牌校验失败」或回填不生效。
-      </p>
-    </div>
-  </section>
-
-  <!-- Tab 4: 订阅中心 -->
+  <!-- Tab 3: 订阅中心 -->
   <section class="tab-page hidden" id="tab-sub">
     <div class="card">
       <div class="card-head">
@@ -872,13 +924,18 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         <div class="field">
           <label>自定义反代入口池</label>
           <textarea id="cfgRelayPool" class="mono" rows="3" placeholder="1.2.3.4:443&#10;relay.example.com:443"></textarea>
-          <p class="tip">自配第三方反代入口，优先于内置反代；内置入口每日体检更新（无需重新部署）。目标落在 Cloudflare 网段、直连全部失败或直连假活（连上收不到数据）时启用。</p>
+          <p class="tip">自配第三方反代入口（严格优先于内置池）；已自配时默认不再主动拉取远端动态清单，改填固定 IP 可省去每 30 秒一次 DoH 解析。</p>
         </div>
         <div class="field">
           <label>固定落地 IP / 固定反代入口</label>
           <textarea id="cfgPinnedHosts" class="mono" rows="3" placeholder="example.com=203.0.113.10&#10;cloudflare.com=r:198.51.100.7"></textarea>
           <p class="tip">按域名固定落地 IP，<code>r:</code> 前缀 = 固定反代入口（按 SNI 转发，只对 Cloudflare 承载的域名有效）。<b>默认不固定任何域名</b>：留空时按常规选路（DoH 优选 + 内置反代池）。建议先用反代优选确认可用再填写。</p>
                   </div>
+      </div>
+
+      <div class="relay-status" id="relayPoolStatus">
+        <div class="relay-status-head"><span class="relay-status-title">当前生效的反代入口池（relayPool）态势</span></div>
+        <div>正在读取反代入口池状态…</div>
       </div>
 
       <!--
@@ -1004,7 +1061,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
 <div id="login" class="login-wrap hidden">
   <div class="card">
     <div class="login-head">
-      <div class="logo"><svg viewBox="0 0 256 256" aria-hidden="true"><rect width="256" height="256" rx="57" fill="#142D43"/><g transform="translate(34.92 32.3) scale(0.75)"><path d="M195.65 68.9 A96 96 0 1 0 195.65 187.1" fill="none" stroke="#FFFFFF" stroke-width="22" stroke-linecap="round"/><circle cx="55" cy="128" r="10" fill="#FFFFFF"/><path d="M83 128 L186 128" fill="none" stroke="#12B7C7" stroke-width="16" stroke-linecap="round"/><path d="M186 101 L236 128 L186 155 Z" fill="#12B7C7"/></g></svg></div>
+      <div class="logo"><svg viewBox="0 0 256 256" aria-hidden="true"><rect width="256" height="256" rx="36" fill="#050a16" stroke="#00f0ff" stroke-width="10"/><g transform="translate(34.92 32.3) scale(0.75)"><path d="M195.65 68.9 A96 96 0 1 0 195.65 187.1" fill="none" stroke="#e6f1ff" stroke-width="22" stroke-linecap="round"/><circle cx="55" cy="128" r="10" fill="#ff007f"/><path d="M83 128 L186 128" fill="none" stroke="#00f0ff" stroke-width="16" stroke-linecap="round"/><path d="M186 101 L236 128 L186 155 Z" fill="#00f0ff"/></g></svg></div>
       <span class="logo-ver" title="内核版本"></span>
       <h2 style="justify-content:center;font-size:18px">CFPilot 管理控制台</h2>
       <p class="muted" style="margin:4px 0 0">请输入管理员密码以解锁面板配置</p>
@@ -1020,76 +1077,6 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
 
 <div class="toast" id="toast"></div>
 
-<style id="theme-light">
-  /* ===== 亮色主题：body.light 下覆盖变量与硬编码颜色 ===== */
-  body.light {
-    --bg-base: #f2f5fa;
-    --bg-elevated: #ffffff;
-    --bg-card: rgba(255, 255, 255, 0.92);
-    --bg-input: #eef2f7;
-    --bg-hover: rgba(0, 0, 0, 0.04);
-    --border: rgba(15, 23, 42, 0.12);
-    --border-focus: #0C8C99;
-    --text-main: #0f172a;
-    --text-secondary: #475569;
-    --text-muted: #94a3b8;
-    --primary: #0C8C99;
-    --primary-hover: #0A7480;
-    --primary-fill: #0A7480;
-    --primary-fill-hover: #086069;
-    --primary-on-fill: #FFFFFF;
-    --primary-glow: rgba(12, 140, 153, 0.14);
-    --accent: #0A7480;
-    --ok: #059669; --ok-bg: rgba(5, 150, 105, 0.12);
-    --warn: #d97706; --warn-bg: rgba(217, 119, 6, 0.14);
-    --err: #dc2626; --err-bg: rgba(220, 38, 38, 0.12);
-    --shadow: 0 10px 30px -12px rgba(15, 23, 42, 0.18);
-    background-color: var(--bg-base);
-    background-image:
-      radial-gradient(ellipse 80% 50% at 50% -15%, rgba(12, 140, 153, 0.10), transparent),
-      radial-gradient(ellipse 50% 40% at 85% 10%, rgba(10, 116, 128, 0.07), transparent);
-  }
-  body.light nav.tabs { background: #ffffff; }
-  body.light button:not(.primary):not(.danger) { background: #e5eaf2; color: var(--text-main); }
-  body.light button:not(.primary):not(.danger):hover:not(:disabled) { background: #d5dde8; }
-  body.light button.ghost { background: #ffffff; border-color: var(--border); }
-  body.light button.ghost:hover:not(:disabled) { background: #eef2f7; border-color: rgba(15, 23, 42, 0.22); }
-  body.light button.primary { color: var(--primary-on-fill); }
-  body.light label { color: #334155; }
-  body.light input[readonly] { background: #eef2f7; color: #334155; }
-  body.light th { background: #f6f8fc; color: var(--text-secondary); }
-  body.light tbody tr:hover { background: rgba(15, 23, 42, 0.035); }
-  body.light pre.cmd { background: #f6f8fc; color: #0A7480; }
-  body.light code, body.light code.inline { color: #0A7480; background: var(--bg-input); }
-  body.light .fold { background: rgba(255, 255, 255, 0.75); }
-  body.light .fold > summary { color: #334155; }
-  body.light .fold > summary:hover { background: var(--bg-hover); color: var(--text-main); }
-  body.light .stat .item,
-  body.light .step-card,
-  body.light .source,
-  body.light .switch-box { background: rgba(15, 23, 42, 0.02); }
-  body.light .source.on { background: rgba(12, 140, 153, 0.06); border-color: rgba(12, 140, 153, 0.45); }
-  body.light .pill { background: rgba(15, 23, 42, 0.04); }
-  body.light .tip { background: rgba(12, 140, 153, 0.06); }
-  body.light .toast { background: #ffffff; border-color: rgba(15, 23, 42, 0.12); color: var(--text-main); }
-  body.light .tag { border-color: var(--border); }
-</style>
-<script>
-/* ===== 主题切换：右上角色盘按钮，选择持久化到 localStorage ===== */
-(function () {
-  var KEY = 'cfpilot.theme';
-  function apply(light) { document.body.classList.toggle('light', light); }
-  try { apply(localStorage.getItem(KEY) === 'light'); } catch (e) {}
-  var btn = document.getElementById('btnTheme');
-  if (btn) {
-    btn.addEventListener('click', function () {
-      var light = !document.body.classList.contains('light');
-      apply(light);
-      try { localStorage.setItem(KEY, light ? 'light' : 'dark'); } catch (e) {}
-    });
-  }
-})();
-</script>
 <script>
 (function () {
   'use strict';
@@ -1312,11 +1299,27 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     } else if (s.version && s.version !== 'dev') {
       ver = s.version;
     }
+    var relayInfo = s.relay || null;
+    var relaySummary = '-';
+    if (relayInfo) {
+      var uCnt = (relayInfo.userEntries || []).length;
+      var bCnt = (relayInfo.builtinStaticIps || []).length;
+      if (uCnt > 0 && relayInfo.useBuiltin) {
+        relaySummary = '自配 ' + uCnt + ' 条优先 + 内置 ' + bCnt + ' 条兜底（不主动拉远端）';
+      } else if (uCnt > 0) {
+        relaySummary = '仅自配 ' + uCnt + ' 条（已关内置池）';
+      } else if (relayInfo.useBuiltin) {
+        relaySummary = '内置 ' + bCnt + ' 条静态 + 远端动态清单';
+      } else {
+        relaySummary = '已关闭（无反代入口）';
+      }
+    }
     var items = [
       ['控制面域名（当前面板）', location.hostname],
       ['数据面域名（节点 SNI/Host）', s.nodeDomain || s.domain || location.hostname],
       ['当前接入边缘机房', s.coloLabel || s.colo || 'UNK'],
       ['本地真连接优选池', (s.localIps || 0) + ' 条'],
+      ['反代入口池（relayPool）', relaySummary],
       ['系统内核版本', ver]
     ];
     $('statusBox').innerHTML = items.map(function (it) {
@@ -1330,6 +1333,71 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
       meta.textContent = '以上数据读取于 ' + t.toLocaleTimeString()
         + '（每次切回本页自动刷新；「当前接入边缘机房」跟随你当前网络的就近路由）';
     }
+    renderRelayPoolStatus();
+  }
+
+  function isIpHostToken(entry) {
+    var host = entry.indexOf('[') === 0
+      ? entry.slice(1, Math.max(1, entry.indexOf(']')))
+      : entry.split(':')[0];
+    return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.indexOf(':') >= 0;
+  }
+
+  function renderRelayPoolStatus() {
+    var box = $('relayPoolStatus');
+    if (!box) return;
+    var relayEl = $('cfgRelayPool');
+    var builtinEl = $('cfgBuiltinRelay');
+    var rawText = relayEl ? String(relayEl.value || '') : '';
+    var userEntries = rawText.split(/[\n,;]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+    var domainEntries = userEntries.filter(function (e) { return !isIpHostToken(e); });
+    var useBuiltin = builtinEl ? builtinEl.checked : true;
+    var builtinIps = (state.status && state.status.relay && state.status.relay.builtinStaticIps) || [];
+
+    var badges = [];
+    if (userEntries.length > 0) {
+      badges.push('<span class="relay-badge ok">① 用户自配：' + userEntries.length + ' 条（严格优先）</span>');
+    } else {
+      badges.push('<span class="relay-badge">① 用户自配：未配置</span>');
+    }
+    if (useBuiltin) {
+      badges.push('<span class="relay-badge">② 内置静态池：' + (builtinIps.length || 9) + ' 条固定 IP</span>');
+      if (userEntries.length > 0) {
+        badges.push('<span class="relay-badge ok">③ 远端动态清单：已跳过主动拉取（仅自配全失败兜底）</span>');
+      } else {
+        badges.push('<span class="relay-badge warn">③ 远端动态清单：按需拉取（内存缓存 30 分钟）</span>');
+      }
+    } else {
+      badges.push('<span class="relay-badge off">② 内置静态池：已关闭</span>');
+      badges.push('<span class="relay-badge off">③ 远端动态清单：已禁用</span>');
+    }
+
+    var notes = [];
+    if (domainEntries.length > 0) {
+      notes.push('检测到 <b>' + domainEntries.length + '</b> 条域名型自配入口（<code>' + esc(domainEntries.join(', ')) + '</code>）：每次 30 秒缓存到期会发 1 次 DoH 解析；若追求更低 CPU 与零子请求，可改为固定 IP。');
+    } else if (userEntries.length > 0) {
+      notes.push('当前全部自配入口均为固定 IP，走反代时零 DoH 子请求开销。');
+    } else if (useBuiltin) {
+      notes.push('未配置自配入口时，CF 网段目标将优先使用内置静态固定 IP 与远端动态清单。');
+    } else {
+      notes.push('当前未配置任何反代入口且已关闭内置兜底，访问部署在 Cloudflare 上的目标站点将被平台拒绝（TCP Loop）。');
+    }
+
+    var detailsHtml = '';
+    if (userEntries.length > 0 || (useBuiltin && builtinIps.length > 0)) {
+      var userChips = userEntries.length > 0
+        ? '<div style="margin-bottom:6px"><span style="color:var(--success)">用户自配（tier: user）：</span><div class="relay-ip-list">' + userEntries.map(function (ip) { return '<span>' + esc(ip) + '</span>'; }).join('') + '</div></div>'
+        : '';
+      var builtinChips = (useBuiltin && builtinIps.length > 0)
+        ? '<div><span style="color:var(--primary)">内置静态兜底（tier: builtin，共 ' + builtinIps.length + ' 条）：</span><div class="relay-ip-list">' + builtinIps.map(function (ip) { return '<span>' + esc(ip) + '</span>'; }).join('') + '</div></div>'
+        : '';
+      detailsHtml = '<details><summary>展开查看当前生效反代入口明细</summary><div style="margin-top:8px">' + userChips + builtinChips + '</div></details>';
+    }
+
+    box.innerHTML =
+      '<div class="relay-status-head"><span class="relay-status-title">当前生效的反代入口池（relayPool）态势</span>' + badges.join('') + '</div>' +
+      '<div>' + notes.join(' ') + '</div>' +
+      detailsHtml;
   }
 
   function fillConfig(c) {
@@ -1419,6 +1487,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     $('officialCount').value = c.officialCount || 20;
     $('domainCount').value = c.domainCount || 10;
     syncSourceCards();
+    renderRelayPoolStatus();
     captureAdvancedBaseline();
   }
 
@@ -1802,57 +1871,6 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     });
 
     // ---- 顶部横幅：内核通道检查 ----
-    //
-    // 进面板 2 秒后静默查一次；按钮文字随结论变化，有更新时点击展开
-    // 两种更新方法的说明（部署维护工具 / 手动替换内核文件）。
-    var kernelCheckBusy = false;
-    function runKernelCheck(expand) {
-      if (kernelCheckBusy) return;
-      kernelCheckBusy = true;
-      var btn = $('btnKernelCheck'), hint = $('kernelHint');
-      btn.textContent = '检查中…';
-      api('/api/v1/kernel-check', { method: 'GET' }).then(function (r) {
-        kernelCheckBusy = false;
-        if (!r.ok) {
-          btn.textContent = '内核检查';
-          btn.title = '检查失败：' + (r.error || '网络问题');
-          if (expand) { hint.hidden = false; hint.textContent = '内核检查失败：' + (r.error || '网络问题，稍后再试'); }
-          return;
-        }
-        if (r.hasUpdate) {
-          btn.textContent = '⬆ 有新内核';
-          btn.classList.add('warn-btn');
-          btn.title = '官方内核通道有新内核 ' + r.latestBuild;
-          if (expand) {
-            hint.hidden = false;
-            hint.innerHTML = '检测到官方内核通道有新内核 <b>' + (r.latestBuild || 'k' + r.latestSeq) +
-              '</b>（当前部署 ' + (r.currentBuild || '未知') + '）。两种更新方式：<br>' +
-              '1. <b>下载部署维护工具</b>：用最新桌面版一键更新内核 —— ' +
-              '<a href="' + r.toolRelease + '" target="_blank" rel="noopener">' + r.toolRelease + '</a><br>' +
-              '2. <b>手动更新内核文件</b>：下载下面两个文件，在 Cloudflare Pages 控制台替换部署 ——<br>' +
-              '&nbsp;&nbsp;&nbsp;控制面 <a href="' + r.assetBase + '/cfpilot-kernel-control.js" target="_blank" rel="noopener">cfpilot-kernel-control.js</a>' +
-              ' · 数据面 <a href="' + r.assetBase + '/cfpilot-kernel-dataplane.js" target="_blank" rel="noopener">cfpilot-kernel-dataplane.js</a>';
-          }
-        } else {
-          btn.textContent = '内核已最新';
-          btn.title = '当前部署的内核与官方通道一致（' + (r.currentBuild || '') + '）';
-          if (expand) { hint.hidden = false; hint.textContent = '✓ 当前部署的内核与官方通道一致，无需更新。'; }
-        }
-      }).catch(function (e) {
-        kernelCheckBusy = false;
-        btn.textContent = '内核检查';
-        if (expand) { hint.hidden = false; hint.textContent = '内核检查失败：' + (e && e.message ? e.message : e); }
-      });
-    }
-    $('btnKernelCheck').addEventListener('click', function () {
-      var hint = $('kernelHint');
-      if (hint.hidden === false && $('btnKernelCheck').textContent.indexOf('⬆') === -1) { hint.hidden = true; return; }
-      runKernelCheck(true);
-    });
-    // 进面板 2 秒后静默查一次（不打扰，按钮文字静默变化）
-    setTimeout(function () { runKernelCheck(false); }, 2000);
-
-
     ['poolOfficial', 'poolDomain', 'poolManual'].forEach(function (id) {
       $(id).addEventListener('change', syncSourceCards);
     });
@@ -1860,6 +1878,8 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     // 入站协议开关：收敛到「入站配置」页的唯一入口
     //
     $('cfgEchOn').addEventListener('change', syncEchFields);
+    $('cfgRelayPool').addEventListener('input', renderRelayPoolStatus);
+    $('cfgBuiltinRelay').addEventListener('change', renderRelayPoolStatus);
 
     // 随机生成 UUID 按钮
     $('btnGenUuid').addEventListener('click', function () {

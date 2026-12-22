@@ -705,11 +705,10 @@ export async function collectRelayEndpoints(options: RelayPoolOptions = {}): Pro
   const useBuiltin = options.useBuiltin !== false
   const domainLimit = options.domainLimit ?? RELAY_DOMAIN_LIMIT
   const domains = useBuiltin ? selectRelayDomains(domainLimit) : []
-  const wantRemoteFeed = useBuiltin && options.useRemoteFeed !== false
 
   // ⚠️ mergeConfig 在 useBuiltinRelay=true 时会把出厂 9 条 IP 拼进 config.relayPool。
   // 这里把与 BUILTIN_RELAY_DOMAINS 相同的行识别回 builtin 层，确保用户自己填写的入口
-  // （如 `proxyip.cmliussss.net` 或自建 VPS IP）独占 `tier: 'user'`、严格排在内置池之前。
+  // （如自配反代域名或自建 VPS IP）独占 `tier: 'user'`、严格排在内置池之前。
   const seenEntryText = new Set<string>()
   const userResolved: Array<RelayEndpoint[] | Promise<RelayEndpoint[]>> = []
   const mergedFactoryResolved: Array<RelayEndpoint[] | Promise<RelayEndpoint[]>> = []
@@ -734,6 +733,17 @@ export async function collectRelayEndpoints(options: RelayPoolOptions = {}): Pro
     }
   }
 
+  // 远程动态精选清单策略：
+  //   - useRemoteFeed === false 或 useBuiltin === false：绝不拉取；
+  //   - useRemoteFeed === true：按调用方显式要求主动拉取；
+  //   - useRemoteFeed === undefined（线上默认）：仅在用户未自配任何反代入口时主动并行拉取；
+  //     若用户已自配反代入口（如固定 IP 或自配域名），默认跳过主动拉取远程清单（避免冷启动白发
+  //     CDN 子请求与消耗 CPU），仅在所有用户入口全部解析失败时才懒加载兜底，平时由内存内置 9 条静态 IP 兜底。
+  const hasUserCustomEntries = userResolved.length > 0
+  const allowRemoteFeed = useBuiltin && options.useRemoteFeed !== false
+  const wantEagerRemoteFeed =
+    allowRemoteFeed && (options.useRemoteFeed === true || !hasUserCustomEntries)
+
   const builtinResolved: Array<RelayEndpoint[] | Promise<RelayEndpoint[]>> = []
   for (const domain of domains) {
     if (seenEntryText.has(domain)) continue
@@ -753,19 +763,23 @@ export async function collectRelayEndpoints(options: RelayPoolOptions = {}): Pro
     }
   }
 
-  // 并行解析域名与拉取动态精选清单；全为静态 IP 且动态清单命中内存缓存时零多余 Promise.all 包装
-  const [userBatches, mergedFactoryBatches, builtinBatches, dynamicFeed] = await Promise.all([
+  // 并行解析域名与拉取动态精选清单；全为静态 IP 且无需远程清单时零多余网络开销
+  const [userBatches, mergedFactoryBatches, builtinBatches, eagerDynamicFeed] = await Promise.all([
     needAsync ? Promise.all(userResolved) : Promise.resolve(userResolved as RelayEndpoint[][]),
     needAsync ? Promise.all(mergedFactoryResolved) : Promise.resolve(mergedFactoryResolved as RelayEndpoint[][]),
     needAsync ? Promise.all(builtinResolved) : Promise.resolve(builtinResolved as RelayEndpoint[][]),
-    wantRemoteFeed ? fetchDynamicRelayFeed(options.feedUrl, options.deadline) : Promise.resolve([]),
+    wantEagerRemoteFeed ? fetchDynamicRelayFeed(options.feedUrl, options.deadline) : Promise.resolve([]),
   ])
 
   // 顺序：
   //   1. 用户自配入口（tier='user'，最高优先级）
-  //   2. 动态精选清单（tier='builtin'，定时体检自动保活；命中内存缓存时零网络开销）
-  //   3. 内置静态表兜底（tier='builtin'，动态清单不可用或全部失效时保证有可用入口）
+  //   2. 动态精选清单（tier='builtin'，仅未自配或自配全部解析失败时懒拉取；命中内存缓存时零网络开销）
+  //   3. 内置静态表兜底（tier='builtin'，零子请求保证随时有可用入口）
   for (const b of userBatches) push(b, 'user')
+  let dynamicFeed = eagerDynamicFeed
+  if (out.length === 0 && allowRemoteFeed && !wantEagerRemoteFeed) {
+    dynamicFeed = await fetchDynamicRelayFeed(options.feedUrl, options.deadline)
+  }
   if (dynamicFeed.length > 0) push(dynamicFeed, 'builtin')
   for (const b of mergedFactoryBatches) push(b, 'builtin')
 

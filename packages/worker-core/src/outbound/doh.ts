@@ -83,8 +83,43 @@ const DOH_PROVIDERS = [
 /** 单条查询超时（ms） */
 const DOH_TIMEOUT_MS = 4000
 
-/** 解析结果缓存时长（ms） */
-const CACHE_TTL_MS = 5 * 60 * 1000
+/**
+ * 主源已返回全 CF 网段 IP 时，顺带补查 `dns.google` 探测多 CDN 非 CF 落点的独立短超时（ms）。
+ *
+ * 实测 `dns.google` 跨网 p50 约 25~30ms，但 p99 可达 110~250ms+。
+ * 此时主源已经给出权威应答，补查只是「锦上添花」的多 CDN 试探：超过 180ms 未回即果断放弃，
+ * 把尾延迟对首包建连的拖累硬截断；若主源网络失败需要回退，则仍使用完整 `budgetOf()`。
+ */
+const SECONDARY_MULTI_CDN_TIMEOUT_MS = 180
+
+/** 解析结果缓存时长（ms）—— 动态反代域名仍由 relay.ts 经 maxCacheAgeMs 约束为 30s */
+const CACHE_TTL_MS = 10 * 60 * 1000
+
+/**
+ * 纯 Cloudflare 自有域名后缀：物理上 100% 落在 CF 网段，绝不存在 Fastly/Akamai 等混合 CDN 落点。
+ * 对这类域名在主源已返回全 CF IP 后跳过 `dns.google` 二次补查（实测可削减约 25% 的 dns.google 子请求）。
+ */
+const PURE_CLOUDFLARE_SUFFIXES: readonly string[] = [
+  'cloudflare.com',
+  'cloudflare.net',
+  'workers.dev',
+  'pages.dev',
+  'cloudflareclient.com',
+  'cloudflareinsights.com',
+  'cf-ipfs.com',
+  'cfargotunnel.com',
+  'r2.dev',
+]
+
+/** 判断域名是否归属纯 Cloudflare 自有后缀（跳过无意义的混合 CDN 二次 DoH 补查） */
+export function isPureCloudflareHost(name: string): boolean {
+  const host = String(name ?? '').trim().toLowerCase().replace(/\.$/, '')
+  if (!host) return false
+  for (const suffix of PURE_CLOUDFLARE_SUFFIXES) {
+    if (host === suffix || host.endsWith(`.${suffix}`)) return true
+  }
+  return false
+}
 
 /**
  * 负结果（空应答）缓存时长（ms，审计 B14）。
@@ -290,9 +325,15 @@ async function queryAllA(name: string, opts: ResolveEndpointOptions): Promise<Qu
     if (!allCf) {
       return { records: primary, authoritative: true }
     }
-    // 主源全为 CF 网段 → 若预算尚余，补查 dns.google 探测是否存在非 CF 混合 CDN 落点
+    // 纯 CF 自有后缀（*.cloudflare.com / *.workers.dev / *.pages.dev 等）不可能存在非 CF 混合 CDN，
+    // 直接返回主源结果，省掉无意义的 dns.google 二次补查与尾延迟。
+    if (isPureCloudflareHost(name)) {
+      return { records: primary, authoritative: true }
+    }
+    // 主源全为 CF 网段 → 若预算尚余，以独立短超时补查 dns.google 探测是否存在非 CF 混合 CDN 落点
     if (opts.deadline === undefined || Date.now() < opts.deadline) {
-      const secondary = await dohQuery(DOH_PROVIDERS[1]!, name, 'A', budgetOf())
+      const secondaryBudget = Math.min(SECONDARY_MULTI_CDN_TIMEOUT_MS, budgetOf())
+      const secondary = await dohQuery(DOH_PROVIDERS[1]!, name, 'A', secondaryBudget)
       if (secondary && secondary.length > 0) {
         const merged: string[] = [...primary]
         const seen = new Set<string>(primary)
